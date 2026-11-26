@@ -182,6 +182,13 @@ conflict is exposed as a mismatch (for example, July rows are rejected for a
 Q2 request). This parser always returns `quarter_coverage_verified=false`,
 `account_complete=false`, and `execution_authority=false`.
 
+`replay_supplied_archive` in `account_bill_archive_acquisition.py` accepts a
+diagnostic journal, its independently retained SHA-256, and the supplied ZIP.
+It reparses the ZIP for the journal's quarter and verifies its ZIP, CSV, and
+row-set digests, size, row count, and first and last bill ID digests against
+the recorded download. A successful replay returns the original journal with
+`admission=DENY`, `account_complete=false`, and `execution_authority=false`.
+
 This is an offline parser only. The owned account collector still has no
 quarterly POST/apply, status polling, download transport, durable raw archive
 receipt, or reconciliation into lifecycle history. The endpoint's unified

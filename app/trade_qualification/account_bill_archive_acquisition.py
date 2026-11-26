@@ -188,6 +188,24 @@ class DiagnosticArchivePlan:
         )
 
 
+def _supplied_archive_summary(plan: DiagnosticArchivePlan, raw_archive: bytes) -> dict:
+    try:
+        receipt = archive.parse_bill_archive_zip(
+            raw_archive, year=plan.year, quarter=plan.quarter
+        )
+    except archive.BillArchiveError:
+        _fail("archive_download_bytes_rejected")
+    return {
+        "archive_sha256": receipt.archive_sha256,
+        "csv_sha256": receipt.csv_sha256,
+        "rowset_sha256": receipt.rowset_sha256,
+        "archive_size_bytes": len(raw_archive),
+        "row_count": receipt.row_count,
+        "first_bill_id_sha256": _sha(receipt.first_bill_id.encode("ascii")),
+        "last_bill_id_sha256": _sha(receipt.last_bill_id.encode("ascii")),
+    }
+
+
 def _event(core: dict) -> dict:
     return {**core, "event_sha256": _sha(_canonical(core))}
 
@@ -406,12 +424,7 @@ class DiagnosticArchiveJournal:
             _fail("archive_download_link_mismatch")
         if href_sha256 != self.events[-1]["data"]["file_href_sha256"]:
             _fail("archive_download_link_mismatch")
-        try:
-            receipt = archive.parse_bill_archive_zip(
-                raw_archive, year=self.plan.year, quarter=self.plan.quarter
-            )
-        except archive.BillArchiveError:
-            _fail("archive_download_bytes_rejected")
+        summary = _supplied_archive_summary(self.plan, raw_archive)
         return self._append(
             "download_supplied",
             started=start,
@@ -421,13 +434,7 @@ class DiagnosticArchiveJournal:
                 "response_status": 200,
                 "redirect_count": 0,
                 "download_href_sha256": href_sha256,
-                "archive_sha256": receipt.archive_sha256,
-                "csv_sha256": receipt.csv_sha256,
-                "rowset_sha256": receipt.rowset_sha256,
-                "archive_size_bytes": len(raw_archive),
-                "row_count": receipt.row_count,
-                "first_bill_id_sha256": _sha(receipt.first_bill_id.encode("ascii")),
-                "last_bill_id_sha256": _sha(receipt.last_bill_id.encode("ascii")),
+                **summary,
                 "source_classification": "supplied_bytes_unowned",
             },
         )
@@ -705,4 +712,18 @@ def replay_journal(raw: bytes, *, expected_sha256: str) -> DiagnosticArchiveJour
     journal = DiagnosticArchiveJournal(plan, tuple(value["events"]))
     if value["state"] != journal.state or encode_journal(journal) != raw:
         _fail("archive_journal_invalid")
+    return journal
+
+
+def replay_supplied_archive(
+    raw_journal: bytes, *, expected_sha256: str, raw_archive: bytes
+) -> DiagnosticArchiveJournal:
+    """Reparse the supplied ZIP and verify its summary against the pinned journal."""
+    journal = replay_journal(raw_journal, expected_sha256=expected_sha256)
+    if journal.state != "archive_bytes_unverified":
+        _fail("archive_download_readback_unavailable")
+    summary = _supplied_archive_summary(journal.plan, raw_archive)
+    recorded = journal.events[-1]["data"]
+    if any(recorded[key] != value for key, value in summary.items()):
+        _fail("archive_download_readback_mismatch")
     return journal

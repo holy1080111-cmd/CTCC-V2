@@ -11,6 +11,7 @@ import pytest
 from app.trade_qualification import account_bill_archive_acquisition as acquisition
 
 NOW = datetime(2026, 10, 6, 1, tzinfo=UTC)
+FINISHED_HREF = "https://archive.example/private/file.zip?token=private-link-token"
 
 
 def _plan(**changes):
@@ -64,15 +65,14 @@ def _quarter_zip(*, row_time_ms="1782864000000"):
 
 
 def _finished_link():
-    href = "https://archive.example/private/file.zip?token=private-link-token"
     journal = acquisition.DiagnosticArchiveJournal(
         _plan(reviewed_download_hosts=("archive.example",))
     ).record_status_response(
-        _status("finished", NOW - timedelta(hours=1), href),
+        _status("finished", NOW - timedelta(hours=1), FINISHED_HREF),
         request_started_at=NOW,
         body_completed_at=NOW + timedelta(seconds=1),
     )
-    return journal, href
+    return journal, FINISHED_HREF
 
 
 def test_exact_scope_and_current_quarter_are_fail_closed():
@@ -239,10 +239,9 @@ def test_canonical_replay_rejects_tampering_flags_duplicate_keys_and_changed_pin
         )
 
 
-def test_supplied_zip_is_bound_to_status_link_but_never_grants_account_authority():
+def _record_supplied_zip(zip_bytes):
     linked, href = _finished_link()
-    zip_bytes = _quarter_zip()
-    downloaded = linked.record_supplied_download(
+    return linked.record_supplied_download(
         zip_bytes,
         download_href=href,
         request_started_at=NOW + timedelta(seconds=2),
@@ -251,6 +250,11 @@ def test_supplied_zip_is_bound_to_status_link_but_never_grants_account_authority
         response_status=200,
         redirect_count=0,
     )
+
+
+def test_supplied_zip_is_bound_to_status_link_but_never_grants_account_authority():
+    zip_bytes = _quarter_zip()
+    downloaded = _record_supplied_zip(zip_bytes)
     raw = acquisition.encode_journal(downloaded)
     assert downloaded.state == "archive_bytes_unverified"
     assert downloaded.admission == "DENY"
@@ -261,7 +265,7 @@ def test_supplied_zip_is_bound_to_status_link_but_never_grants_account_authority
         == hashlib.sha256(zip_bytes).hexdigest()
     )
     assert downloaded.events[-1]["data"]["row_count"] == 2
-    assert href.encode() not in raw
+    assert FINISHED_HREF.encode() not in raw
     assert b"private-row" not in raw
     assert (
         acquisition.replay_journal(
@@ -269,6 +273,81 @@ def test_supplied_zip_is_bound_to_status_link_but_never_grants_account_authority
         ).state
         == "archive_bytes_unverified"
     )
+    replayed = acquisition.replay_supplied_archive(
+        raw, expected_sha256=hashlib.sha256(raw).hexdigest(), raw_archive=zip_bytes
+    )
+    assert acquisition.encode_journal(replayed) == raw
+    assert replayed.admission == "DENY"
+    assert replayed.account_complete is False
+    assert replayed.execution_authority is False
+
+
+@pytest.mark.parametrize(
+    "field,new_value",
+    [
+        ("archive_sha256", "b" * 64),
+        ("csv_sha256", "b" * 64),
+        ("rowset_sha256", "b" * 64),
+        ("archive_size_bytes", 1),
+        ("row_count", 1),
+        ("first_bill_id_sha256", "b" * 64),
+        ("last_bill_id_sha256", "b" * 64),
+    ],
+)
+def test_supplied_archive_readback_rejects_rehashed_summary(field, new_value):
+    zip_bytes = _quarter_zip()
+    doc = json.loads(acquisition.encode_journal(_record_supplied_zip(zip_bytes)))
+    event = doc["events"][-1]
+    event["data"][field] = new_value
+    core = {key: value for key, value in event.items() if key != "event_sha256"}
+    event["event_sha256"] = hashlib.sha256(_raw(core)).hexdigest()
+    raw = _raw(doc)
+    pin = hashlib.sha256(raw).hexdigest()
+    assert acquisition.replay_journal(raw, expected_sha256=pin).admission == "DENY"
+    with pytest.raises(
+        acquisition.ArchiveAcquisitionError, match="archive_download_readback_mismatch"
+    ):
+        acquisition.replay_supplied_archive(
+            raw, expected_sha256=pin, raw_archive=zip_bytes
+        )
+
+
+@pytest.mark.parametrize(
+    "zip_bytes,reason",
+    [
+        (b"not-a-zip", "archive_download_bytes_rejected"),
+        (_quarter_zip(row_time_ms="1775001600000"), "archive_download_bytes_rejected"),
+        (
+            _quarter_zip(row_time_ms="1782864001000"),
+            "archive_download_readback_mismatch",
+        ),
+    ],
+)
+def test_supplied_archive_readback_requires_exact_valid_zip(zip_bytes, reason):
+    raw = acquisition.encode_journal(_record_supplied_zip(_quarter_zip()))
+    with pytest.raises(acquisition.ArchiveAcquisitionError, match=reason):
+        acquisition.replay_supplied_archive(
+            raw, expected_sha256=hashlib.sha256(raw).hexdigest(), raw_archive=zip_bytes
+        )
+
+
+def test_supplied_archive_readback_requires_pinned_terminal_journal():
+    linked, _href = _finished_link()
+    raw = acquisition.encode_journal(linked)
+    zip_bytes = _quarter_zip()
+    with pytest.raises(
+        acquisition.ArchiveAcquisitionError, match="archive_journal_readback_mismatch"
+    ):
+        acquisition.replay_supplied_archive(
+            raw, expected_sha256="b" * 64, raw_archive=zip_bytes
+        )
+    with pytest.raises(
+        acquisition.ArchiveAcquisitionError,
+        match="archive_download_readback_unavailable",
+    ):
+        acquisition.replay_supplied_archive(
+            raw, expected_sha256=hashlib.sha256(raw).hexdigest(), raw_archive=zip_bytes
+        )
 
 
 @pytest.mark.parametrize(
