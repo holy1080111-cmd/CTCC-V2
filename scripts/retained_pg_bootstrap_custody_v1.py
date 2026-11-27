@@ -3157,6 +3157,7 @@ def _stopped55_negative_eligibility_v1(request):
             "stderr_sha256",
             "stdout_sha256",
         }
+        and envelope["source"] == request["source"]
         and envelope["execution_authority"] is False
         and type(envelope["returncode"]) is int
         and envelope["returncode"] == 0

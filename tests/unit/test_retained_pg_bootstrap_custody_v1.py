@@ -151,6 +151,64 @@ def test_stopped55_request_is_a_distinct_read_only_purpose(tmp_path, monkeypatch
     )
 
 
+@pytest.mark.parametrize(
+    "changed_field", (None, "commit", "tree", "archive", "manifest")
+)
+def test_stopped55_negative_eligibility_binds_the_exact_source(
+    tmp_path, monkeypatch, changed_field
+):
+    packet = _stopped55_request(tmp_path)
+    previous = packet["predecessor"]
+    snapshot = "c" * 64
+    result = {
+        "schema": "ctcc.retained0055.negative_stop_reassertion.v1",
+        "status": subject._STOPPED55_READONLY_STATUS,
+        "database_head": "0055",
+        "control_revision": 0,
+        "source_upgrade_after_sha256": previous["after_sha256"],
+        "snapshot_sha256": snapshot,
+        "independent_readbacks": 2,
+        "mutation_performed": False,
+        "exchange_flat": None,
+        "account_complete": False,
+        "execution_authority": False,
+        "stopped_inventory_sha256": previous["physical_inventory_sha256"],
+        "native_predecessor_acceptance_sha256": previous["native_acceptance_sha256"],
+        "stopped_source_unchanged_verified": True,
+        "distinct_working_copy_verified": True,
+        "owned_server_fast_shutdown_verified": True,
+        "commit_attempts": 0,
+    }
+    envelope = {
+        "canonical_result": result,
+        "execution_authority": False,
+        "returncode": 0,
+        "source": dict(packet["source"]),
+        "stderr_sha256": subject._sha(b""),
+        "stdout_sha256": subject._sha(subject._canonical(result) + b"\n"),
+    }
+    eligibility = tmp_path / "eligibility.json"
+
+    def read(path, maximum, *, expected):
+        assert path == eligibility
+        raw = subject._canonical(envelope)
+        assert len(raw) <= maximum and subject._sha(raw) == expected
+        return raw
+
+    monkeypatch.setattr(subject, "_private_bytes", read)
+    raw = subject._canonical(envelope)
+    packet["eligibility"] = {"file": str(eligibility), "sha256": subject._sha(raw)}
+    assert subject._stopped55_negative_eligibility_v1(packet) == (raw, snapshot)
+
+    if changed_field is None:
+        envelope["source"] = None
+    else:
+        envelope["source"][changed_field] = "d" * len(packet["source"][changed_field])
+    packet["eligibility"]["sha256"] = subject._sha(subject._canonical(envelope))
+    with pytest.raises(subject.RetainedBootstrapRefused):
+        subject._stopped55_negative_eligibility_v1(packet)
+
+
 def test_stopped55_reader_purpose_cannot_claim_either_write_origin(monkeypatch):
     record = SimpleNamespace(
         phase=subject._Phase.READY,
