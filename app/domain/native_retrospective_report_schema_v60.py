@@ -2,6 +2,7 @@
 
 import json
 from hashlib import sha256
+from re import subn
 
 from app.domain import native_protective_report_schema_v58 as inherited
 from app.domain import native_retrospective_oco_schema_v59 as closure
@@ -188,6 +189,19 @@ def _report_math():
     THEN RETURN false; END IF;
     SELECT value INTO receipt FROM jsonb_array_elements(data->'source_links')""",
     )
+    # These table aliases came from the standalone report predicate. Their
+    # short names conflict with closure records in the combined SQL body.
+    for alias, qualified, table, relations, references in (
+        ("p", "source_page", "jsonb_array_elements(final_pages)", 3, 8),
+        ("s", "linked_page", "jsonb_array_elements(receipt->'source_pages')", 1, 2),
+    ):
+        prior = f"{table} {alias} WHERE"
+        if math.count(prior) != relations:
+            raise ValueError("retrospective60_source_page_alias_changed") from None
+        math = math.replace(prior, f"{table} AS {qualified}(page_data) WHERE")
+        math, count = subn(rf"\b{alias}(?=->)", f"{qualified}.page_data", math)
+        if count != references:
+            raise ValueError("retrospective60_source_page_alias_changed") from None
     return common + inherited._compiled_numeric_spelling(math)
 
 
