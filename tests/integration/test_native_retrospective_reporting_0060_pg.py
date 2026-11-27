@@ -94,26 +94,46 @@ async def _diagnose_eligibility_refusal(session, arguments):
     lines = []
     for number, line in enumerate(body.splitlines(), 1):
         if "RETURN false;" in line:
-            diagnostic = "||SQLSTATE" if "EXCEPTION WHEN" in line else "||'00000'"
+            special = "EXCEPTION WHEN" in line
+            diagnostic = (
+                """||SQLSTATE||','||
+                    coalesce(substring(probe_message FROM 'column reference "([a-z_][a-z0-9_]{0,63})" is ambiguous'),'')||','||
+                    coalesce(substring(probe_context FROM 'inline_code_block line ([0-9]+)'),'')"""
+                if special
+                else "||'00000,,'"
+            )
+            stacked = (
+                "GET STACKED DIAGNOSTICS probe_message=MESSAGE_TEXT, probe_context=PG_EXCEPTION_CONTEXT; "
+                if special
+                else ""
+            )
             line = line.replace(
                 "RETURN false;",
-                f"PERFORM set_config('{setting}','{number},'{diagnostic},true); RETURN;",
+                stacked
+                + f"PERFORM set_config('{setting}','{number},'{diagnostic},true); RETURN;",
             )
         if "RETURN true;" in line:
             line = line.replace("RETURN true;", "RETURN;")
         lines.append(line)
     argument_bound_body = "\n".join(lines).replace(
-        "DECLARE\n", f"DECLARE\n{declarations}\n", 1
+        "DECLARE\n",
+        f"DECLARE\n{declarations}\n  probe_message text; probe_context text;\n",
+        1,
     )
     await session.execute(
         text("DO $ctcc_probe$" + argument_bound_body + "$ctcc_probe$;")
     )
     identity = await session.scalar(text(f"SELECT current_setting('{setting}',true)"))
-    location, _, code = (identity or "").partition(",")
+    location, code, column, statement = (identity or "").split(",")
     assert location.isascii() and location.isdecimal()
     assert code.isascii() and code.isalnum() and len(code) == 5
+    assert not column or (column.isascii() and column.isidentifier())
+    assert not statement or (statement.isascii() and statement.isdecimal())
+    sites = f"app/domain/native_retrospective_report_schema_v60.py:{location}"
+    if statement:
+        sites += f" app/domain/native_retrospective_report_schema_v60.py:{statement}"
     pytest.fail(
-        f"predicate line with SQLSTATE {code} app/domain/native_retrospective_report_schema_v60.py:{location}",
+        f"predicate line with SQLSTATE {code} AMBIGUOUS_COLUMN {column or 'none'} {sites}",
         pytrace=False,
     )
 
