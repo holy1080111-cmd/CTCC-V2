@@ -11,9 +11,12 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select, text
@@ -26,12 +29,18 @@ from app.core.native_role_witness_0056_v1 import (
 from app.database.models.submission_reporting import QualificationReportSpool as Spool
 from app.database.repositories import native_closed_reporting_0056_v1 as writer
 from app.database.repositories import native_closed_reporting_v55 as shared
+from app.database.repositories import (
+    native_protective_reporting_owner_v58 as protective_writer,
+)
 from app.database.repositories.submission_reporting import spool_identity
 from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_protective_report_schema_v58 as schema
 from app.domain.source_primitives import canonical, decode, sha
 from app.trade_evidence.outbox import OutboxPolicy
 from app.trade_evidence.submission_reporting import policy_record
+from app.trade_qualification import (
+    native_postsubmit_reconciliation_v1 as reconciliation,
+)
 from tests.integration.native_public_protective_0058_fixture_v1 import (
     prepare_public_reservation,
     prepare_public_source,
@@ -46,10 +55,12 @@ from tests.integration.test_native_original_oco_public_0058_pg import (
 from tests.integration.test_native_original_oco_public_0058_pg import (
     _template as _template,  # noqa: PLC0414
 )
+from tests.unit.native_function_primitive_fixture_v1 import foreign_primitive_v1
 from tests.unit.test_trade_evidence_notion_adapter import destination
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 ROOT = Path(__file__).resolve().parents[2]
+_XACT_ID = text("SELECT pg_current_xact_id()::text")
 
 
 def _utc_ns(value):
@@ -188,21 +199,140 @@ async def _prepared(monkeypatch, lab, template):
     return owner, selected, before, roles, journal, terminal, closed
 
 
+async def _spool_from_declared_retired_data(selected, roles, journal, closed, cleanup):
+    """Only the retired-owner intake and registry live in a foreign DATA namespace."""
+    factory, engine, names, routes = writer._factory_pins(selected)
+    route = writer.locked._direct_tls_route(engine)
+    async with (
+        factory() as session,
+        session.begin(),
+        writer._verified_terminal_writer(
+            session, engine, roles, names, route, profile=profiles.DB0058
+        ),
+    ):
+        closure_json = await session.scalar(
+            text(
+                "SELECT capture_json FROM public.qualification_submission_outcomes "
+                "WHERE reservation_id=:rid AND outcome_id=:oid"
+            ),
+            {"rid": journal.target.reservation_id, "oid": closed.closure},
+        )
+    assert decode(closure_json.encode())["forensics_outcome_id"] == closed.forensic_id
+    value = {
+        "phase": "RETIRED",
+        "target": SimpleNamespace(
+            request=journal.target.request,
+            request_json=journal.target.request_json,
+            reservation_id=journal.target.reservation_id,
+            intent=journal.intent,
+        ),
+        "report": closed.report,
+        "namespace": "synthetic_original_oco",
+        "cleanup": cleanup,
+        "closure_json": closure_json,
+        "result": SimpleNamespace(outcome_id=closed.closure),
+        "forensic_id": closed.forensic_id,
+        "current_manifest_id": closed.manifest,
+        "selected": selected,
+        "factory": factory,
+        "engine": engine,
+        "names": names,
+        "routes": routes,
+        "route": route,
+        "roles": roles,
+        "task": asyncio.current_task(),
+        "loop": asyncio.get_running_loop(),
+        "pid": os.getpid(),
+        "thread": threading.get_ident(),
+        "guard": {},
+    }
+    protective_writer.guard.save_native_guard_v1(
+        value["guard"], reconciliation._NATIVE_GUARD
+    )
+    capsule, fixture_key = object(), object()
+    registry = {capsule: value}
+    xids = []
+
+    def declared_retired(actual, *, key):
+        assert actual is capsule and key is fixture_key
+        return registry[actual]
+
+    @asynccontextmanager
+    async def observe_writer(actual):
+        assert actual is value
+        async with protective_writer._writer(actual) as (session, scope):
+            yield session, scope
+            xids.append(await session.scalar(_XACT_ID))
+
+    persist = foreign_primitive_v1(
+        protective_writer.persist_retired_protective_report_v58,
+        {"_record": declared_retired, "_WRITERS": registry, "_writer": observe_writer},
+    )
+    observed = await persist(capsule, key=fixture_key)
+    assert not registry
+    assert len(xids) == len(set(xids)) == 2
+    assert observed.status == "durable_pending_projection"
+    assert observed.execution_authority is observed.order_retry_authority is False
+    return observed, tuple(xids)
+
+
+async def _read_report_rows(selected, roles, journal, result):
+    """Read committed row versions after the stock writer's separate replay."""
+    factory, engine, names, _ = writer._factory_pins(selected)
+    route = writer.locked._direct_tls_route(engine)
+    async with (
+        factory() as session,
+        session.begin(),
+        writer._verified_terminal_writer(
+            session, engine, roles, names, route, profile=profiles.DB0058
+        ),
+    ):
+        current = await session.get(Spool, result.spool_id)
+        ready, view, policy = await shared._replay_native_terminal_spool(
+            session, current
+        )
+        assert ready.outcome_id == current.outcome_id
+        assert view.report_id == journal.target.request.origin.candidate.report_id
+        assert policy == OutboxPolicy()
+        params = {"rid": journal.target.reservation_id}
+        outcomes = tuple(
+            (
+                await session.execute(
+                    text(
+                        "SELECT outcome_id, capture_json::jsonb->>'version', xmin::text "
+                        "FROM public.qualification_submission_outcomes "
+                        "WHERE reservation_id=:rid ORDER BY sequence"
+                    ),
+                    params,
+                )
+            ).all()
+        )
+        assert all(
+            version != "ctcc.native_controlled_close_intent.v1"
+            for _, version, _ in outcomes
+        )
+        spool = (
+            await session.execute(
+                text(
+                    "SELECT spool_id, outcome_id, report_bytes, report_sha256, "
+                    "policy_json, policy_sha256, queue_namespace, created_at, xmin::text "
+                    "FROM public.qualification_report_spool WHERE reservation_id=:rid"
+                ),
+                params,
+            )
+        ).one()
+        assert spool.spool_id == result.spool_id
+        assert spool.report_sha256 == result.report_sha256
+        assert spool.queue_namespace == result.queue_namespace
+        read_xid = await session.scalar(_XACT_ID)
+    return current, outcomes, spool, read_xid
+
+
 async def test_actual0058_original_oco_report_spool_replays_without_own_close_intent(
     monkeypatch, _actual58_demo_lab, _template, tmp_path
 ):
     owner, selected, before, roles, journal, terminal, closed = await _prepared(
         monkeypatch, _actual58_demo_lab, _template
-    )
-    values, xid = await _records(journal, terminal, closed, roles)
-    spool = Spool(
-        spool_id=spool_identity(
-            values["outcome_id"],
-            values["report_sha256"],
-            values["policy_sha256"],
-            values["queue_namespace"],
-        ),
-        **values,
     )
     async with selected.writer_factory() as session, session.begin():
         # Execute the actual PostgreSQL ARE engine, including the historic
@@ -228,61 +358,51 @@ async def test_actual0058_original_oco_report_spool_replays_without_own_close_in
                 )
             ).one()
             assert tuple(numeric) == (numerator, denominator)
-        allowed = await session.scalar(
-            text(
-                "SELECT public.qualification_native_report_eligible_v55(:oid,:rid,:report,:policy)"
-            ),
+    cleanup = _declared_synthetic_retirement(journal, terminal, closed, roles)
+    await wait_until(datetime.fromisoformat(cleanup["completed_at"]))
+    result, (write_xid, stock_read_xid) = await _spool_from_declared_retired_data(
+        selected, roles, journal, closed, cleanup
+    )
+    spool, outcomes, spool_log, read_xid = await _read_report_rows(
+        selected, roles, journal, result
+    )
+    # PostgreSQL row headers hold 32-bit XIDs; the current transaction reports
+    # its epoch-extended xid8 as text. These observations are from a fresh lab.
+    write_xmin = str(int(write_xid) % (2**32))
+    assert spool_log[-1] == write_xmin
+    by_id = {outcome_id: xmin for outcome_id, _, xmin in outcomes}
+    assert by_id[closed.closure] == str(int(closed.write_xid) % (2**32))
+    assert by_id[closed.closure] != write_xmin
+    assert [
+        (version, xmin)
+        for _, version, xmin in outcomes
+        if version in (schema.CLEANUP_VERSION, schema.READY_VERSION)
+    ] == [(schema.CLEANUP_VERSION, write_xmin), (schema.READY_VERSION, write_xmin)]
+    assert len({write_xid, stock_read_xid, read_xid, closed.write_xid}) == 4
+    assert spool_log.report_bytes == closed.report.receipt_json
+
+    repeated, repeat_xids = await _spool_from_declared_retired_data(
+        selected, roles, journal, closed, cleanup
+    )
+    assert repeated == result
+    _, repeated_outcomes, repeated_spool, repeated_read_xid = await _read_report_rows(
+        selected, roles, journal, repeated
+    )
+    assert repeated_outcomes == outcomes
+    assert repeated_spool == spool_log
+    assert (
+        len(
             {
-                "oid": values["outcome_id"],
-                "rid": values["reservation_id"],
-                "report": values["report_sha256"],
-                "policy": values["policy_sha256"],
-            },
+                write_xid,
+                stock_read_xid,
+                read_xid,
+                closed.write_xid,
+                *repeat_xids,
+                repeated_read_xid,
+            }
         )
-        if allowed is not True:
-            await _diagnose_original_report_predicate(owner, values)
-            raise AssertionError("native_original_oco_report_role_dependent_refusal")
-        session.add(spool)
-        await session.flush()
-        write_xid = await session.scalar(text("SELECT pg_current_xact_id()::text"))
-    factory, engine, names, _ = writer._factory_pins(selected)
-    route = writer.locked._direct_tls_route(engine)
-    async with (
-        factory() as session,
-        session.begin(),
-        writer._verified_terminal_writer(
-            session, engine, roles, names, route, profile=profiles.DB0058
-        ),
-    ):
-        current = await session.get(Spool, spool.spool_id)
-        ready, view, policy = await shared._replay_native_terminal_spool(
-            session, current
-        )
-        assert ready.outcome_id == values["outcome_id"]
-        assert view.report_id == journal.target.request.origin.candidate.report_id
-        assert policy == OutboxPolicy()
-        assert await session.scalar(text("SELECT pg_current_xact_id()::text")) not in (
-            xid,
-            write_xid,
-            closed.write_xid,
-        )
-        assert (
-            await session.scalar(
-                text(
-                    "SELECT count(*) FROM public.qualification_submission_outcomes WHERE reservation_id=:rid AND capture_json::jsonb->>'version'='ctcc.native_controlled_close_intent.v1'"
-                ),
-                {"rid": journal.target.reservation_id},
-            )
-            == 0
-        )
-        assert (
-            await session.scalar(
-                select(Spool.spool_id).where(
-                    Spool.reservation_id == journal.target.reservation_id
-                )
-            )
-            == spool.spool_id
-        )
+        == 7
+    )
     # A fresh configured process builds its own three TLS engines. No product
     # factory/guard/catalog is patched and no external Notion request is sent.
     await _configured_reporting_child(selected, spool, tmp_path)

@@ -132,10 +132,22 @@ def test_recovery_ui_cannot_claim_durable_spool_without_exact_readback(status, s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", [None, "write_replay", "commit", "readback", "same_xid"]
+    ("failure", "reuse"),
+    [
+        (None, False),
+        (None, True),
+        ("write_replay", False),
+        ("commit", False),
+        ("readback", False),
+        ("same_xid", False),
+        ("existing_policy", True),
+        ("readback_policy", False),
+        ("readback_namespace", False),
+    ],
 )
 async def test_foreign_data_primitive_atomically_spools_then_independently_replays(
     failure,
+    reuse,
 ):
     # This foreign primitive is deliberately not a native capability. Real SQL
     # guards/roles/commits are exercised separately by the public58 PG cases.
@@ -163,6 +175,20 @@ async def test_foreign_data_primitive_atomically_spools_then_independently_repla
         "current_manifest_id": "f" * 64,
     }
     registry, store = {cap: value}, {}
+    _, other_policy_json, other_policy_sha = owner.policy_record(
+        owner.outbox.OutboxPolicy(max_attempts=4)
+    )
+    if reuse:
+        _, policy_json, policy_sha = owner.policy_record(owner.outbox.OutboxPolicy())
+        if failure == "existing_policy":
+            policy_json, policy_sha = other_policy_json, other_policy_sha
+        store["spool"] = owner.Spool(
+            spool_id="2" * 64,
+            report_bytes=report_bytes,
+            queue_namespace=value["namespace"],
+            policy_json=policy_json,
+            policy_sha256=policy_sha,
+        )
 
     class Session:
         def __init__(self, index):
@@ -179,7 +205,21 @@ async def test_foreign_data_primitive_atomically_spools_then_independently_repla
             if failure == "readback":
                 raise ValueError("synthetic readback failure")
             assert store["spool"].spool_id == identity
-            return store["spool"]
+            row = store["spool"]
+            if failure in ("readback_policy", "readback_namespace"):
+                return SimpleNamespace(
+                    report_bytes=row.report_bytes,
+                    queue_namespace="foreign"
+                    if failure == "readback_namespace"
+                    else row.queue_namespace,
+                    policy_json=other_policy_json
+                    if failure == "readback_policy"
+                    else row.policy_json,
+                    policy_sha256=other_policy_sha
+                    if failure == "readback_policy"
+                    else row.policy_sha256,
+                )
+            return row
 
         def add(self, row):
             assert type(row) is owner.Spool
@@ -226,20 +266,38 @@ async def test_foreign_data_primitive_atomically_spools_then_independently_repla
         },
     )
     if failure is None:
+        prior = store.get("spool")
         result = await primitive(cap, key=object())
         assert result.status == "durable_pending_projection"
         assert result.execution_authority is result.order_retry_authority is False
         assert events.index("commit1") < events.index("begin2")
         assert events.index("new_session_readback") < events.index("replay2")
         assert cap not in registry
+        if reuse:
+            assert store["spool"] is prior
+            assert events == [
+                "begin1",
+                "replay1",
+                "commit1",
+                "begin2",
+                "new_session_readback",
+                "replay2",
+                "commit2",
+            ]
     else:
         with pytest.raises(ValueError):
             await primitive(cap, key=object())
         assert cap in registry
         assert "commit2" not in events
         assert value["phase"] == (
-            "RETIRED" if failure in {"write_replay", "commit"} else "COMMITTED"
+            "RETIRED"
+            if failure in {"write_replay", "commit", "existing_policy"}
+            else "COMMITTED"
         )
+        if failure == "existing_policy":
+            assert events == ["begin1"]
+        if failure in ("readback_policy", "readback_namespace"):
+            assert "replay2" not in events
 
 
 @pytest.mark.asyncio

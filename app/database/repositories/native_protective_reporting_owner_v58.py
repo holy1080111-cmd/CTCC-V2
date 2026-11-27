@@ -533,6 +533,8 @@ async def persist_retired_protective_report_v58(cap, *, key):
             _need(
                 current.report_bytes == report
                 and current.queue_namespace == value["namespace"]
+                and current.policy_json == policy_json
+                and current.policy_sha256 == policy_sha
             )
             await replay.replay_protective_terminal_spool_data_v58(session, current)
             spool_id = current.spool_id
@@ -543,6 +545,9 @@ async def persist_retired_protective_report_v58(cap, *, key):
             _need(
                 current is not None
                 and current.report_bytes == report
+                and current.queue_namespace == value["namespace"]
+                and current.policy_json == policy_json
+                and current.policy_sha256 == policy_sha
                 and await session.scalar(text("SELECT pg_current_xact_id()::text"))
                 != xid
             )
