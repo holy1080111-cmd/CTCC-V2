@@ -246,7 +246,8 @@ _REPORT_DETAILS = (
      OR costs->>'base_payload_sha256' IS DISTINCT FROM encode(sha256(convert_to(public.qualification_native_canonical_v55(analysis),'UTF8')),'hex')
      OR costs->>'base_result_sha256' IS DISTINCT FROM analysis->>'result_sha256'
      OR costs->>'candidate_sha256' IS DISTINCT FROM analysis->>'candidate_sha256'
-     OR costs->'policy' IS DISTINCT FROM '{"policy_id":"native_retrospective_oco_references_unknown_v59","maximum_reference_age_ms":5000}'::jsonb
+     OR costs->'policy' IS DISTINCT FROM jsonb_build_object(
+       'policy_id','native_retrospective_oco_references_unknown_v59','maximum_reference_age_ms',5000)
      OR costs->'references' IS DISTINCT FROM '[]'::jsonb
      OR costs->>'cost_identity' IS DISTINCT FROM 'quote_reference_gross-minus-spread-minus-residual_slippage-plus-signed_fees-plus-signed_funding'
      OR costs->'actual_fill_pnl_already_contains_price_friction' IS DISTINCT FROM 'true'::jsonb

@@ -7,10 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 
 from app.database.repositories import native_closed_reporting_0056_v1 as subject
 from app.domain import native_database_profile_v1 as profiles
+from app.domain import native_retrospective_report_schema_v60 as retrospective_report
 from scripts import native_report_lineage_status_0056_v1 as cli
 from scripts import project_native_terminal_report_0056_v1 as projector
 from tests.unit.test_native_startup_control_observation_0056_v1 import (
@@ -484,3 +486,11 @@ def test_cli_refusal_contains_no_private_inputs_or_contents(monkeypatch, capsys)
     assert output.count('"status":"REFUSED"') == 2
     assert output.count('"notion_writes":0') == 2
     assert "private" not in output and SPOOL not in output
+
+
+def test_retrospective_report_ddl_has_no_implicit_sqlalchemy_parameters():
+    statements = (
+        *retrospective_report.statements(),
+        *retrospective_report.restore_statements(),
+    )
+    assert all(text(statement).compile().params == {} for statement in statements)
