@@ -369,3 +369,20 @@ async def test_held_prepare_refuses_custody_role_replacement_at_exit(scenario):
             purpose=subject.NativeWriterControlPurpose0056.PREPARE_OBSERVATION,
         ):
             scenario.role_oids = (11, 19, 13)
+
+
+@pytest.mark.parametrize("purpose", tuple(subject.NativeWriterControlPurpose0056))
+async def test_reporting_only_database_refuses_held_control_before_observation(
+    scenario, purpose
+):
+    with pytest.raises(subject.NativeLockedDemoControl0056Error):
+        async with subject.held_native_writer_control_0056_v1(
+            scenario.selected,
+            scenario.session,
+            _SCOPE,
+            roles=_ROLES,
+            purpose=purpose,
+            profile=subject.profiles.DB0060,
+        ):
+            pytest.fail("reporting profile reached held control")
+    assert scenario.events == []

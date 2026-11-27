@@ -309,7 +309,8 @@ async def held_native_writer_control_0056_v1(
     """
     try:
         _require(
-            type(purpose) is NativeWriterControlPurpose0056
+            profiles.checked(profile) is not profiles.DB0060
+            and type(purpose) is NativeWriterControlPurpose0056
             and (
                 type(roles) is RestrictedNativeRoles0056WitnessV1
                 or (
