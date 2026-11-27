@@ -196,7 +196,7 @@ def check_held_qualification_checkpoint_0056_v1(
 
 
 async def require_held_event_journal_write_0056_v1(repository, session, scope, witness):
-    """Fence unchanged journal guards under the original actual56/57 witness.
+    """Fence journal guards under the original physical profile witness.
 
     This private path cannot admit an old55 catalog or a caller-supplied head.
     The authentic checkpoint retains the exact role graph and Control lock for
@@ -219,7 +219,7 @@ async def require_held_event_journal_write_0056_v1(repository, session, scope, w
                 witness.control.control.state.scope.account_id,
             )
             or witness.profile
-            not in (profiles.DB0056, profiles.DB0057, profiles.DB0058)
+            not in (profiles.DB0056, profiles.DB0057, profiles.DB0058, profiles.DB0059)
         ):
             _deny("ledger56_event_journal_original_checkpoint_required")
         witness.check()
