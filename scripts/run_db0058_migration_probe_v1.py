@@ -7,13 +7,13 @@ import hashlib
 import io
 import json
 import re
-import sys
 import tarfile
 from pathlib import Path
 from uuid import uuid4
 
 from scripts import current0058_migration_pin as pins
 from scripts import verify_final_hermetic as shared
+from scripts.archive_script_sources_v1 import require_loaded_script_sources
 from scripts.devval_hermetic_tls import devval_tls
 from scripts.evidence_json import read_evidence_json
 from scripts.verify_current0055_hermetic import (
@@ -141,15 +141,7 @@ def admit_archive(args):
         if name != pins.MIGRATION_PATH
     }
     need(sha(canonical(parent)) == pins.PARENT_INVENTORY_SHA256)
-    for name, module in tuple(sys.modules.items()):
-        if name.startswith("scripts."):
-            path = Path(module.__file__)
-            need(
-                path.suffix == ".py"
-                and path.parent == Path(__file__).parent
-                and not path.is_symlink()
-            )
-            need(sha(path.read_bytes()) == files["scripts/" + path.name]["sha256"])
+    require_loaded_script_sources(files, need=need)
     need(sha(Path(__file__).read_bytes()) == files[RUNNER]["sha256"])
     return raw, files
 

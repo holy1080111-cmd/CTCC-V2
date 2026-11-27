@@ -13,6 +13,7 @@ from scripts import current0056_hermetic_contract as previous
 from scripts import current0057_collection_v1 as collection
 from scripts import current0057_hermetic_contract as g12
 from scripts import verify_final_hermetic as shared
+from scripts.archive_script_sources_v1 import require_loaded_script_sources
 from scripts.evidence_json import read_evidence_json
 
 HEAD, PARENT = "0057", "0056"
@@ -92,6 +93,7 @@ HOST_HELPERS = (
     "verify_final_hermetic.py",
     "verify_linux_shard.py",
     "evidence_json.py",
+    "archive_script_sources_v1.py",
 )
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _GIT = re.compile(r"[a-f0-9]{40}\Z")
@@ -251,21 +253,13 @@ def _require_host_code(files, helpers, *, need=_need):
         path = Path(__file__).with_name(name)
         need(
             not path.is_symlink()
+            and not path.is_junction()
             and path.is_file()
             and digest(path.read_bytes()) == files["scripts/" + name]["sha256"]
         )
     # Include the actual transitive script verifier closure, rather than
     # allowing an unlisted imported helper to differ from the admitted source.
-    for name, module in tuple(sys.modules.items()):
-        path = getattr(module, "__file__", None)
-        if name.startswith("scripts.") and path is not None:
-            path = Path(path)
-            need(
-                path.suffix == ".py"
-                and path.parent == Path(__file__).parent
-                and not path.is_symlink()
-            )
-            need(digest(path.read_bytes()) == files["scripts/" + path.name]["sha256"])
+    require_loaded_script_sources(files, need=need)
 
 
 def required_cases(mode, index):
