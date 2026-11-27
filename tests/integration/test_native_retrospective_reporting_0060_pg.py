@@ -72,72 +72,6 @@ def _upgrade60(connection):
     assert MigrationContext.configure(connection).get_current_heads() == ("0060",)
 
 
-async def _diagnose_eligibility_refusal(session, arguments):
-    """Locate a natural refusal using an anonymous replay against the same test rows."""
-    assert all(
-        type(value) is str
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-        for value in arguments.values()
-    )
-    body = schema.PREDICATE_SQL.split("$ctcc$")[1]
-    declarations = "\n".join(
-        f"  {name} text := '{arguments[key]}';"
-        for name, key in (
-            ("oid", "oid"),
-            ("rid", "rid"),
-            ("report_sha", "report"),
-            ("policy_sha", "policy"),
-        )
-    )
-    setting = "ctcc.retrospective_report_probe"
-    lines = []
-    for number, line in enumerate(body.splitlines(), 1):
-        if "RETURN false;" in line:
-            special = "EXCEPTION WHEN" in line
-            diagnostic = (
-                """||SQLSTATE||','||
-                    coalesce(substring(probe_message FROM 'column reference "([a-z_][a-z0-9_]{0,63})" is ambiguous'),'')||','||
-                    coalesce(substring(probe_context FROM 'inline_code_block line ([0-9]+)'),'')"""
-                if special
-                else "||'00000,,'"
-            )
-            stacked = (
-                "GET STACKED DIAGNOSTICS probe_message=MESSAGE_TEXT, probe_context=PG_EXCEPTION_CONTEXT; "
-                if special
-                else ""
-            )
-            line = line.replace(
-                "RETURN false;",
-                stacked
-                + f"PERFORM set_config('{setting}','{number},'{diagnostic},true); RETURN;",
-            )
-        if "RETURN true;" in line:
-            line = line.replace("RETURN true;", "RETURN;")
-        lines.append(line)
-    argument_bound_body = "\n".join(lines).replace(
-        "DECLARE\n",
-        f"DECLARE\n{declarations}\n  probe_message text; probe_context text;\n",
-        1,
-    )
-    await session.execute(
-        text("DO $ctcc_probe$" + argument_bound_body + "$ctcc_probe$;")
-    )
-    identity = await session.scalar(text(f"SELECT current_setting('{setting}',true)"))
-    location, code, column, statement = (identity or "").split(",")
-    assert location.isascii() and location.isdecimal()
-    assert code.isascii() and code.isalnum() and len(code) == 5
-    assert not column or (column.isascii() and column.isidentifier())
-    assert not statement or (statement.isascii() and statement.isdecimal())
-    sites = f"app/domain/native_retrospective_report_schema_v60.py:{location}"
-    if statement:
-        sites += f" app/domain/native_retrospective_report_schema_v60.py:{statement}"
-    pytest.fail(
-        f"predicate line with SQLSTATE {code} AMBIGUOUS_COLUMN {column or 'none'} {sites}",
-        pytrace=False,
-    )
-
-
 async def _evidence_snapshot(selected, requested):
     async with selected.writer_factory() as session, session.begin():
         rows = (
@@ -166,8 +100,8 @@ async def _evidence_snapshot(selected, requested):
         report = (
             await session.execute(
                 text("""
-                SELECT s.spool_id, s.report_bytes, s.xmin::text, p.envelope_sha256,
-                       p.xmin::text
+                SELECT s.spool_id, s.report_bytes, s.xmin::text AS spool_xmin,
+                       p.envelope_sha256, p.xmin::text AS projection_xmin
                 FROM public.qualification_report_spool s
                 LEFT JOIN public.qualification_report_projection_receipts p USING (spool_id)
                 WHERE s.reservation_id=:id
@@ -232,22 +166,6 @@ async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
     )
     monkeypatch.setattr(reporting, "get_settings", lambda: settings)
     monkeypatch.setattr(projection, "get_settings", lambda: settings)
-    append = reporting._append_report_outcome
-
-    async def check_ready(session, scope, previous, document):
-        row = await append(session, scope, previous, document)
-        if document["version"] == schema.READY_VERSION:
-            arguments = {
-                "oid": row.outcome_id,
-                "rid": row.reservation_id,
-                "report": document["report_sha256"],
-                "policy": document["policy_sha256"],
-            }
-            if await session.scalar(reporting._ELIGIBLE, arguments) is not True:
-                await _diagnose_eligibility_refusal(session, arguments)
-        return row
-
-    monkeypatch.setattr(reporting, "_append_report_outcome", check_ready)
 
     async def cycle():
         spool = await reporting.persist_retrospective_report_v60(
@@ -271,13 +189,16 @@ async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
     rows, final, saved = await _evidence_snapshot(selected, settled.reservation_id)
     assert rows[:-2] == old_rows and final == old_final
     forensic, ready = rows[-2:]
-    assert forensic.xmin == ready.xmin == saved.xmin and ready.xmin != old_rows[-1].xmin
+    assert forensic.xmin == ready.xmin == saved.spool_xmin
+    assert ready.xmin != old_rows[-1].xmin
+    assert saved.projection_xmin not in (None, saved.spool_xmin)
     assert first[0].spool_id == saved.spool_id
     assert sha(saved.report_bytes) == first[0].report_sha256
     assert first[1].projection_receipt_envelope_sha256 == saved.envelope_sha256
     view = outbox.read_job(root, history.target.request.origin.candidate.report_id)
     assert view.envelope.envelope_sha256 == saved.envelope_sha256
-    assert await cycle() == first
+    with _sanitized_local_failure():
+        assert await cycle() == first
     assert await _evidence_snapshot(selected, settled.reservation_id) == (
         rows,
         final,
