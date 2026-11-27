@@ -29,7 +29,9 @@ SECOND = 1_000_000_000
 SLOT0 = "slot-00000000"
 
 
-def scenario(monkeypatch, root, *, ordinal=0, clock_delay=0, mode=None, campaign=None):
+def scenario(
+    monkeypatch, tmp_path, *, ordinal=0, clock_delay=0, mode=None, campaign=None
+):
     start = datetime(2030, 1, 1, tzinfo=UTC)
     pilot = ProspectiveDevelopmentValidationPlanV1(
         plan_id="synthetic-slot-v6",
@@ -83,8 +85,11 @@ def scenario(monkeypatch, root, *, ordinal=0, clock_delay=0, mode=None, campaign
     identity = SimpleNamespace(
         plan_sha256=plan.canonical_sha256(), canonical_sha256=lambda: COLLECTION
     )
-    native_root = root.with_name(root.name + "-native")
-    journal_root = root.with_name(root.name + "-journal")
+    # Keep every fixture directory within this test case’s managed temp path.
+    result_root = tmp_path / "results"
+    native_root = tmp_path / "native"
+    journal_root = tmp_path / "journal"
+    result_root.mkdir()
     native_root.mkdir()
     journal_root.mkdir()
     calls = []
@@ -115,7 +120,7 @@ def scenario(monkeypatch, root, *, ordinal=0, clock_delay=0, mode=None, campaign
     slot.collection._OWNERS[owner] = state
     prior = []
     for index in range(ordinal):
-        child = root / f"slot-{index:08d}"
+        child = result_root / f"slot-{index:08d}"
         child.mkdir()
         coordinate = plan.coordinates[index]
         old_claim = slot._claim(
@@ -199,7 +204,7 @@ def scenario(monkeypatch, root, *, ordinal=0, clock_delay=0, mode=None, campaign
         calls.append("capture")
         assert self is owner
         assert expected_previous_receipt_sha256s == tuple(a for a, _ in prior)
-        assert (root / f"slot-{ordinal:08d}/claim.json").is_file()
+        assert (result_root / f"slot-{ordinal:08d}/claim.json").is_file()
         if mode == "cancel":
             raise asyncio.CancelledError
         asyncio.get_running_loop().call_soon(calls.append, "event_loop_yielded")
@@ -261,7 +266,7 @@ def scenario(monkeypatch, root, *, ordinal=0, clock_delay=0, mode=None, campaign
             "owner": owner,
             **plan_args,
             "expected_collection_identity_sha256": COLLECTION,
-            "result_root": root,
+            "result_root": result_root,
             "ordinal": ordinal,
             "prior_receipts": tuple(prior),
         },
@@ -282,7 +287,7 @@ async def test_readback_binds_original_decision_and_finishes_same_task(
         monkeypatch, tmp_path, ordinal=ordinal
     )
     original_pin, slot_pin = await slot.capture_prospective_devval_slot_v6(**args)
-    root = tmp_path / f"slot-{ordinal:08d}"
+    root = args["result_root"] / f"slot-{ordinal:08d}"
     assert original_pin == ORIGINAL
     assert sha((root / "receipt.json").read_bytes()) == slot_pin
     assert (root / "decision.json").read_bytes() == decision.canonical_json_bytes()
@@ -313,7 +318,7 @@ async def test_outside_due_window_never_starts_capture(
     with pytest.raises(slot.ProspectiveDevvalSlotError, match=reason):
         await slot.capture_prospective_devval_slot_v6(**args)
     assert state.stopped is stopped
-    assert not calls and not tuple(tmp_path.iterdir())
+    assert not calls and not tuple(args["result_root"].iterdir())
 
 
 @pytest.mark.asyncio
@@ -328,7 +333,9 @@ async def test_unresolved_attempt_retains_claim_and_stops(tmp_path, monkeypatch,
     with pytest.raises(error):
         await slot.capture_prospective_devval_slot_v6(**args)
     assert state.stopped
-    assert {path.name for path in (tmp_path / SLOT0).iterdir()} == {"claim.json"}
+    assert {path.name for path in (args["result_root"] / SLOT0).iterdir()} == {
+        "claim.json"
+    }
     with pytest.raises(slot.ProspectiveDevvalSlotError, match="owner_unavailable"):
         await slot.capture_prospective_devval_slot_v6(**args)
     assert calls.count("capture") == 1
@@ -351,7 +358,7 @@ async def test_late_filesystem_failure_preserves_original_decision(
     monkeypatch.setattr(slot, "_publish", reject_receipt)
     with pytest.raises(slot.ProspectiveDevvalSlotError, match="unresolved"):
         await slot.capture_prospective_devval_slot_v6(**args)
-    root = tmp_path / SLOT0
+    root = args["result_root"] / SLOT0
     assert state.stopped and "finish" in calls
     assert (root / "claim.json").is_file()
     assert (root / "decision.json").read_bytes() == decision.canonical_json_bytes()
@@ -361,7 +368,7 @@ async def test_late_filesystem_failure_preserves_original_decision(
 @pytest.mark.asyncio
 async def test_rehashed_previous_sidecar_cannot_add_authority(tmp_path, monkeypatch):
     args, calls, state, *_ = scenario(monkeypatch, tmp_path, ordinal=1)
-    receipt = tmp_path / SLOT0 / "receipt.json"
+    receipt = args["result_root"] / SLOT0 / "receipt.json"
     changed = json.loads(receipt.read_bytes())
     changed["execution_authority"] = True
     raw = canonical(changed)
@@ -393,7 +400,7 @@ async def test_late_native_readback_refusal_preserves_decision_without_receipt(
         slot.ProspectiveDevvalSlotError, match="native_readback_changed"
     ):
         await slot.capture_prospective_devval_slot_v6(**args)
-    root = tmp_path / SLOT0
+    root = args["result_root"] / SLOT0
     assert state.stopped and calls.count("capture") == 1
     assert (root / "decision.json").read_bytes() == decision.canonical_json_bytes()
     assert not (root / "receipt.json").exists()

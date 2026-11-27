@@ -183,7 +183,7 @@ async def test_campaign_slot_reuses_native_one_use_receipt_and_binds_parent(
         monkeypatch, tmp_path, ordinal=1, campaign=(campaign, 84)
     )
     original, receipt = await slot.capture_prospective_devval_campaign_slot_v6(**args)
-    root = tmp_path / "slot-00000001"
+    root = args["result_root"] / "slot-00000001"
     claim = json.loads((root / "claim.json").read_bytes())
     assert original == ORIGINAL and sha((root / "receipt.json").read_bytes()) == receipt
     assert claim["campaign_manifest_sha256"] == campaign.sha256
@@ -205,4 +205,4 @@ async def test_campaign_slot_stops_before_claim_or_get_if_plan_does_not_match_ow
         args["block_ordinal"] = 0
     with pytest.raises(slot.ProspectiveDevvalSlotError):
         await slot.capture_prospective_devval_campaign_slot_v6(**args)
-    assert calls == [] and list(tmp_path.iterdir()) == []
+    assert calls == [] and list(args["result_root"].iterdir()) == []
