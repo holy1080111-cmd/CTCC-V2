@@ -329,6 +329,11 @@ def _predicate_sql():
     result = _once(result, "ARRAY['0059']", "ARRAY['0060']")
     result = _once(
         result,
+        "SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()",
+        "SELECT db.oid FROM pg_catalog.pg_database AS db WHERE db.datname=current_database()",
+    )
+    result = _once(
+        result,
         f"public.{closure.FUNCTION}(text,timestamptz)",
         f"public.{FUNCTION}(text,text,text,text)",
     )
