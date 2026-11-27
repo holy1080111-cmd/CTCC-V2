@@ -1,18 +1,20 @@
-"""Explicit synthetic V2 snapshot replay; no native collection/publication."""
+"""Native V2 evidence from synthetic qualification inputs."""
 
+import hashlib
 import json
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from PIL import Image
 from pydantic import ValidationError
 
 from app.domain.analysis import MultiTimeframeAnalysis
 from app.domain.market import MarketSnapshot
 from app.strategies.structural_protection import select_structural_protection
 from app.trade_evidence import native_v2 as evidence
-from app.trade_evidence import renderer, service
+from app.trade_evidence import renderer, service, storage
 from app.trade_qualification.executable_quote_v2 import (
     ExecutableQuoteV2,
     RestMarkObservationV2,
@@ -22,6 +24,7 @@ from app.trade_qualification.funding_observation_v2 import (
     FundingObservationV2,
     parse_funding_observation_v2,
 )
+from tests.native_private_temp_v1 import _private_root_path
 from tests.unit.qualification_recheck_fixtures import recheck_source
 
 
@@ -177,6 +180,88 @@ def codec_snapshot(inputs):
         prepared_at=source.original_run.result.evaluated_at,
         zone_tick_size=source.original_run.policy.prefix.tick_size,
     )
+
+
+def test_native_v2_renders_and_publishes_exact_six_files_without_clobber(
+    inputs, codec_snapshot, tmp_path
+):
+    source, market, analysis, _, _ = inputs
+    snapshot = codec_snapshot
+    original = source.original_run.result.model_dump(mode="json", round_trip=True)
+    expected_snapshot = snapshot.model_dump(mode="json", round_trip=True)
+    files = evidence.render_native_evidence_v2(snapshot)
+    assert tuple(files) == storage.FILE_NAMES
+
+    root = _private_root_path(tmp_path)
+    receipt = storage.publish_evidence(root, report_id=snapshot.report_id, files=files)
+    assert receipt.status == "written"
+    directory = root / snapshot.report_id
+    readback = {path.name: path.read_bytes() for path in directory.iterdir()}
+    assert set(readback) == set(storage.FILE_NAMES)
+    assert readback == files
+    for record in receipt.files:
+        raw = readback[record.name]
+        assert record.size_bytes == len(raw)
+        assert record.sha256 == hashlib.sha256(raw).hexdigest()
+    assert receipt.report_sha256 == hashlib.sha256(readback["report.json"]).hexdigest()
+
+    report = json.loads(readback["report.json"])
+    document = report["snapshot"]
+    assert report["schema_version"] == "ctcc.trade_evidence.v1"
+    assert report["native_source_contract"] == "ctcc.native_original_candidate.v2"
+    assert report["report_id"] == original["report_id"]
+    assert report["renderer"]["renderer_version"] == renderer.LIQUIDITY_RENDERER_VERSION
+    assert report["execution_authority"] is False
+    assert report["gate_assessments_verified"] is False
+    assert report["source_authenticity_verified"] is False
+    assert document == expected_snapshot
+    assert document["qualification"] == original
+    assert len(document["qualification"]["gates"]) == 11
+    assert document["evidence_gate"] == "not_evaluated"
+    assert json.loads(document["source_json"]) == {
+        "market": market.model_dump(mode="json"),
+        "analysis": analysis.model_dump(mode="json"),
+    }
+    source_sha256 = hashlib.sha256(document["source_json"].encode("utf-8")).hexdigest()
+    assert document["source_sha256"] == source_sha256
+    candidate_bytes = json.dumps(
+        {
+            "source_sha256": source_sha256,
+            "qualification": original,
+            "detection": expected_snapshot["detection"],
+            "quote_v2": expected_snapshot["quote"],
+            "protection_audit_json": snapshot.protection_audit_json,
+            "zone_tick_size": str(snapshot.zone_tick_size),
+        },
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+        allow_nan=False,
+    ).encode("ascii")
+    assert document["candidate_sha256"] == hashlib.sha256(candidate_bytes).hexdigest()
+    assert set(report["images"]) == set(storage.PNG_NAMES)
+    for name in storage.PNG_NAMES:
+        raw = readback[name]
+        assert report["images"][name] == {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "size_bytes": len(raw),
+        }
+        with Image.open(directory / name) as image:
+            image.load()
+            assert image.info["Software"] == renderer.LIQUIDITY_RENDERER_VERSION
+            assert image.info["SourceSHA256"] == source_sha256
+            if name == "summary.png":
+                assert image.size == renderer.LIQUIDITY_SUMMARY_SIZE
+
+    repeated = storage.publish_evidence(root, report_id=snapshot.report_id, files=files)
+    assert repeated.status == "already_present"
+    changed = {**files, "report.json": files["report.json"] + b"\n"}
+    with pytest.raises(
+        storage.EvidencePublicationError, match="existing evidence conflicts"
+    ):
+        storage.publish_evidence(root, report_id=snapshot.report_id, files=changed)
+    assert readback == {path.name: path.read_bytes() for path in directory.iterdir()}
+    assert snapshot.model_dump(mode="json", round_trip=True) == expected_snapshot
 
 
 def test_native_v2_full_json_and_instance_roundtrip_preserves_fixed_metadata(
