@@ -27,6 +27,11 @@ journal, closure and numerical forensics before the HTTP result may say
 
 Any reporting/commit/readback failure leaves reporting pending. It cannot
 change the confirmed exchange/flat/resource result or cause another order.
+If the optional report capture fails after the GET and pool closure checks,
+the coordinator rechecks the original owner, pool and history identities
+before retiring the core recovery records. The failed report capture is
+discarded. A fresh recovery can retry reporting under the same SQL and
+independent readback rules.
 The existing independent projector and outbox worker perform filesystem and
 Notion delivery. Their existing no-clobber, idempotency and accepted-evidence
 rules still apply. An accepted spool is never replaced; inconsistent bytes

@@ -3367,23 +3367,40 @@ async def _dispose_completed_recovery_v1(service, caller, attempt, result):
             and _repository._RECOVERY_CLOSE_HISTORIES_V1.get(binding)
             is state.get("recovery_close_history")
         )
-        report_cap = state.get("protective_report_writer")
+        report_cap = state.pop("protective_report_writer", None)
         if report_cap is not None:
-            from app.database.repositories import (
-                native_protective_reporting_owner_v58 as protective_report,
+            retired_reader, retired_custody = (
+                reader.sync_engine.pool,
+                custody.sync_engine.pool,
             )
+            try:
+                from app.database.repositories import (
+                    native_protective_reporting_owner_v58 as protective_report,
+                )
 
-            protective_report.capture_actual_protective_read_cleanup_v58(
-                report_cap,
-                caller=caller,
-                source=source,
-                record=record,
-                read_set=read_set,
-                pages=pages,
-                pools=pools,
-                started=started,
-                key=_PROTECTIVE_REPORT_KEY_V58,
-            )
+                protective_report.capture_actual_protective_read_cleanup_v58(
+                    report_cap,
+                    caller=caller,
+                    source=source,
+                    record=record,
+                    read_set=read_set,
+                    pages=pages,
+                    pools=pools,
+                    started=started,
+                    key=_PROTECTIVE_REPORT_KEY_V58,
+                )
+            except Exception:  # noqa: BLE001 -- Failed optional capture leaves only the report pending.
+                report_cap = None
+                caller["protective_report_status"] = "pending"
+                check_owners()
+                _need(
+                    reader.sync_engine.pool is retired_reader
+                    and custody.sync_engine.pool is retired_custody
+                    and _repository._RECOVERY_HISTORY_BUFFERS_V1.get(binding)
+                    is state.get("recovery_history_retained")
+                    and _repository._RECOVERY_CLOSE_HISTORIES_V1.get(binding)
+                    is state.get("recovery_close_history")
+                )
         if (
             state.get("verified_normal_protected_recovery") is not None
             and result.risk_hold_retained is False

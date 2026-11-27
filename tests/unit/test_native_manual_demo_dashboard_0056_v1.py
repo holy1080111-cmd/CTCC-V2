@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 from decimal import Decimal
 from html.parser import HTMLParser
 from types import SimpleNamespace
@@ -19,6 +21,8 @@ from app.demo_automation.native_requests_v2 import (
     NativeDemoClearStopRequestV2,
     NativeDemoConfigureLeverageRequestV1,
     NativeDemoCounterInitializationRequestV2,
+    NativeDemoProtectedEntryResultV1,
+    NativeDemoRecoveryResultV1,
     NativeDemoStrategyV2,
 )
 
@@ -238,3 +242,213 @@ async def test_asgi_dashboard_is_guarded_by_actual_startup_flag(monkeypatch, rea
                     response.json()["detail"]
                     == "native_manual_demo_recovery_unconfirmed"
                 )
+
+
+_PROTECTED_HOLD_DOM_PROBE = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const {script, config, held, historical, matched} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const controls = new Map();
+const control = () => ({
+  value: '', disabled: false, hidden: true, events: {},
+  addEventListener(name, listener) { this.events[name] = listener; },
+  replaceChildren(...children) { this.children = children; }
+});
+function get(id) {
+  if (!controls.has(id)) controls.set(id, control());
+  return controls.get(id);
+}
+const root = '/api/demo-automation';
+const journalRoute = root + '/native/journal?limit=100';
+const statusRoute = root + '/status';
+const reconcileRoute = root + '/native/reconcile';
+const replies = [];
+const calls = [];
+vm.runInNewContext(script, {
+  document: {getElementById: get, createElement: control},
+  fetch: async (path, options) => {
+    calls.push({path, method: options.method, body: options.body && JSON.parse(options.body)});
+    const [expected, answer] = replies.shift();
+    assert.equal(path, expected);
+    return {
+      ok: true,
+      headers: {get: () => 'application/json'},
+      text: async () => JSON.stringify(await answer)
+    };
+  }
+});
+function click(id, path, reply) {
+  assert.equal(get(id).disabled, false, id);
+  replies.push([path, reply]);
+  return get(id).events.click();
+}
+function defer() {
+  let resolve;
+  const promise = new Promise(accept => { resolve = accept; });
+  return {promise, resolve};
+}
+const status = {recovered: true, armed: false, emergency_stop: false, locked: false};
+const journal = {
+  schema_version: 'ctcc.native_journal_readout.v1',
+  database_head: '0058',
+  account_binding_sha256: 'd'.repeat(64),
+  execution_authority: false,
+  order_retry_authority: false,
+  account_complete: false,
+  entries: [{
+    reservation_id: historical.reservation_id,
+    instrument_id: config.symbols[0],
+    direction: 'long',
+    local_state: 'reconciled_flat',
+    protection_status: 'NOT_RECHECKED'
+  }],
+  total_native: 1, unresolved_native: 0, unresolved_other: 0, truncated: false, limit: 100
+};
+function assertPositiveBlocked() {
+  for (const id of ['clearStop', 'initializeCounter', 'configureLeverage', 'armExecute', 'entryHold']) {
+    assert.equal(get(id).disabled, true, id);
+  }
+}
+function assertBlocked() {
+  assertPositiveBlocked();
+  assert.equal(get('stop').disabled, false);
+  assert.equal(get('emergencyStop').disabled, false);
+  assert.equal(get('uncertain').hidden, true);
+}
+(async () => {
+  get('token').value = 't'.repeat(31) + '1';
+  get('token').events.input();
+  await click('refresh', statusRoute, status);
+  await click('loadJournal', journalRoute, journal);
+  get('instrument').value = config.symbols[0];
+  get('strategy').value = config.strategies[0];
+  get('contracts').value = '1';
+  get('leverage').value = '3';
+  get('armPhrase').value = config.phrases.arm;
+  get('executePhrase').value = config.phrases.execute;
+  get('holdPhrase').value = config.phrases.hold;
+  const pendingEntry = defer();
+  const entry = click('entryHold', root + '/native/entry-hold', pendingEntry.promise);
+  assertBlocked();
+  pendingEntry.resolve(held);
+  await entry;
+  assert.equal(get('reservation').value, held.reservation_id);
+  assertBlocked();
+
+  get('journalSelection').value = historical.reservation_id;
+  get('journalSelection').events.change();
+  await click('reconcile', reconcileRoute, historical);
+  assert.deepEqual(calls.at(-1).body, {reservation_id: historical.reservation_id});
+  await click('refresh', statusRoute, status);
+  await click('loadJournal', journalRoute, journal);
+  assertBlocked();
+  assert.ok(get('resultMessage').textContent.includes(held.reservation_id));
+
+  get('reservation').value = held.reservation_id;
+  get('reservation').events.input();
+  await click('reconcile', reconcileRoute, {...matched, fresh_resource_cleanup_confirmed: false});
+  assert.deepEqual(calls.at(-1).body, {reservation_id: held.reservation_id});
+  await click('refresh', statusRoute, status);
+  await click('loadJournal', journalRoute, journal);
+  assertBlocked();
+
+  const priorStatus = defer();
+  const priorJournal = defer();
+  const statusRead = click('refresh', statusRoute, priorStatus.promise);
+  const journalRead = click('loadJournal', journalRoute, priorJournal.promise);
+  await click('reconcile', reconcileRoute, matched);
+  priorStatus.resolve(status);
+  priorJournal.resolve(journal);
+  await Promise.all([statusRead, journalRead]);
+  assertBlocked();
+  assert.equal(get('recoveredState').textContent, '未知');
+  await click('refresh', statusRoute, status);
+  assertBlocked();
+  await click('loadJournal', journalRoute, journal);
+  assert.equal(get('entryHold').disabled, false);
+  assert.equal(get('armExecute').disabled, false);
+
+  for (const emergency of [false, true]) {
+    const before = defer();
+    const during = defer();
+    const stopping = defer();
+    const earlyRead = click('refresh', statusRoute, before.promise);
+    if (emergency) get('emergencyPhrase').value = config.phrases.emergency;
+    const safety = click(
+      emergency ? 'emergencyStop' : 'stop',
+      root + (emergency ? '/emergency-stop' : '/stop'),
+      stopping.promise
+    );
+    const overlappingRead = click('refresh', statusRoute, during.promise);
+    assertPositiveBlocked();
+    assert.equal(get('armState').textContent, '未知');
+    assert.equal(get('stop').disabled, true);
+    assert.equal(get('emergencyStop').disabled, true);
+    const countBeforeBlockedAction = calls.length;
+    get('clearPhrase').value = config.phrases.clear;
+    await get('clearStop').events.click();
+    assert.equal(calls.length, countBeforeBlockedAction);
+    assert.equal(get('clearPhrase').value, config.phrases.clear);
+
+    stopping.resolve({...status, emergency_stop: emergency, locked: emergency});
+    await safety;
+    before.resolve(emergency ? status : {...status, armed: true});
+    during.resolve(emergency ? status : {...status, armed: true});
+    await Promise.all([earlyRead, overlappingRead]);
+    assert.equal(get('armState').textContent, '未 Arm');
+    assert.equal(get('stopState').textContent, emergency ? '已停止' : '未觸發');
+    assert.equal(get('entryHold').disabled, emergency);
+    assert.equal(get('armExecute').disabled, emergency);
+    assert.equal(get('stop').disabled, false);
+    assert.equal(get('emergencyStop').disabled, false);
+  }
+  assert.equal(replies.length, 0);
+  assert.equal(calls.filter(call => call.path === root + '/native/entry-hold').length, 1);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+
+
+def test_protected_hold_reconcile_is_bound_to_original_reservation_and_fresh_reads():
+    _, _, script, _, config = rendered()
+    hold = NativeDemoProtectedEntryResultV1(
+        invocation_id="synthetic-entry",
+        reservation_id="a" * 64,
+        hold_outcome_id="e" * 64,
+        cleanup_outcome_id="f" * 64,
+    )
+    historical = NativeDemoRecoveryResultV1(
+        invocation_id="synthetic-recovery",
+        reservation_id="b" * 64,
+        classification="original_oco_full_exit_flat_previously_reconciled",
+        outcome_id="c" * 64,
+        receipt_sha256="d" * 64,
+        risk_hold_retained=False,
+        fresh_resource_cleanup_confirmed=True,
+    )
+    matched = historical.model_copy(
+        update={
+            "reservation_id": hold.reservation_id,
+            "classification": "original_oco_full_exit_flat",
+        }
+    )
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the browser-script regression")
+    result = subprocess.run(
+        [node, "-e", _PROTECTED_HOLD_DOM_PROBE],
+        input=json.dumps(
+            {
+                "script": script,
+                "config": config,
+                "held": hold.model_dump(),
+                "historical": historical.model_dump(),
+                "matched": matched.model_dump(),
+            }
+        ),
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

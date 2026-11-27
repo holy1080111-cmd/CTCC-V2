@@ -57,7 +57,9 @@ _SCRIPT = r"""
   let busy = false;
   let safetyBusy = false;
   let uncertain = false;
-  let protectedHold = false;
+  let protectedReservation = null;
+  let exposureRevision = 0;
+  let statusRevision = 0;
   let journalPending = null;
   const journalBlocked = () => journalPending === 'unknown' || journalPending > 0;
   const positive = ['clearStop', 'initializeCounter', 'configureLeverage', 'armExecute', 'entryHold'];
@@ -66,7 +68,7 @@ _SCRIPT = r"""
   const ready = () => status && status.recovered === true && status.armed === false;
   function update() {
     const auth = token().length >= 32;
-    for (const id of positive) el(id).disabled = !auth || !ready() || busy || uncertain || protectedHold || journalBlocked();
+    for (const id of positive) el(id).disabled = !auth || !ready() || busy || safetyBusy || uncertain || protectedReservation !== null || journalBlocked();
     el('armExecute').disabled = el('armExecute').disabled || !config.execution_enabled || status.emergency_stop !== false || status.locked !== false;
     el('configureLeverage').disabled = el('configureLeverage').disabled || !config.execution_enabled || status.emergency_stop !== false || status.locked !== false;
     el('entryHold').disabled = el('entryHold').disabled || !config.execution_enabled || status.emergency_stop !== false || status.locked !== false;
@@ -106,6 +108,7 @@ _SCRIPT = r"""
     update();
   }
   function forgetStatus() {
+    statusRevision++;
     status = null;
     for (const id of ['recoveredState','armState','stopState','lockState']) el(id).textContent = '未知';
     el('statusMessage').textContent = '尚未讀取狀態。';
@@ -173,7 +176,7 @@ _SCRIPT = r"""
     const invocation = typeof value.invocation_id === 'string' && value.invocation_id.length > 0 && value.invocation_id.length <= 128;
     if (action === 'entry-hold') {
       if (invocation && value.action === 'entry_hold' && value.status === 'protected_hold' && value.classification === 'original_position_protected_hold_retained' && digest(value.reservation_id) && digest(value.hold_outcome_id) && digest(value.cleanup_outcome_id) && value.risk_hold_retained === true && value.entry_authority_revoked === true && value.execution_complete === false && value.execution_authority === false && value.order_retry_authority === false) {
-        protectedHold = true; el('reservation').value = value.reservation_id; return;
+        protectedReservation = value.reservation_id; el('reservation').value = value.reservation_id; return;
       }
       if (invocation && value.action === 'arm_execute' && value.status === 'zero_fill_flat_settled' && value.classification === 'terminal_zero_fill_flat_settled' && digest(value.closure_outcome_id) && digest(value.cleanup_outcome_id) && value.execution_complete === true && value.risk_hold_retained === false) return;
       latch(); throw Error('持倉或保護結果尚未確認。新增曝險已鎖定，請使用對帳編號核對；請勿重送。');
@@ -189,7 +192,7 @@ _SCRIPT = r"""
       if (invocation && value.action === 'configure_leverage' && ['settled','no_change'].includes(value.classification) && digest(value.configuration_outcome_id) && digest(value.receipt_sha256) && value.execution_authority === false && value.order_retry_authority === false) return;
     } else if (action === 'reconcile') {
       if (invocation && value.status === 'reconciliation_data' && value.reservation_id === body.reservation_id && digest(value.outcome_id) && digest(value.receipt_sha256) && typeof value.risk_hold_retained === 'boolean' && value.execution_authority === false && value.order_retry_authority === false && value.execution_complete === false) {
-        if (protectedHold && value.risk_hold_retained === false && value.fresh_resource_cleanup_confirmed === true && ['original_oco_full_exit_flat','original_oco_full_exit_flat_previously_reconciled'].includes(value.classification)) protectedHold = false;
+        if (value.reservation_id === protectedReservation && value.risk_hold_retained === false && value.fresh_resource_cleanup_confirmed === true && ['original_oco_full_exit_flat','original_oco_full_exit_flat_previously_reconciled'].includes(value.classification)) protectedReservation = null;
         return;
       }
     } else if (invocation && value.action === (action === 'clear-stop' ? 'clear_stop' : 'initialize_policy_counter') && value.status === 'operator_command_recorded_disarmed' && value.execution_complete === false) return;
@@ -198,50 +201,77 @@ _SCRIPT = r"""
   }
   async function action(name, makeBody) {
     if (busy || (uncertain && name !== 'reconcile')) return;
-    if (name !== 'reconcile' && (protectedHold || journalBlocked() || !ready() || (['arm-execute','entry-hold','configure-leverage'].includes(name) && (!config.execution_enabled || status.emergency_stop !== false || status.locked !== false)))) {
+    if (name !== 'reconcile' && (safetyBusy || protectedReservation !== null || journalBlocked() || !ready() || (['arm-execute','entry-hold','configure-leverage'].includes(name) && (!config.execution_enabled || status.emergency_stop !== false || status.locked !== false)))) {
       el('resultMessage').textContent = '請先重新讀取已恢復且未 Arm 的狀態，並完成必要設定。'; return;
     }
     let body;
     try { body = makeBody(); }
     catch (error) { el('resultMessage').textContent = error.message; return; }
+    const changesExposure = ['arm-execute','entry-hold','reconcile'].includes(name);
     busy = true; update();
     el('resultMessage').textContent = '已送出一次操作，等待伺服器回覆；不會自動重試。';
     try {
       const value = await request('/api/demo-automation/native/' + name, 'POST', body);
       show('result', value);
       accepted(name, value, body);
-      el('resultMessage').textContent = protectedHold ? '已保留原 TP／SL 保護持倉，進場權限已撤銷。請保留對帳編號，使用對帳追蹤；不會自動平倉或加單。' : name === 'reconcile' ? '已取得對帳回覆。此頁不會據此自動解除不確定鎖定或重送。' : '已收到伺服器確認回覆。繼續操作前請重新讀取狀態。';
-      forgetStatus();
+      el('resultMessage').textContent = protectedReservation !== null ? '已保留原 TP／SL 保護持倉，進場權限已撤銷。請追蹤原預留 ID ' + protectedReservation + '；不會自動平倉或加單。' : name === 'reconcile' ? '已取得對帳回覆。此頁不會據此自動解除不確定鎖定或重送。' : '已收到伺服器確認回覆。繼續操作前請重新讀取狀態。';
+      if (!changesExposure) forgetStatus();
     } catch (error) { el('resultMessage').textContent = error.message; }
-    finally { busy = false; update(); }
+    finally {
+      if (changesExposure) {
+        exposureRevision++;
+        journalPending = 'unknown';
+        el('journalMessage').textContent = '請重新讀取本機紀錄與目前狀態。';
+        forgetStatus();
+      }
+      busy = false; update();
+    }
   }
   async function safety(emergency) {
     if (safetyBusy) return;
     let body;
     try { if (emergency) body = {confirmation:clearPhrase('emergencyPhrase',config.phrases.emergency)}; }
     catch (error) { el('safetyMessage').textContent = error.message; return; }
-    safetyBusy = true; update();
+    safetyBusy = true;
+    forgetStatus();
+    const revision = statusRevision;
     try {
       const value = await request('/api/demo-automation/' + (emergency ? 'emergency-stop' : 'stop'), 'POST', body);
       checkedStatus(value);
       if (value.armed !== false || (emergency && value.emergency_stop !== true)) { latch(); throw Error('停止狀態尚未確認。請保留紀錄並對帳。'); }
       show('safetyResult',value);
-      renderStatus(value);
+      if (revision === statusRevision) renderStatus(value);
       el('safetyMessage').textContent = emergency ? '伺服器已確認緊急停止。保護與對帳紀錄仍保留。' : '伺服器已確認停止；如有未決結果，仍須對帳。';
-    } catch (error) { latch(); el('safetyMessage').textContent = error.message; }
-    finally { safetyBusy = false; update(); }
+    } catch (error) { forgetStatus(); latch(); el('safetyMessage').textContent = error.message; }
+    finally {
+      statusRevision++;
+      safetyBusy = false;
+      update();
+    }
   }
   el('token').addEventListener('input',forgetStatus);
   el('forget').addEventListener('click',() => { el('token').value = ''; forgetStatus(); });
   el('reservation').addEventListener('input',update);
   el('refresh').addEventListener('click',async () => {
-    try { renderStatus(await request('/api/demo-automation/status')); }
-    catch (error) { forgetStatus(); el('statusMessage').textContent = error.message; }
+    const revision = statusRevision;
+    try {
+      const value = await request('/api/demo-automation/status');
+      if (!safetyBusy && revision === statusRevision) renderStatus(value);
+    }
+    catch (error) {
+      if (!safetyBusy && revision === statusRevision) { forgetStatus(); el('statusMessage').textContent = error.message; }
+    }
   });
   el('loadJournal').addEventListener('click',async () => {
     if (busy) return;
-    try { renderJournal(await request('/api/demo-automation/native/journal?limit=100')); }
-    catch (error) { journalPending = 'unknown'; el('journalMessage').textContent = error.message; update(); }
+    const revision = exposureRevision;
+    try {
+      const value = await request('/api/demo-automation/native/journal?limit=100');
+      if (revision === exposureRevision) renderJournal(value);
+    }
+    catch (error) {
+      if (revision === exposureRevision) { journalPending = 'unknown'; el('journalMessage').textContent = error.message; update(); }
+    }
   });
   el('journalSelection').addEventListener('change',() => {
     const value = el('journalSelection').value;

@@ -147,7 +147,16 @@ def _recovery_journal(lease):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late_failure", (False, True))
 @pytest.mark.parametrize(
-    "reporting_result", ("not_applicable", "saved", "failure", "cancelled")
+    "reporting_result",
+    (
+        "not_applicable",
+        "saved",
+        "failure",
+        "cancelled",
+        "capture_failure",
+        "capture_guard_drift",
+        "capture_cancelled",
+    ),
 )
 async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_failure(
     monkeypatch,
@@ -176,7 +185,7 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
     )
     with monkeypatch.context() as patches:
         try:
-            binding, generation = object(), object()
+            binding, generation, unexpected_generation = object(), object(), object()
             selection = object.__new__(post._selector.ConfiguredDemoIdentitySelectionV2)
             initial, fresh = _recovery_journal("initial"), _recovery_journal("fresh")
             selector_client = SimpleNamespace(
@@ -296,9 +305,18 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
                 def capture(actual, **kwargs):
                     assert actual is cap
                     assert post._UNKNOWN[binding] is state
+                    assert "protective_report_writer" not in state
                     assert custody.sync_engine.pool is not pools[1]
                     assert kwargs["key"] is post._PROTECTIVE_REPORT_KEY_V58
                     report_calls.append("captured")
+                    if reporting_result == "capture_guard_drift":
+                        source._RECOVERY_SELECTION_USES_V6[selection] = (
+                            unexpected_generation
+                        )
+                    if reporting_result in {"capture_failure", "capture_guard_drift"}:
+                        raise ValueError("synthetic report capture failure")
+                    if reporting_result == "capture_cancelled":
+                        raise asyncio.CancelledError
 
                 def retired(actual, *, key):
                     assert actual is cap and key is post._PROTECTIVE_REPORT_KEY_V58
@@ -368,6 +386,30 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
                     else "pending"
                 )
                 assert "protective_report_spool_id" not in caller
+            elif reporting_result in {"capture_guard_drift", "capture_cancelled"}:
+                refusal = (
+                    post.NativePostsubmitError
+                    if reporting_result == "capture_guard_drift"
+                    else asyncio.CancelledError
+                )
+                with pytest.raises(refusal):
+                    await post._dispose_completed_recovery_v1(
+                        object(), caller, attempt, result
+                    )
+                assert post._UNKNOWN[binding] is state
+                assert post._selector._SELECTIONS[selection] is selector
+                assert post._caller._HELD[caller["id"]] is caller
+                assert source._RECONCILIATION_READ_V6[generation] is record
+                assert source._RECOVERY_SELECTION_USES_V6[selection] is (
+                    unexpected_generation
+                    if reporting_result == "capture_guard_drift"
+                    else generation
+                )
+                assert "protective_report_writer" not in state
+                assert caller["fresh_resource_cleanup"] == "pending"
+                assert caller["protective_report_status"] == "pending"
+                assert "protective_report_spool_id" not in caller
+                assert report_calls == ["captured"]
             else:
                 if reporting_result == "cancelled":
                     with pytest.raises(asyncio.CancelledError):
@@ -391,23 +433,21 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
                 )
                 assert post._repository._RECOVERY_HISTORY_BUFFERS_V1 == {}
                 assert custody.sync_engine.pool is not pools[1]
+                assert "protective_report_writer" not in state
                 assert caller["fresh_resource_cleanup"] == "confirmed"
                 if reporting_result != "not_applicable":
-                    assert report_calls == [
-                        "captured",
-                        "ram_marker_retired",
-                        "retired",
-                        "independent_writer",
-                    ]
+                    expected_calls = ["captured", "ram_marker_retired"]
+                    if reporting_result != "capture_failure":
+                        expected_calls += ["retired", "independent_writer"]
+                    assert report_calls == expected_calls
                     assert caller["protective_report_status"] == (
                         "pending"
-                        if reporting_result in {"failure", "cancelled"}
+                        if reporting_result
+                        in {"failure", "cancelled", "capture_failure"}
                         else "durable_pending_projection"
                     )
                     assert caller.get("protective_report_spool_id") == (
-                        None
-                        if reporting_result in {"failure", "cancelled"}
-                        else "c" * 64
+                        "c" * 64 if reporting_result == "saved" else None
                     )
             assert reads == [(initial, "initial"), (fresh, "fresh")]
             assert reader.sync_engine.pool is not pools[0]

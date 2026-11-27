@@ -47,14 +47,21 @@ historical process's sockets. The UI clears its known protected-position latch
 only for this exact terminal classification with verified fresh-resource cleanup;
 generic successful requests do not unlock another entry.
 
-Remaining acceptance work is explicit: the actual combined DB0058 catalog/profile
-adapter, actual PostgreSQL positive journal/proof integration, original OCO venue
-semantics and the protective-exit forensic/report-outbox admission require their
-own completed checks. The existing own-close forensic adapter is not treated as
-evidence for an original protective exit. MFE, MAE and other unobserved values
-remain incomplete. No live order or Demo order is executed by the tests here.
+The generic protected-fill observation and the normal-hold lineage currently
+commit separately. If the process stops between those commits, the generic
+observation is preserved and the reservation remains uncertain. Normal-hold
+recovery requires the separate durable lineage to establish the authorized
+operation.
 
-The authored isolated PostgreSQL schema test is collection-only until the
-explicit TLS integration lane executes the actual combined DB0058 migration.
-Synthetic unit/DOM checks validate request binding, refusal ordering, source
-facts and UI latches; they do not establish authenticated venue provenance.
+An isolated PostgreSQL 17.11 TLS run at `026dd8d3` exercised the installed DB0058
+roles and triggers with a declared synthetic protected short in long/short
+position mode. The public original-OCO test resolved the reservation to flat,
+appended a subsequent journal record, and independently read back the result
+and the same installed catalog. It selected
+`test_actual0058_public_original_oco_closure_and_new_postflat_journal_preserve_lineage[_template3]`.
+
+The original-OCO reporting path has separate synthetic raw-journal and spool
+checks in [the DB0058 reporting guide](native_original_oco_reporting_0058.md).
+MFE, MAE and other unobserved values remain incomplete. Request binding,
+refusal ordering and the dashboard latch also have offline tests. Actual venue
+OCO semantics and authenticated end-to-end Demo acceptance remain pending.
