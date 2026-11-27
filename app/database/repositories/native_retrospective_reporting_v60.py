@@ -299,9 +299,7 @@ async def _replay_spool(session, spool, data):
 async def replay_retrospective_terminal_spool_data_v60(session, spool):
     """Call only inside the exact verified reporting writer transaction."""
     _need(type(spool) is Spool and spool.eligible is True)
-    reservation = await session.get(
-        Reservation, spool.reservation_id, populate_existing=True
-    )
+    _, reservation = await _lock_stopped_scope(session, spool.reservation_id)
     return await _replay_spool(
         session, spool, await _load_closure_report(session, reservation)
     )
@@ -469,7 +467,6 @@ async def persist_retrospective_report_v60(selected, *, expected_roles, reservat
                     readback, engine, roles, names, route, profile=profile
                 ),
             ):
-                await _lock_stopped_scope(readback, requested)
                 observed_xid = await readback.scalar(_XID)
                 _need(
                     readback is not session
