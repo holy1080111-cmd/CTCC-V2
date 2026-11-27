@@ -35,6 +35,7 @@ from app.demo_automation.native_server_selectors_v2 import (
 from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_protective_hold_schema_v58 as hold_schema
 from app.domain.source_primitives import canonical, decode, sha
+from app.trade_evidence import native_closed_forensics_v55 as forensics
 from app.trade_qualification import demo_control as control
 from app.trade_qualification import native_postsubmit_reconciliation_v1 as native
 from app.trade_qualification import native_reconciliation_facts_v1 as facts
@@ -736,6 +737,22 @@ async def test_actual0059_retrospective_oco_sql_release_and_replay(
         assert replay.assessment.receipt_json == closed.assessment.receipt_json
         assert replay.observations == closed.observations
         assert replay.read_metadata[8] != closed.read_metadata[8]
+        first_report = forensics.reconstruct_native_retrospective_oco_forensics_v59(
+            journal.target, closed.observations
+        )
+        replay_report = forensics.reconstruct_native_retrospective_oco_forensics_v59(
+            journal.target, replay.observations
+        )
+        report = decode(replay_report.receipt_json, 140000)
+        assert replay_report.receipt_json == first_report.receipt_json
+        assert report["terminal_assessment_sha256"] == settled.receipt_sha256
+        assert report["intent_sha256"] == journal.target.intent_sha256
+        assert report["reservation_id"] == settled.reservation_id
+        assert replay_report.analysis.position_status == "flat"
+        assert replay_report.analysis.pnl.value is None
+        assert (
+            replay_report.report_eligible is replay_report.execution_authority is False
+        )
         async with selected.writer_factory() as session, session.begin():
             after = (
                 (

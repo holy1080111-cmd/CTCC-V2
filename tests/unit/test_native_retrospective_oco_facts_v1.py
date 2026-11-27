@@ -7,6 +7,8 @@ from urllib.parse import urlencode
 import pytest
 
 from app.domain.source_primitives import canonical, decode
+from app.trade_evidence import native_closed_forensics_v55 as forensics
+from app.trade_evidence.native_forensics_v2 import NativeForensicsError
 from app.trade_qualification import control_bound_ledger as bound
 from app.trade_qualification import demo_control as control
 from app.trade_qualification import native_close_contracts_v1 as chronology
@@ -221,6 +223,86 @@ def test_retrospective_original_oco_uses_terminal_chain_and_keeps_prior_state_un
 def test_unmarked_original_intent_cannot_use_retrospective_oco_path(target, records):
     with pytest.raises(facts.NativeReconciliationFactsError):
         retrospective.assess_retrospective_original_oco_exit_v1(target, records)
+
+
+def test_retrospective_forensics_replays_terminal_fills_without_claiming_active_hold(
+    marked_target, records
+):
+    result = forensics.reconstruct_native_retrospective_oco_forensics_v59(
+        marked_target, records
+    )
+    assert type(result) is forensics.NativeRetrospectiveOCOForensicsDataV59
+    document = decode(result.receipt_json)
+    assert document["version"] == forensics.RETROSPECTIVE_FORENSICS_VERSION
+    assert document["report_id"] == marked_target.request.origin.candidate.report_id
+    assert document["g12_report_sha256"] == marked_target.request.origin.report_sha256
+    assert document["r7_proof_sha256"] == marked_target.request.r7_proof_sha256
+    assert document["terminal_assessment_json"].encode() == (
+        retrospective.assess_retrospective_original_oco_exit_v1(
+            marked_target, records
+        ).receipt_json
+    )
+    assert document["original_entry_forensics_sha256"] is None
+    assert document["prior_active_protection_state"] is None
+    assert document["holding_duration_ms"] > 0
+    assert (
+        document["posted_funding_basis"] == "bill_generation_cashflow_not_accrual_time"
+    )
+    assert len({link["fill_evidence_id"] for link in document["source_links"]}) == 2
+    assert result.analysis.position_status == "flat"
+    assert result.analysis.exit_reason == "take_profit"
+    assert result.analysis.gross_realized_pnl.value == 0
+    assert result.analysis.metrics_complete is False
+    assert result.analysis.funding.value is result.analysis.pnl.value is None
+    assert result.analysis.mfe.value is result.analysis.mae.value is None
+    assert result.report_eligible is result.execution_authority is False
+    assert (
+        forensics.reconstruct_native_retrospective_oco_forensics_v59(
+            marked_target, records
+        ).receipt_json
+        == result.receipt_json
+    )
+
+
+def test_retrospective_forensics_counts_each_fill_fee_and_rebate_once(
+    marked_target, records
+):
+    fills = (
+        "fills_recent",
+        "fills_history",
+        "exit_fills_recent",
+        "exit_fills_history",
+        "exit_all_fills_recent",
+        "exit_all_fills_history",
+    )
+    rates = {"10001": "0.002", "10002": "-0.012"}
+    observed = _mutate(records, fills, lambda row: row.update(fee=rates[row["ordId"]]))
+    result = forensics.reconstruct_native_retrospective_oco_forensics_v59(
+        marked_target, observed
+    )
+    document = decode(result.receipt_json)
+    assert document["fees_debited_signed"] == {"numerator": "-3", "denominator": "250"}
+    assert document["rebates_credited_signed"] == {
+        "numerator": "1",
+        "denominator": "500",
+    }
+    assert len(result.analysis.inputs.cashflows) == 2
+    assert result.analysis.fees.numerator == "-1"
+    assert result.analysis.fees.denominator == "100"
+    assert result.analysis.pnl.value is None
+
+
+@pytest.mark.parametrize("omitted", ("exit_bills_archive", "exit_all_fills_history"))
+def test_retrospective_forensics_refuses_missing_terminal_source(
+    marked_target, records, omitted
+):
+    incomplete = tuple(item for item in records if item[0] != omitted)
+    with pytest.raises(
+        NativeForensicsError, match="^native_closed_forensics_reconstruction_invalid$"
+    ):
+        forensics.reconstruct_native_retrospective_oco_forensics_v59(
+            marked_target, incomplete
+        )
 
 
 @pytest.mark.parametrize(

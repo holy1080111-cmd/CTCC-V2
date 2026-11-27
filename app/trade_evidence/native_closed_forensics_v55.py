@@ -6,8 +6,10 @@ the unique close intent, terminal closure and final resource cleanup readback.
 """
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal
 from enum import Enum
+from fractions import Fraction
 
 from app.domain.source_primitives import canonical, decode, sha
 from app.trade_evidence import execution_forensics as execution
@@ -16,6 +18,9 @@ from app.trade_evidence import native_forensics_v2 as entry
 from app.trade_qualification import native_close_final_facts_v1 as closing
 from app.trade_qualification import native_protective_exit_facts_v1 as protective
 from app.trade_qualification import native_reconciliation_facts_v1 as facts
+from app.trade_qualification import native_retrospective_oco_facts_v1 as retrospective
+
+RETROSPECTIVE_FORENSICS_VERSION = "ctcc.native_retrospective_oco_forensics.v59"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -28,9 +33,15 @@ class NativeClosedForensicsDataV55:
     order_retry_authority: bool = field(default=False, init=False)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class NativeRetrospectiveOCOForensicsDataV59(NativeClosedForensicsDataV55):
+    pass
+
+
 class ClosedForensicsProfileV1(Enum):
     OWN_CLOSE = "own_close"
     ORIGINAL_OCO = "original_oco"
+    RETROSPECTIVE_OCO = "retrospective_oco"
 
 
 def _reconstruct_closed_forensics_profile(
@@ -45,10 +56,22 @@ def _reconstruct_closed_forensics_profile(
     try:
         if type(profile) is not ClosedForensicsProfileV1:
             raise ValueError("closed_forensics_profile_required")
-        original_oco = profile is ClosedForensicsProfileV1.ORIGINAL_OCO
-        if original_oco:
-            if preflight is not None or close_intent_json is not None:
-                raise ValueError("original_oco_cannot_use_local_close_intent")
+        retrospective_oco = profile is ClosedForensicsProfileV1.RETROSPECTIVE_OCO
+        original_oco = profile is not ClosedForensicsProfileV1.OWN_CLOSE
+        if original_oco and (preflight is not None or close_intent_json is not None):
+            raise ValueError("original_oco_cannot_use_local_close_intent")
+        if retrospective_oco:
+            facts.need(
+                original is None, "retrospective_oco_cannot_claim_active_protection"
+            )
+            actual = retrospective.assess_retrospective_original_oco_exit_v1(
+                target, final
+            )
+            candidate = entry._original_candidate(
+                facts.wire.checked_request(target.request)
+            )
+            initial_receipt = None
+        elif original_oco:
             actual = protective.assess_original_protective_exit_v1(
                 target, original, final
             )
@@ -56,16 +79,23 @@ def _reconstruct_closed_forensics_profile(
             actual = closing.assess_native_closed_trade_v1(
                 target, original, preflight, close_intent_json, final
             )
-        initial_analysis, _, initial_receipt = entry._entry_mapping(target, original)
-        candidate = initial_analysis.inputs.candidate
+        if not retrospective_oco:
+            initial_analysis, _, initial_receipt = entry._entry_mapping(
+                target, original
+            )
+            candidate = initial_analysis.inputs.candidate
         candidate_pin = core.candidate_sha256(candidate)
         terminal = decode(actual.receipt_json)
         observed = max(page.eof_at for _, page in final)
         fills, cashflows, links = [], [], []
         for prefix, order_id, role in (
-            ("entry", terminal["entry_order_id"], "entry"),
             (
-                "exit" if original_oco else "close",
+                "" if retrospective_oco else "entry_",
+                terminal["entry_order_id"],
+                "entry",
+            ),
+            (
+                "exit_" if original_oco else "close_",
                 terminal["child_order_id"]
                 if original_oco
                 else terminal["close_order_id"],
@@ -82,7 +112,7 @@ def _reconstruct_closed_forensics_profile(
                 ("recent", "/api/v5/trade/fills"),
                 ("history", "/api/v5/trade/fills-history"),
             ):
-                name = prefix + "_fills_" + suffix
+                name = prefix + "fills_" + suffix
                 facts.chain(final, name, path, query, "billId")
                 for current, page in final:
                     if current != name:
@@ -197,7 +227,9 @@ def _reconstruct_closed_forensics_profile(
             expected_candidate_sha256=candidate_pin,
             policy=execution.ExecutionForensicsPolicy(
                 policy_id=(
-                    "native_original_oco_references_unknown_v58"
+                    "native_retrospective_oco_references_unknown_v59"
+                    if retrospective_oco
+                    else "native_original_oco_references_unknown_v58"
                     if original_oco
                     else "native_owned_closed_references_unknown_v55"
                 ),
@@ -207,7 +239,9 @@ def _reconstruct_closed_forensics_profile(
         )
         receipt = {
             "version": (
-                "ctcc.native_original_oco_forensics.v1"
+                RETROSPECTIVE_FORENSICS_VERSION
+                if retrospective_oco
+                else "ctcc.native_original_oco_forensics.v1"
                 if original_oco
                 else "ctcc.native_closed_trade_forensics.v1"
             ),
@@ -222,7 +256,9 @@ def _reconstruct_closed_forensics_profile(
             "publication_sha256": target.request.origin.publication_sha256,
             "terminal_assessment_json": actual.receipt_json.decode(),
             "terminal_assessment_sha256": sha(actual.receipt_json),
-            "original_entry_forensics_sha256": sha(canonical(initial_receipt)),
+            "original_entry_forensics_sha256": (
+                None if initial_receipt is None else sha(canonical(initial_receipt))
+            ),
             "source_links": sorted(links, key=lambda item: item["fill_evidence_id"]),
             "analysis": analysis.model_dump(mode="json", round_trip=True),
             "execution_costs": decode(costs.canonical_payload, execution.MAX_BYTES),
@@ -234,9 +270,13 @@ def _reconstruct_closed_forensics_profile(
             "execution_authority": False,
             "order_retry_authority": False,
         }
+        if retrospective_oco:
+            receipt.update(_retrospective_report_details(target, analysis, terminal))
         raw = canonical(receipt)
         facts.need(0 < len(raw) <= 140000, "native_closed_forensics_receipt_capacity")
-        if original_oco:
+        if retrospective_oco:
+            return NativeRetrospectiveOCOForensicsDataV59(raw, analysis, costs)
+        if profile is ClosedForensicsProfileV1.ORIGINAL_OCO:
             from app.trade_evidence.native_protective_forensics_v58 import (
                 NativeProtectiveForensicsDataV58,
             )
@@ -249,6 +289,42 @@ def _reconstruct_closed_forensics_profile(
         ) from None
 
 
+def _retrospective_report_details(target, analysis, terminal):
+    origin = target.request.origin
+    qualified = origin.candidate
+    candidate = analysis.inputs.candidate
+    first_fill, last_fill = analysis.inputs.fills[0], analysis.inputs.fills[-1]
+    fees = tuple(Fraction(flow.amount) for flow in analysis.inputs.cashflows)
+    return {
+        "report_id": candidate.report_id,
+        "g12_report_sha256": origin.report_sha256,
+        "r7_proof_sha256": target.request.r7_proof_sha256,
+        "holding_duration_ms": (last_fill.occurred_at - first_fill.occurred_at)
+        // timedelta(milliseconds=1),
+        "holding_duration_basis": "first_entry_fill_to_final_exit_fill",
+        "strategy": qualified.strategy,
+        "regime": qualified.market_regime.value,
+        "raw_score": qualified.raw_score,
+        "effective_score": qualified.effective_score,
+        "leverage": target.request.risk_inputs.requested_leverage,
+        "planned_stop_distance": facts.ratio(
+            abs(Fraction(candidate.entry) - Fraction(candidate.stop_loss))
+        ),
+        "planned_target_distance": facts.ratio(
+            abs(Fraction(candidate.take_profit) - Fraction(candidate.entry))
+        ),
+        "fees_debited_signed": facts.ratio(
+            sum(amount for amount in fees if amount < 0)
+        ),
+        "rebates_credited_signed": facts.ratio(
+            sum(amount for amount in fees if amount > 0)
+        ),
+        "posted_funding_cash_signed": terminal["funding_cash_signed"],
+        "posted_funding_basis": terminal["funding_semantics"],
+        "prior_active_protection_state": None,
+    }
+
+
 def reconstruct_native_closed_forensics_v55(
     target, original, preflight, close_intent_json, final
 ):
@@ -259,4 +335,16 @@ def reconstruct_native_closed_forensics_v55(
         close_intent_json,
         final,
         profile=ClosedForensicsProfileV1.OWN_CLOSE,
+    )
+
+
+def reconstruct_native_retrospective_oco_forensics_v59(target, observations):
+    """Replay one terminal batch without inventing an active-protection record."""
+    return _reconstruct_closed_forensics_profile(
+        target,
+        None,
+        None,
+        None,
+        observations,
+        profile=ClosedForensicsProfileV1.RETROSPECTIVE_OCO,
     )

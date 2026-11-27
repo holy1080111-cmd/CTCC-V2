@@ -54,6 +54,38 @@ def _need(condition):
         raise NativeForensicsError("native_entry_forensics_source_invalid") from None
 
 
+def _original_candidate(request):
+    qualified = request.origin.candidate
+    specification = request.risk_inputs.instrument
+    _need(
+        specification.contract_kind == "linear_base"
+        and specification.contract_value_currency == specification.base_currency
+        and specification.settlement_currency == request.scope.settlement_currency
+    )
+    # The native origin retains the exact qualified result and its observation.
+    created = qualified.evaluated_at
+    return core.TradeCandidate(
+        report_id=qualified.report_id,
+        instrument_id=specification.instrument_id,
+        account_id=request.scope.account_id,
+        environment=request.scope.environment,
+        direction=qualified.direction,
+        settlement_currency=request.scope.settlement_currency,
+        contract_value_base=specification.contract_value,
+        planned_contracts=request.risk_inputs.requested_contracts,
+        entry=qualified.candidate_entry,
+        stop_loss=qualified.stop_loss,
+        take_profit=qualified.take_profit,
+        recorded_at=created,
+        original_evidence_sha256=request.origin.evidence_sha256,
+        original_source_sha256=qualified.entry_zone.source_sha256,
+        entry_window_start=max(created, qualified.trigger.trigger_time),
+        entry_deadline=request.origin.deadline,
+        entry_zone_low=qualified.entry_zone.zone_low,
+        entry_zone_high=qualified.entry_zone.zone_high,
+    )
+
+
 def _entry_mapping(target, observations):
     _need(type(target) is facts.NativeReconciliationTargetV1)
     _need(type(observations) is tuple and 1 <= len(observations) <= read.MAX_REQUESTS)
@@ -75,43 +107,15 @@ def _entry_mapping(target, observations):
         and assessment.terminal_zero_fill_flat is False
     )
     request = wire.checked_request(target.request)
-    qualified = request.origin.candidate
-    specification = request.risk_inputs.instrument
-    _need(
-        specification.contract_kind == "linear_base"
-        and specification.contract_value_currency == specification.base_currency
-        and specification.settlement_currency == request.scope.settlement_currency
-    )
-    # NativeOriginalCandidateV2 retains the exact qualified result, not a
-    # separate created_at field. Reuse its validated original observation.
-    created = qualified.evaluated_at
+    candidate = _original_candidate(request)
+    created = candidate.recorded_at
     observed = max(page.eof_at for _, page in observations)
-    candidate = core.TradeCandidate(
-        report_id=qualified.report_id,
-        instrument_id=specification.instrument_id,
-        account_id=request.scope.account_id,
-        environment=request.scope.environment,
-        direction=qualified.direction,
-        settlement_currency=request.scope.settlement_currency,
-        contract_value_base=specification.contract_value,
-        planned_contracts=request.risk_inputs.requested_contracts,
-        entry=qualified.candidate_entry,
-        stop_loss=qualified.stop_loss,
-        take_profit=qualified.take_profit,
-        recorded_at=created,
-        original_evidence_sha256=request.origin.evidence_sha256,
-        original_source_sha256=qualified.entry_zone.source_sha256,
-        entry_window_start=max(created, qualified.trigger.trigger_time),
-        entry_deadline=request.origin.deadline,
-        entry_zone_low=qualified.entry_zone.zone_low,
-        entry_zone_high=qualified.entry_zone.zone_high,
-    )
     candidate_pin = core.candidate_sha256(candidate)
     assessed = decode(assessment.receipt_json, _MAX_RECEIPT)
     order_id = assessed["order_id"]
     query = {
         "instType": "SWAP",
-        "instId": specification.instrument_id,
+        "instId": candidate.instrument_id,
         "ordId": order_id,
     }
     row_pages = {}

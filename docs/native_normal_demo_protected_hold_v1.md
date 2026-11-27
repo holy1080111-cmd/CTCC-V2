@@ -114,3 +114,11 @@ shared emergency stops before the console becomes ready. The console provides
 authenticated local journal discovery and explicit reservation reconciliation.
 Arm, order actions, leverage changes, counter initialization and clearing the
 stop are unavailable in this profile.
+
+`reconstruct_native_retrospective_oco_forensics_v59` replays the retained
+terminal pages against the original reservation, candidate and intent. It
+projects fills, signed fees and rebates, gross realized PnL, and holding time.
+It records posted funding cash separately from effective funding accrual.
+Full net PnL, price-path metrics and missing quote references remain unknown.
+The receipt is private DATA. DB0059 does not grant this receipt eligibility
+for the active DB0058 reporting policy or its outbox.
