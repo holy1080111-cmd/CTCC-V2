@@ -9,6 +9,7 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -21,6 +22,7 @@ from app.database.models.okx_live import OkxLivePositionState
 from app.database.repositories import native_live_operator_control_v1 as subject
 from app.domain import native_live_operator_control_schema_v1 as spec
 from app.domain.source_primitives import decode
+from app.exchange.okx import native_live_write_v1 as physical
 from tests.integration import test_native_live_ledger_v1_pg as ledger_fixture
 from tests.integration.test_gate3_fitted_candidate_custody_pg import (
     _isolated_tls_database_config,
@@ -139,6 +141,84 @@ async def test_actual_operator_clear_arm_and_separate_readback(operator_lab):
     )
     independent = await repository.read_control_data_v1(request.account_uid)
     assert independent == armed and armed.execution_authority is False
+
+
+async def test_actual58_operator_stop_adopts_only_exact_restricted_writer_disarm(
+    operator_lab, _live58_lab
+):
+    """Real TLS SQL and two restricted roles, with synthetic source and Arm data."""
+    owner, operator, request = operator_lab
+    writer_owner, writer, intent = _live58_lab
+    assert writer_owner is owner
+    assert writer.pins.writer_oid == operator.pins.live_writer_oid
+    assert writer.pins.writer_oid != operator.pins.operator_oid
+
+    cleared = await operator.apply_owned_request_v1(request)
+    arm_id = "b" * 64
+    armed = await operator.apply_owned_request_v1(
+        replace(
+            request,
+            action="arm",
+            expected_revision=decode(cleared.row_json, maximum=16384)["revision"],
+            arm_id=arm_id,
+            arm_expires_at=datetime.now(UTC) + timedelta(seconds=20),
+        )
+    )
+    before = decode(armed.row_json, maximum=16384)
+    assert before["armed"] is True and before["emergency_stop"] is False
+    assert before["arm_id"] == arm_id
+
+    # Reuse the physical writer's SQL and independent readback with a declared
+    # synthetic facts handoff. No transport or opaque owner handle is created.
+    facts = SimpleNamespace(
+        session_factory=writer.factory,
+        role_pins=writer.pins,
+        account_uid=request.account_uid,
+        main_uid=request.main_uid,
+        arm_id=arm_id,
+        intent_data=intent.model_copy(
+            update={"expected_control_revision": before["revision"], "arm_id": arm_id}
+        ),
+    )
+    successor = await physical._negative_control(facts, stop=False)
+    assert type(successor) is dict
+    assert successor["schema"] == "ctcc.native_live.exact_disarm_successor_data.v1"
+    assert successor["after_revision"] == before["revision"] + 1
+
+    disarmed = await operator.read_control_data_v1(request.account_uid)
+    assert type(disarmed) is subject.LiveOperatorControlReadbackV1
+    current = decode(disarmed.row_json, maximum=16384)
+    assert current == before | {
+        "revision": successor["after_revision"],
+        "armed": False,
+        "arm_id": None,
+        "arm_expires_at": None,
+        "updated_at": current["updated_at"],
+    }
+
+    stopped = await operator.apply_owned_request_v1(
+        replace(
+            request,
+            action="stop",
+            expected_revision=successor["after_revision"],
+            arm_id=arm_id,
+            pre_disarm_control=armed,
+        )
+    )
+    after = decode(stopped.row_json, maximum=16384)
+    assert after == current | {
+        "revision": before["revision"] + 2,
+        "emergency_stop": True,
+        "updated_at": after["updated_at"],
+    }
+    assert (
+        datetime.fromisoformat(before["updated_at"])
+        <= datetime.fromisoformat(current["updated_at"])
+        <= datetime.fromisoformat(after["updated_at"])
+    )
+    assert stopped == await operator.read_control_data_v1(request.account_uid)
+    assert stopped.execution_authority is False
+    assert await ledger_fixture._counts(owner) == (0, 0, 0)
 
 
 async def test_actual_two_operator_workers_same_revision_allow_only_one_arm(
