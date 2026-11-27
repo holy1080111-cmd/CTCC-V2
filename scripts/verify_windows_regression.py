@@ -167,6 +167,14 @@ POSIX_SKIP_POLICY = {
         "test_real_linux_directory_descriptors_with_nonroot_child",
     ): "requires Linux with an administrator to prepare a disposable filesystem",
     (
+        "tests.unit.test_paper58_container_provision_files_v1",
+        "test_linux_profile_ready_once_with_exact_owners_and_no_clobber",
+    ): "Linux volume custody contract",
+    (
+        "tests.unit.test_paper58_container_provision_files_v1",
+        "test_linux_partial_publication_retains_claim_and_refuses_reuse",
+    ): "Linux volume custody contract",
+    (
         "tests.unit.research.test_public_receipt_storage",
         "test_native_symlink_root_rejected",
     ): "native POSIX symlink case executed on Linux; Windows uses reparse handles",
