@@ -43,6 +43,13 @@ def test_a_private_key_without_the_actual_issuing_context_is_not_a_factory():
         )
 
 
+def test_retrospective_reporting_readback_requires_the_exact_registered_context():
+    with pytest.raises(source.NativeNotionSourceUnavailable):
+        source._replay_retrospective60_reporting_lease_v1(
+            object(), key=source._RETROSPECTIVE60_KEY_V1
+        )
+
+
 def test_callback_object_is_rejected_before_any_attribute_is_called():
     class Callback:
         def __getattribute__(self, name):

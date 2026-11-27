@@ -148,5 +148,22 @@ reconstructs the report from the immutable closure. FORENSICS, READY, and the
 spool record commit together. Independent connections verify the report and
 the projection receipt. A repeat checks the existing bytes and receipt before
 returning success. Oversize or incomplete evidence remains pending. The command
-creates a private local queue record. Remote Notion delivery requires separate
-report-source and delivery admission.
+creates a private local queue record.
+
+Run delivery as a separate reporting process with the same private queue and
+restricted DB0060 roles. The delivery process additionally requires
+`NOTION_OUTBOX_ENABLED=true`, the pinned destination configuration and the
+private Notion token file. Both reporting processes use
+`PAPER_PERSISTENCE_ENABLED=false`, `PAPER_AUTO_TICKS=false`,
+`OKX_DEMO_OBSERVABILITY_ENABLED=false` and `OKX_DEMO_SOAK_ENABLED=false`.
+The delivery worker reads the committed spool, projection receipt and local
+envelope twice in separate transactions. The process disposes the
+SQL engines before it can obtain a one-use delivery capability. Retries use
+the existing durable outbox journal.
+
+```powershell
+python -B -m scripts.run_native_retrospective_notion_outbox_0060_v1
+```
+
+Use `--once` to process one scheduled pass. It can return early when a report
+is not due or a previous delivery must be reconciled.

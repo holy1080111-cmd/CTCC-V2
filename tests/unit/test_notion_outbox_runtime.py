@@ -152,6 +152,26 @@ async def test_default_off_never_reads_files_or_starts_http_or_thread():
 
 
 @pytest.mark.asyncio
+async def test_retrospective_worker_refuses_non_reporting_process_before_io(
+    monkeypatch,
+):
+    configured = settings(notion_outbox_enabled=True)
+    monkeypatch.setattr(runtime, "get_settings", lambda: configured)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("invalid reporting profile reached local or network I/O")
+
+    worker = runtime.Retrospective60NotionOutboxRuntime(
+        configured, client_factory=forbidden
+    )
+    worker._configuration = forbidden
+    monkeypatch.setattr(runtime, "discover_jobs", forbidden)
+    await worker.tick()
+    assert worker.status == "pending"
+    assert worker.last_result is None
+
+
+@pytest.mark.asyncio
 async def test_enabled_valid_legacy_job_pair_cannot_authorize_notion_io(
     tmp_path, monkeypatch
 ):

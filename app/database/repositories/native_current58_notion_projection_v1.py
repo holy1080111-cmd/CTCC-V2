@@ -1,4 +1,4 @@
-"""Exact physical58 projection DATA for the original one-shot Notion issuer."""
+"""Exact restricted projection DATA for the one-use Notion issuer."""
 
 from sqlalchemy import select
 
@@ -7,7 +7,8 @@ from app.database.models.submission_reporting import (
 )
 from app.database.models.submission_reporting import QualificationReportSpool as Spool
 from app.database.repositories import native_closed_reporting_v55 as reports
-from app.domain.source_primitives import canonical
+from app.domain import native_retrospective_report_schema_v60 as retrospective
+from app.domain.source_primitives import canonical, decode
 from app.trade_evidence import native_current58_reporting_v1 as current
 from app.trade_evidence import outbox, post_submit
 
@@ -39,16 +40,39 @@ async def read_current58_notion_projection_v1(binding, *, key):
         raise Current58NotionProjectionRefused(stage[0]) from None
 
 
+async def read_retrospective60_notion_projection_v1(binding, *, key):
+    stage = ["lease"]
+    try:
+        return await _read_restricted_notion_projection_v1(
+            binding, key=key, stage=stage, head="0060"
+        )
+    except Exception:  # noqa: BLE001 -- fixed stage only; redact private SQL/data.
+        raise Current58NotionProjectionRefused(stage[0]) from None
+
+
 async def _read_current58_notion_projection_v1(binding, *, key, stage):
+    return await _read_restricted_notion_projection_v1(
+        binding, key=key, stage=stage, head="0058"
+    )
+
+
+async def _read_restricted_notion_projection_v1(binding, *, key, stage, head):
     from app.trade_evidence import native_notion_delivery_source_v55 as source
 
     reports._need(key is source._REPOSITORY_KEY_V55)
-    cap = source._replay_current58_reporting_lease_v1(
-        binding, key=source._CURRENT58_KEY_V1
-    )
-    selected, _ = current.current58_reporting_context_v1(
-        cap, key=current._CONTEXT_KEY_V1
-    )
+    if head == "0060":
+        replay_lease = source._replay_retrospective60_reporting_lease_v1
+        lease_key = source._RETROSPECTIVE60_KEY_V1
+        context = current.retrospective60_reporting_context_v1
+        transaction = current.retrospective60_reporting_transaction_v1
+    else:
+        reports._need(head == "0058")
+        replay_lease = source._replay_current58_reporting_lease_v1
+        lease_key = source._CURRENT58_KEY_V1
+        context = current.current58_reporting_context_v1
+        transaction = current.current58_reporting_transaction_v1
+    cap = replay_lease(binding, key=lease_key)
+    selected, _ = context(cap, key=current._CONTEXT_KEY_V1)
     factory, root, report_id, namespace, expected = (
         source._replay_actual_reporting_factory_v55(
             binding, key=reports._SOURCE_FACTORY_KEY_V55
@@ -57,20 +81,13 @@ async def _read_current58_notion_projection_v1(binding, *, key, stage):
     reports._need(factory is selected.writer_factory)
 
     def check():
-        reports._need(
-            source._replay_current58_reporting_lease_v1(
-                binding, key=source._CURRENT58_KEY_V1
-            )
-            is cap
-        )
+        reports._need(replay_lease(binding, key=lease_key) is cap)
         source._replay_actual_reporting_factory_v55(
             binding, key=reports._SOURCE_FACTORY_KEY_V55
         )
 
     stage[0] = "catalog"
-    async with current.current58_reporting_transaction_v1(
-        cap, key=current._CONTEXT_KEY_V1
-    ) as session:
+    async with transaction(cap, key=current._CONTEXT_KEY_V1) as session:
         stage[0] = "spool"
         rows = tuple(
             (
@@ -90,6 +107,11 @@ async def _read_current58_notion_projection_v1(binding, *, key, stage):
         )
         check()
         reports._need(type(report) is reports.NativeTerminalReportDataV55)
+        if head == "0060":
+            reports._need(
+                decode(outcome.capture_json.encode(), 140000).get("version")
+                == retrospective.READY_VERSION
+            )
         stage[0] = "projection"
         projection = await session.get(
             Projection, spool.spool_id, populate_existing=True
@@ -120,7 +142,7 @@ async def _read_current58_notion_projection_v1(binding, *, key, stage):
         proof = canonical(
             {
                 "schema_version": "ctcc.native_historical_notion_projection.v1",
-                "database_head": "0058",
+                "database_head": head,
                 "spool_id": spool.spool_id,
                 "outcome_id": outcome.outcome_id,
                 "reservation_id": spool.reservation_id,

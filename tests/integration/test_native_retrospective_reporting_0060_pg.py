@@ -1,5 +1,9 @@
 """Actual isolated PostgreSQL 0059 closure and 0060 DATA-only reporting."""
 
+import asyncio
+import json
+import os
+import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +16,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import text
 
 from app.config.settings import Settings
+from app.core.native_only_lifespan import _MUST_BE_FALSE
 from app.core.native_role_identity_0056_v2 import (
     observe_restricted_role_identity_0056_v2,
 )
@@ -35,6 +40,7 @@ from tests.integration.test_native_original_oco_public_0058_pg import (
 from tests.integration.test_native_original_oco_public_0058_pg import (
     _template as _template,  # noqa: PLC0414 -- exact synthetic fixture registration.
 )
+from tests.unit.test_trade_evidence_notion_adapter import destination
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 ROOT = Path(__file__).resolve().parents[2]
@@ -110,6 +116,95 @@ async def _evidence_snapshot(selected, requested):
             )
         ).one_or_none()
     return rows, final, report
+
+
+async def _check_configured_sources(selected, root, spool_id, report_id):
+    private = root.parent
+    target = private / "declared_synthetic_destination.json"
+    destination_bytes = destination().model_dump_json(round_trip=True).encode()
+    target.write_bytes(destination_bytes)
+    target.chmod(0o600)
+    urls = tuple(
+        factory.kw["bind"].url
+        for factory in (
+            selected.writer_factory,
+            selected.custody_factory,
+            selected.frame_reader_factory,
+        )
+    )
+    assert all(url.password is None and not url.query for url in urls)
+    expected = sha((ROOT / "MANIFEST.sha256").read_bytes())
+    env = {
+        **{name.upper(): "false" for name in _MUST_BE_FALSE},
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PYTHONPATH": str(ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "ENVIRONMENT": "production",
+        "TRADING_MODE": "paper",
+        "WEB_CONCURRENCY": "1",
+        "API_TOKEN": sha(b"declared-retrospective60-reporting-fixture"),
+        "OKX_DEMO_ENABLED": "false",
+        "DATABASE_URL": urls[0].render_as_string(hide_password=False),
+        "OKX_DEMO_NATIVE_CUSTODY_DATABASE_URL": urls[1].render_as_string(
+            hide_password=False
+        ),
+        "OKX_DEMO_NATIVE_FRAME_READER_DATABASE_URL": urls[2].render_as_string(
+            hide_password=False
+        ),
+        "CTCC_NATIVE_PG_TLS_CA_FILE": os.environ[
+            "CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_FILE"
+        ],
+        "CTCC_NATIVE_PG_TLS_CA_SHA256": os.environ[
+            "CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_SHA256"
+        ],
+        "SUBMISSION_OUTBOX_ENABLED": "true",
+        "SUBMISSION_OUTBOX_ROOT": str(root),
+        "NOTION_OUTBOX_ENABLED": "true",
+        "NOTION_OUTBOX_ROOT": str(root),
+        "NOTION_OUTBOX_DESTINATION_FILE": str(target),
+        "NOTION_OUTBOX_DESTINATION_SHA256": sha(destination_bytes),
+        "CTCC_RETROSPECTIVE60_HERMETIC_CHILD": "1",
+        "CTCC_EXPECTED_REPORTING_MANIFEST_SHA256": expected,
+        "CTCC_RETROSPECTIVE60_SPOOL_SHA256": spool_id,
+        "CTCC_RETROSPECTIVE60_REPORT_ID": report_id,
+    }
+
+    async def run():
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-B",
+            "-m",
+            "tests.integration.native_retrospective60_reporting_child_v1",
+            cwd=str(private),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(80):
+                stdout, stderr = await proc.communicate()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        assert len(stdout) <= 8192
+        result = json.loads(stdout.strip())
+        assert proc.returncode == 0 and result["status"] == "PASS", result
+        assert stderr == b""
+        assert result["database_head"] == "0060"
+        assert result["source_manifest_sha256"] == expected
+        assert result["report_spool_sha256"] == spool_id
+        assert result["notion_source_distinct_committed_readbacks"] == 2
+        assert (
+            result["postgres_socket_routes_only"]
+            is result["queued_journal_unchanged"]
+            is True
+        )
+        assert result["notion_writes"] == result["order_writes"] == 0
+        assert result["execution_authority"] is False
+        return result
+
+    assert await run() == await run()
 
 
 async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
@@ -199,6 +294,12 @@ async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
     assert view.envelope.envelope_sha256 == saved.envelope_sha256
     with _sanitized_local_failure():
         assert await cycle() == first
+    await _check_configured_sources(
+        selected,
+        root,
+        saved.spool_id,
+        history.target.request.origin.candidate.report_id,
+    )
     assert await _evidence_snapshot(selected, settled.reservation_id) == (
         rows,
         final,

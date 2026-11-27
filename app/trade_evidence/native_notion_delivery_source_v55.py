@@ -38,6 +38,7 @@ from app.trade_qualification import native_continuation_guard_v1 as guard
 _REPOSITORY_KEY_V55 = object()
 _INVOKE_KEY_V55 = object()
 _CURRENT58_KEY_V1 = object()
+_RETROSPECTIVE60_KEY_V1 = object()
 _ISSUING = {}
 _CAPS = WeakKeyDictionary()
 _UNKNOWN = {}
@@ -223,10 +224,52 @@ def _replay_current58_reporting_lease_v1(binding, *, key):
     return cap
 
 
+def _replay_retrospective60_reporting_lease_v1(binding, *, key):
+    if key is not _RETROSPECTIVE60_KEY_V1 or type(binding) is not object:
+        _deny()
+    state = _ISSUING.get(binding)
+    if type(state) is not dict or state["phase"] != "READING":
+        _deny()
+    _check(state)
+    cap = state.get("retrospective60_lease")
+    selected, identity = current58.retrospective60_reporting_context_v1(
+        cap, key=current58._CONTEXT_KEY_V1
+    )
+    if (
+        selected.writer_factory is not state["factory"]
+        or identity.schema != "ctcc.native_only.restricted_role_identity0060.v2"
+    ):
+        _deny()
+    return cap
+
+
 async def acquire_native_notion_delivery_source_v55(
     *, root, report_id, expected_envelope_sha256
 ):
     """No caller factory, clock, eligibility flag, token, callback or owner input."""
+    return await _acquire_native_notion_delivery_source_v55(
+        root=root,
+        report_id=report_id,
+        expected_envelope_sha256=expected_envelope_sha256,
+        retrospective_only=False,
+    )
+
+
+async def acquire_retrospective60_notion_delivery_source_v1(
+    *, root, report_id, expected_envelope_sha256
+):
+    """Issue a one-use delivery capability from a committed DB0060 projection."""
+    return await _acquire_native_notion_delivery_source_v55(
+        root=root,
+        report_id=report_id,
+        expected_envelope_sha256=expected_envelope_sha256,
+        retrospective_only=True,
+    )
+
+
+async def _acquire_native_notion_delivery_source_v55(
+    *, root, report_id, expected_envelope_sha256, retrospective_only
+):
     if len(_CAPS) + len(_ISSUING) + len(_UNKNOWN) >= _MAX_CAPS:
         _deny()
     settings = configured.get_settings()
@@ -238,6 +281,13 @@ async def acquire_native_notion_delivery_source_v55(
         or not settings.submission_outbox_root
     ):
         _deny()
+    if retrospective_only:
+        try:
+            current58.require_retrospective60_reporting_settings_v1(
+                settings, delivery=True
+            )
+        except ValueError:
+            _deny()
     if type(root) is not type(Path()):
         _deny()
     checked_root = storage._root_path(root)
@@ -274,6 +324,7 @@ async def acquire_native_notion_delivery_source_v55(
     except Exception:  # noqa: BLE001 -- do not leak a private pathname or ACL error.
         _deny()
     engine = current_cap = None
+    close_reporting = None
     binding = object()
     kept = False
     stage = "destination"
@@ -286,16 +337,28 @@ async def acquire_native_notion_delivery_source_v55(
         _check(state)
         # This worker owns this real engine on its own event loop. The issuer
         # cannot accept an injected sessionmaker, DB connection or mocked row.
-        is_current58 = settings.ctcc_native_demo_manual_lifespan_0056_v1 is True
+        reader = reports.read_native_notion_projection_v55
+        head = None
         stage = "lease"
-        if is_current58:
+        if retrospective_only:
+            head, state_slot = "0060", "retrospective60_lease"
+            context = current58.retrospective60_reporting_context_v1
+            close_reporting = current58.close_retrospective60_reporting_v1
+            reader = current_projection.read_retrospective60_notion_projection_v1
+            current_cap = await current58.acquire_retrospective60_reporting_v1()
+        elif settings.ctcc_native_demo_manual_lifespan_0056_v1 is True:
+            head, state_slot = "0058", "current58_lease"
+            context = current58.current58_reporting_context_v1
+            close_reporting = current58.close_current58_reporting_v1
+            reader = current_projection.read_current58_notion_projection_v1
             current_cap = await current58.acquire_current58_reporting_v1()
-            selected, _ = current58.current58_reporting_context_v1(
-                current_cap, key=current58._CONTEXT_KEY_V1
-            )
+        if head is not None:
+            if current_cap is None:
+                _deny(stage)
+            selected, _ = context(current_cap, key=current58._CONTEXT_KEY_V1)
             factory = selected.writer_factory
             engine = factory.kw["bind"]
-            state["current58_lease"] = current_cap
+            state[state_slot] = current_cap
         else:
             engine = create_async_engine(
                 settings.database_url,
@@ -318,11 +381,6 @@ async def acquire_native_notion_delivery_source_v55(
         )
         _ISSUING[binding] = state
         async with asyncio.timeout(_SECONDS):
-            reader = (
-                current_projection.read_current58_notion_projection_v1
-                if is_current58
-                else reports.read_native_notion_projection_v55
-            )
             stage = "first_read"
             first = await reader(binding, key=_REPOSITORY_KEY_V55)
             _check(state)
@@ -352,8 +410,8 @@ async def acquire_native_notion_delivery_source_v55(
                 != "ctcc.native_historical_notion_projection.v1"
                 or document["envelope_sha256"] != expected
                 or document["report_id"] != report_id
-                or is_current58
-                and document.get("database_head") != "0058"
+                or head is not None
+                and document.get("database_head") != head
             ):
                 _deny()
             state.update(
@@ -367,9 +425,9 @@ async def acquire_native_notion_delivery_source_v55(
             stage = "dispose"
             async with asyncio.timeout(5):
                 if current_cap is not None:
-                    await current58.close_current58_reporting_v1(current_cap)
+                    await close_reporting(current_cap)
                     current_cap = None
-                    state.pop("current58_lease")
+                    state.pop(state_slot)
                 else:
                     await engine.dispose()
             engine = None
@@ -398,7 +456,7 @@ async def acquire_native_notion_delivery_source_v55(
         try:
             if current_cap is not None:
                 try:
-                    await current58.close_current58_reporting_v1(current_cap)
+                    await close_reporting(current_cap)
                     engine = current_cap = None
                 except BaseException:
                     _UNKNOWN[state["token"]] = state
@@ -592,6 +650,7 @@ _NATIVE_GUARD = guard.install_native_guards_v1(
     _native_sys.modules[__name__],
     (
         "acquire_native_notion_delivery_source_v55",
+        "acquire_retrospective60_notion_delivery_source_v1",
         "verify_native_notion_binding_v55",
         "_invoke_native_notion_adapter_v55",
         "make_native_notion_adapter_v55",

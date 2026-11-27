@@ -202,6 +202,21 @@ class NotionOutboxRuntime:
         ):
             raise NotionBindingError("notion_outbox_configuration_missing")
 
+    async def _acquire_source(
+        self,
+        native_source,
+        *,
+        root: Path,
+        report_id: str,
+        expected_envelope_sha256: str,
+    ):
+        """Preserve the historical issuer for the existing default worker."""
+        return await native_source.acquire_native_notion_delivery_source_v55(
+            root=root,
+            report_id=report_id,
+            expected_envelope_sha256=expected_envelope_sha256,
+        )
+
     async def tick(self) -> int | None:
         """Genuine native source preparation around the shared lower DATA cycle."""
         delay = self.settings.notion_outbox_poll_seconds
@@ -235,7 +250,8 @@ class NotionOutboxRuntime:
                     ):
                         continue
                     try:
-                        source_permit = await native_source.acquire_native_notion_delivery_source_v55(
+                        source_permit = await self._acquire_source(
+                            native_source,
                             root=root,
                             report_id=report_id,
                             expected_envelope_sha256=view.envelope.envelope_sha256,
@@ -336,3 +352,37 @@ class NotionOutboxRuntime:
                 await asyncio.Future()
             else:
                 await asyncio.sleep(delay)
+
+
+class Retrospective60NotionOutboxRuntime(NotionOutboxRuntime):
+    """Standalone report-only DB0060 delivery through the existing outbox cycle."""
+
+    def _require_report_only(self):
+        from app.trade_evidence import native_current58_reporting_v1 as reporting
+
+        reporting.require_retrospective60_reporting_settings_v1(
+            self.settings, delivery=True
+        )
+
+    def _configuration_presence(self):
+        self._require_report_only()
+        super()._configuration_presence()
+
+    def _configuration(self):
+        self._require_report_only()
+        return super()._configuration()
+
+    async def _acquire_source(
+        self,
+        native_source,
+        *,
+        root: Path,
+        report_id: str,
+        expected_envelope_sha256: str,
+    ):
+        self._require_report_only()
+        return await native_source.acquire_retrospective60_notion_delivery_source_v1(
+            root=root,
+            report_id=report_id,
+            expected_envelope_sha256=expected_envelope_sha256,
+        )
