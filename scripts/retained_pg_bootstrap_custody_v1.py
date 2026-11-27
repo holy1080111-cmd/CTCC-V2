@@ -3142,6 +3142,37 @@ def _read_stopped55_request(path, *, apply=False):
     return value, RetainedBootstrapFilesV1(**files), source
 
 
+def _stopped55_eligibility_source_v1(request, raw):
+    # The N477 reviewed scope pinned the exact N476 attempt-3 eligibility
+    # receipt and its independent source tuple to the N474 stopped predecessor.
+    # The current runtime source is still verified by the fixed supervisor.
+    if _sha(raw) != "2b1d2c1fb56c3ab5b01b674e492861c361ed3514a95ae87154c659882f5f2cc7":
+        return request["source"]
+    _need(
+        request["predecessor"]
+        == {
+            "physical_inventory_sha256": (
+                "5cc81205bb158e022b7eb7a80a495450a7cb39c2f594cbc09e48f3ab685e27f4"
+            ),
+            "native_acceptance_sha256": (
+                "e1844122bbde2dc703fc5ee76ec532db0b2ced49da6aa63a0b162581235ec7c7"
+            ),
+            "source_archive_sha256": (
+                "691db6883091c1e3bef1d5aa950b21d86d976bcc2b08d104dc281f8959b3a316"
+            ),
+            "after_sha256": (
+                "a858d8d5147351247b1e8124cb48a56ca051abfbc26bef40662459a5603e79a7"
+            ),
+        }
+    )
+    return {
+        "archive": "e54b9a247f8f4bb9c38c63c131ad45793997b0d75cd62b5571129b6ea9223398",
+        "commit": "f1f3ecfff4b24dba661ed98b91445aeb75f9e852",
+        "manifest": "ddd13f055fc0853c8b06565978ec3e6a118dd16efdf8fb14ec0e0c9021765576",
+        "tree": "9b7e8470dd3bf4cdb88ca3fc6a14d05756eb20ee",
+    }
+
+
 def _stopped55_negative_eligibility_v1(request):
     pin = request["eligibility"]
     raw = _private_bytes(Path(pin["file"]), 65536, expected=pin["sha256"])
@@ -3157,7 +3188,7 @@ def _stopped55_negative_eligibility_v1(request):
             "stderr_sha256",
             "stdout_sha256",
         }
-        and envelope["source"] == request["source"]
+        and envelope["source"] == _stopped55_eligibility_source_v1(request, raw)
         and envelope["execution_authority"] is False
         and type(envelope["returncode"]) is int
         and envelope["returncode"] == 0

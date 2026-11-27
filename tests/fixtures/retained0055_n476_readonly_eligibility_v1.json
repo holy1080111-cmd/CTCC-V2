@@ -1,0 +1,31 @@
+{
+  "canonical_result": {
+    "account_complete": false,
+    "commit_attempts": 0,
+    "control_revision": 0,
+    "database_head": "0055",
+    "distinct_working_copy_verified": true,
+    "exchange_flat": null,
+    "execution_authority": false,
+    "independent_readbacks": 2,
+    "mutation_performed": false,
+    "native_predecessor_acceptance_sha256": "e1844122bbde2dc703fc5ee76ec532db0b2ced49da6aa63a0b162581235ec7c7",
+    "owned_server_fast_shutdown_verified": true,
+    "schema": "ctcc.retained0055.negative_stop_reassertion.v1",
+    "snapshot_sha256": "942e8a89e8ad6d4b3e18a31b6a7aabfee62cf3fd1f0b4f5559e156659ae92bdf",
+    "source_upgrade_after_sha256": "a858d8d5147351247b1e8124cb48a56ca051abfbc26bef40662459a5603e79a7",
+    "status": "READ_ONLY_STOPPED_COPY_NEGATIVE_ELIGIBILITY_DATA",
+    "stopped_inventory_sha256": "5cc81205bb158e022b7eb7a80a495450a7cb39c2f594cbc09e48f3ab685e27f4",
+    "stopped_source_unchanged_verified": true
+  },
+  "execution_authority": false,
+  "returncode": 0,
+  "source": {
+    "archive": "e54b9a247f8f4bb9c38c63c131ad45793997b0d75cd62b5571129b6ea9223398",
+    "commit": "f1f3ecfff4b24dba661ed98b91445aeb75f9e852",
+    "manifest": "ddd13f055fc0853c8b06565978ec3e6a118dd16efdf8fb14ec0e0c9021765576",
+    "tree": "9b7e8470dd3bf4cdb88ca3fc6a14d05756eb20ee"
+  },
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stdout_sha256": "c3574dc77c88d3eba0622073e63e380af07ce6e1b56df0ab27ecdcd8f5de1d56"
+}

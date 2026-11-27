@@ -6,6 +6,7 @@ import json
 import stat
 import tarfile
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -207,6 +208,67 @@ def test_stopped55_negative_eligibility_binds_the_exact_source(
     packet["eligibility"]["sha256"] = subject._sha(subject._canonical(envelope))
     with pytest.raises(subject.RetainedBootstrapRefused):
         subject._stopped55_negative_eligibility_v1(packet)
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        None,
+        "source",
+        "receipt_bytes",
+        "physical_inventory_sha256",
+        "native_acceptance_sha256",
+        "source_archive_sha256",
+        "after_sha256",
+    ),
+)
+def test_stopped55_accepts_only_the_pinned_archived_cross_source_eligibility(
+    tmp_path, monkeypatch, change
+):
+    receipt = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "retained0055_n476_readonly_eligibility_v1.json"
+    )
+    raw = receipt.read_bytes()
+    assert subject._sha(raw) == (
+        "2b1d2c1fb56c3ab5b01b674e492861c361ed3514a95ae87154c659882f5f2cc7"
+    )
+    envelope = json.loads(raw)
+    result = envelope["canonical_result"]
+    packet = _stopped55_request(tmp_path)
+    assert envelope["source"] != packet["source"]
+    packet["predecessor"] = {
+        "physical_inventory_sha256": result["stopped_inventory_sha256"],
+        "native_acceptance_sha256": result["native_predecessor_acceptance_sha256"],
+        "source_archive_sha256": (
+            "691db6883091c1e3bef1d5aa950b21d86d976bcc2b08d104dc281f8959b3a316"
+        ),
+        "after_sha256": result["source_upgrade_after_sha256"],
+    }
+    if change == "source":
+        envelope["source"]["tree"] = "d" * 40
+        raw = subject._canonical(envelope)
+    elif change == "receipt_bytes":
+        raw = subject._canonical(envelope)
+    elif change is not None:
+        packet["predecessor"][change] = "d" * 64
+    packet["eligibility"] = {"file": str(receipt), "sha256": subject._sha(raw)}
+
+    def read(path, maximum, *, expected):
+        assert path == receipt
+        assert len(raw) <= maximum and subject._sha(raw) == expected
+        return raw
+
+    monkeypatch.setattr(subject, "_private_bytes", read)
+    if change is None:
+        assert subject._stopped55_negative_eligibility_v1(packet) == (
+            raw,
+            result["snapshot_sha256"],
+        )
+    else:
+        with pytest.raises(subject.RetainedBootstrapRefused):
+            subject._stopped55_negative_eligibility_v1(packet)
 
 
 def test_stopped55_reader_purpose_cannot_claim_either_write_origin(monkeypatch):
