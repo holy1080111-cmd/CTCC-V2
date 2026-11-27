@@ -124,6 +124,8 @@ prints OFF. `--run-once --instrument ... --strategy ... --direction long|short`
 prepares the genuine source/challenge and waits for current manual phrases.
 `--controlled-roundtrip` additionally requests the distinct exit confirmation.
 No keys/DSNs/UIDs/IPs are command-line arguments. The private journal key descriptor has exactly `path` and `sha256`; raw key material is not returned in a handoff. Terminal input is cancellable.
+The CLI reports the lifecycle outcome after cleanup and exits 0 only for
+`ZERO_FILL_FLAT` or `RECONCILED_FLAT` with a released risk hold.
 
 Unit and authored isolated PostgreSQL tests use clearly declared synthetic
 seams for arithmetic/locking/failure coverage. They are not actual account,
