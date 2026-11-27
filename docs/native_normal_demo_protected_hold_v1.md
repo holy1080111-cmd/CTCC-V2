@@ -127,11 +127,42 @@ for the active DB0058 reporting policy or its outbox.
 
 DB0060 is a separate reporting profile for stopped accounts and settled
 reservations. Its explicit Alembic entry point verifies the preceding DB0059
-definitions and preserves the committed closure. The migration rejects active
-or unresolved records and does not grant runtime access. The private reporting
-configuration requires the exact DB0060 writer, custody and frame-reader role
-plan on a pinned PostgreSQL TLS route. The reporting writer can execute one new
-predicate. Generic venue startup and the manual Demo API refuse this head.
+definitions, rejects active or unresolved records, and preserves the committed
+closure. Generic venue startup and the manual Demo API refuse this head.
+
+From the reviewed source, run the stopped owner tool with private inputs. The
+canonical JSON pins bind the commit, source tree, exact archive, manifest,
+PostgreSQL TLS route, database and owner identity, and the names and OIDs of the
+writer, custody and frame-reader roles. Keep the pins file and owner DSN file
+private and supply their paths to the command.
+
+```powershell
+$Owner0060Args = @(
+    '--reviewed-pins-file', $PinsFile
+    '--reviewed-pins-sha256', $PinsSha256
+    '--owner-dsn-file', $OwnerDsnFile
+    '--ca-file', $CaFile
+    '--source-archive-file', $ExactSourceArchive
+)
+python -B -m scripts.native_owner_upgrade_0060_v1 @Owner0060Args
+```
+
+The default run verifies the pinned head, stopped local inventory and role
+grants through read-only connections. An authorized DB0059 upgrade uses the
+same arguments with the exact confirmation below. The tool rehearses and rolls
+back within the locked transaction, then commits the migration and one writer
+`EXECUTE` grant together. Independent readback verifies the installed state.
+
+```powershell
+python -B -m scripts.native_owner_upgrade_0060_v1 @Owner0060Args --execute --confirmation 'UPGRADE CTCC OWNER DB0059 TO DB0060 REPORT ONLY'
+```
+
+If commit or readback is uncertain, leave the database stopped and use
+independently reviewed installed-head pins for read-only verification. The tool
+does not retry the migration or roll back a committed upgrade. A disposable TLS
+fixture can verify this workflow. An existing operator database needs its own
+reviewed pins, explicit confirmation and installed-head readback. This workflow
+checks local database state and does not contact OKX or Notion.
 
 With the exact source manifest and the private local outbox configured, the
 one-shot command takes the reservation digest from a committed retrospective

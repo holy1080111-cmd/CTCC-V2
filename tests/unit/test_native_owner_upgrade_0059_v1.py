@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import native_owner_upgrade_0059_v1 as subject
+from scripts import native_owner_upgrade_0060_v1 as report_owner
 from tests.unit.test_native_owner_upgrade_0057_v1 import _document, _pins
 
 
@@ -177,3 +178,43 @@ def test_installed_observation_does_not_claim_commit_or_execution():
     assert (
         receipt["commit_provenance_verified"] is receipt["execution_authority"] is False
     )
+
+
+def test_reporting_profile_adds_only_the_retrospective_predicate_to_writer():
+    current = pins()
+    statement = report_owner._grant_delta(current.role_names)
+    assert statement.sql() == (
+        "GRANT EXECUTE ON FUNCTION public."
+        "qualification_native_retrospective_report_eligible_v60(text, text, text, text) "
+        'TO "ctcc_writer"'
+    )
+
+
+@pytest.mark.parametrize(
+    "head,phrase",
+    [("0059", "wrong"), ("0060", report_owner.CONFIRMATION), ("0058", None)],
+)
+async def test_reporting_profile_refuses_an_ineligible_upgrade_before_preflight(
+    monkeypatch, head, phrase
+):
+    current = pins(head)
+    reviewed = report_owner.OwnerProfileUpgrade0060PinsV1(
+        current.source_commit,
+        current.source_tree,
+        current.source_archive_sha256,
+        current.route,
+        current.role_names,
+        current.role_oids,
+    )
+    called = []
+    monkeypatch.setattr(report_owner, "_prepare", lambda *args: called.append(args))
+    with pytest.raises(report_owner.OwnerProfileUpgrade0060Refused) as refused:
+        await report_owner.install_reviewed_owner_profile_0060_v1(
+            reviewed,
+            owner_dsn_file=None,
+            ca_file=None,
+            source_archive_file=None,
+            confirmation=phrase,
+        )
+    assert refused.value.stage == "INPUTS"
+    assert not called

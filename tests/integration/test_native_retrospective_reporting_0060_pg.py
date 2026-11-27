@@ -1,18 +1,17 @@
-"""Actual isolated PostgreSQL 0059 closure and 0060 DATA-only reporting."""
+"""Actual isolated PostgreSQL 0059 closure, 0060 owner and DATA-only reporting."""
 
 import asyncio
 import json
 import os
+import shutil
 import sys
+import tarfile
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from dataclasses import asdict, replace
 from pathlib import Path
 from traceback import walk_tb
 
 import pytest
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
-from alembic.script import ScriptDirectory
 from sqlalchemy import text
 
 from app.config.settings import Settings
@@ -24,18 +23,18 @@ from app.database.repositories import native_closed_reporting_0056_v1 as project
 from app.database.repositories import native_postsubmit_v1 as journal
 from app.database.repositories import native_retrospective_oco_v59 as closure
 from app.database.repositories import native_retrospective_reporting_v60 as reporting
-from app.database.repositories.demo_control import DemoControlRepository
 from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_retrospective_report_schema_v60 as schema
-from app.domain.source_primitives import sha
+from app.domain.source_primitives import canonical, sha
 from app.trade_evidence import outbox
 from app.trade_qualification.demo_control import ControlScope
-from scripts.current0060_migration_pin import successor_migration_config_v1
+from scripts import native_owner_upgrade_0060_v1 as owner60
 from tests.integration.test_native_original_oco_public_0058_pg import (
     _actual59_demo_lab as _actual59_demo_lab,  # noqa: PLC0414 -- exact TLS fixture registration.
 )
 from tests.integration.test_native_original_oco_public_0058_pg import (
     _marked_retrospective,
+    _stop_retained_owner59_fixture,
 )
 from tests.integration.test_native_original_oco_public_0058_pg import (
     _template as _template,  # noqa: PLC0414 -- exact synthetic fixture registration.
@@ -67,15 +66,189 @@ def _sanitized_local_failure():
         )
 
 
-def _upgrade60(connection):
-    script = ScriptDirectory.from_config(successor_migration_config_v1(ROOT))
-    assert MigrationContext.configure(connection).get_current_heads() == ("0059",)
-    context = MigrationContext.configure(
-        connection, opts={"fn": lambda heads, _: script._upgrade_revs("0060", heads)}
+async def _reviewed_source_archive(private):
+    archive = Path("/run/reviewed-subject.tar")
+    if not archive.is_file():
+        git = shutil.which("git")
+        if git is None or not (ROOT / ".git").exists():
+            pytest.skip("exact Git source archive required for DB0060 owner acceptance")
+        archive = private / "reviewed-subject.tar"
+        proc = await asyncio.create_subprocess_exec(
+            git,
+            "-C",
+            str(ROOT),
+            "-c",
+            "core.autocrlf=false",
+            "archive",
+            "--format=tar",
+            f"--output={archive}",
+            "HEAD",
+        )
+        assert await proc.wait() == 0
+    with tarfile.open(archive, mode="r:") as reviewed:
+        return (
+            archive,
+            reviewed.pax_headers["comment"],
+            owner60.owner_tools.old.archive_checks.archive_tree(reviewed),
+        )
+
+
+async def _owner_pins(owner, names, private):
+    archive, commit, tree = await _reviewed_source_archive(private)
+    async with owner.connect() as connection, connection.begin():
+        for sql in owner60.owner_tools.old._READBACK_SETTINGS:
+            await connection.exec_driver_sql(sql)
+        actual = tuple((await connection.execute(owner60.route._PROFILE_SQL)).one())
+        role_oids = tuple(
+            [
+                await connection.scalar(
+                    text(
+                        "SELECT oid::bigint FROM pg_catalog.pg_roles WHERE rolname=:name"
+                    ),
+                    {"name": name},
+                )
+                for name in names
+            ]
+        )
+    host = owner.url.host
+    assert actual[2].startswith("ctcc_demo59_") and owner.url.password is None
+    assert actual[7] is True and actual[9:11] == ("on", "0059")
+    digest = sha((ROOT / "MANIFEST.sha256").read_bytes())
+    return (
+        owner60.OwnerProfileUpgrade0060PinsV1(
+            commit,
+            tree,
+            sha(archive.read_bytes()),
+            owner60.route.OwnerRoutePinsV1(
+                digest,
+                os.environ["CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_SHA256"],
+                sha(actual[11].encode("ascii")),
+                host,
+                owner.url.port or 5432,
+                actual[2],
+                actual[0],
+                actual[5],
+                actual[4],
+                "0059",
+            ),
+            names,
+            role_oids,
+        ),
+        archive,
     )
-    with Operations.context(context), context.begin_transaction():
-        context.run_migrations()
-    assert MigrationContext.configure(connection).get_current_heads() == ("0060",)
+
+
+def _private_fixture_file(path, value):
+    with os.fdopen(
+        os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
+    ) as stream:
+        stream.write(value)
+
+
+async def _owner_cli(owner, selected, pins, archive, private, *, label, execute=False):
+    urls = tuple(
+        factory.kw["bind"].url
+        for factory in (
+            selected.writer_factory,
+            selected.custody_factory,
+            selected.frame_reader_factory,
+        )
+    )
+    assert all(url.password is None and not url.query for url in urls)
+    asserting_route = (
+        "import runpy\n"
+        "from tests.integration.native_current58_reporting_child_v1 "
+        "import restrict_socket_routes\n"
+        f"restrict_socket_routes({pins.route.host!r}, {pins.route.port!r})\n"
+        "runpy.run_module('scripts.native_owner_upgrade_0060_v1', run_name='__main__')"
+    )
+    dsn_file = private / f"{label}.owner-dsn"
+    # The disposable fixture's pg_hba uses trust. The actual production owner
+    # parser requires a password-shaped input without printing any route data.
+    dsn = owner.url.set(password="declared-trust-only-fixture").render_as_string(
+        hide_password=False
+    )
+    _private_fixture_file(dsn_file, dsn.encode("ascii"))
+    pins_file = private / f"{label}.pins.json"
+    pins_bytes = canonical({"schema": owner60.PINS_SCHEMA, **asdict(pins)})
+    _private_fixture_file(pins_file, pins_bytes)
+    ca_file = os.environ["CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_FILE"]
+    args = (
+        "--reviewed-pins-file",
+        str(pins_file),
+        "--reviewed-pins-sha256",
+        sha(pins_bytes),
+        "--owner-dsn-file",
+        str(dsn_file),
+        "--ca-file",
+        ca_file,
+        "--source-archive-file",
+        str(archive),
+    )
+    if execute:
+        args += "--execute", "--confirmation", owner60.CONFIRMATION
+    env = {
+        **{name.upper(): "false" for name in _MUST_BE_FALSE},
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PYTHONPATH": str(ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "ENVIRONMENT": "production",
+        "TRADING_MODE": "paper",
+        "WEB_CONCURRENCY": "1",
+        "API_TOKEN": sha(b"declared-owner60-reporting-fixture"),
+        "OKX_DEMO_ENABLED": "false",
+        "DATABASE_URL": urls[0].render_as_string(hide_password=False),
+        "OKX_DEMO_NATIVE_CUSTODY_DATABASE_URL": urls[1].render_as_string(
+            hide_password=False
+        ),
+        "OKX_DEMO_NATIVE_FRAME_READER_DATABASE_URL": urls[2].render_as_string(
+            hide_password=False
+        ),
+        "CTCC_NATIVE_PG_TLS_CA_FILE": ca_file,
+        "CTCC_NATIVE_PG_TLS_CA_SHA256": pins.route.ca_sha256,
+    }
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-B",
+        "-c",
+        asserting_route,
+        *args,
+        cwd=str(private),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(110):
+            stdout, stderr = await proc.communicate()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if stderr or not 0 < len(stdout) <= 8192:
+        pytest.fail(
+            "isolated owner subprocess failed before its private receipt", pytrace=False
+        )
+    document = json.loads(stdout)
+    return proc.returncode, document
+
+
+async def _owner_catalog(owner):
+    async with owner.connect() as connection:
+        return tuple(
+            (
+                await connection.execute(
+                    text("""
+            SELECT m.version_num, m.xmin::text, f.oid::bigint, f.xmin::text, f.proacl::text
+            FROM public.alembic_version m LEFT JOIN pg_catalog.pg_proc f
+              ON f.oid=pg_catalog.to_regprocedure(:signature)
+        """),
+                    {
+                        "signature": f"public.{schema.FUNCTION}({schema.FUNCTION_IDENTITY})"
+                    },
+                )
+            ).one()
+        )
 
 
 async def _evidence_snapshot(selected, requested):
@@ -211,6 +384,9 @@ async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
     monkeypatch, _actual59_demo_lab, _template, tmp_path
 ):
     owner, selected, names = _actual59_demo_lab
+    private_owner = tmp_path / "owner-cli-fixture"
+    private_owner.mkdir(mode=0o700)
+    pins, archive = await _owner_pins(owner, names, private_owner)
     async with _marked_retrospective(monkeypatch, owner, selected, _template) as (
         binding,
         _,
@@ -221,30 +397,124 @@ async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
         settled = await closure.finish_native_retrospective_oco_v59(binding, observed)
         assert settled.risk_hold_retained is False
         scope = ControlScope("demo", history.target.request.scope.account_id)
-    stop = await DemoControlRepository(
-        selected.writer_factory, clock=lambda: datetime.now(UTC)
-    ).latch_stop(scope, command_id=sha(b"declared reporting-only migration stop"))
-    assert stop.state.emergency_stop is True and stop.state.arm_request_id is None
+    old_catalog = await _owner_catalog(owner)
+    assert old_catalog[0] == "0059" and old_catalog[2:] == (None, None, None)
+    expected_refusal = (
+        1,
+        {
+            "status": "REFUSED",
+            "code": "owner_profile_0060_refused",
+            "stage": "STOPPED_CATALOG",
+        },
+    )
+    assert (
+        await _owner_cli(
+            owner, selected, pins, archive, private_owner, label="unprepared"
+        )
+        == expected_refusal
+    )
+    assert await _owner_catalog(owner) == old_catalog
+    await _stop_retained_owner59_fixture(owner, selected, scope)
     old_rows, old_final, old_spool = await _evidence_snapshot(
         selected, settled.reservation_id
     )
     assert old_spool is None
+    wrong = replace(
+        pins, route=replace(pins.route, database_oid=pins.route.database_oid + 1)
+    )
+    assert (
+        await _owner_cli(
+            owner, selected, wrong, archive, private_owner, label="wrong-owner-pin"
+        )
+        == expected_refusal
+    )
+    status, dry = await _owner_cli(
+        owner, selected, pins, archive, private_owner, label="readonly-preflight"
+    )
+    assert status == 0 and dry["status"] == "DRY_RUN_PASS", dry
+    assert dry["database_head_before"] == dry["database_head_after"] == "0059"
+    assert (
+        dry["grants_executed"] == 0 and dry["restricted_grant_statements_after"] == 45
+    )
+    assert dry["commit_provenance_verified"] is dry["ddl_rehearsal_executed"] is False
+    assert await _owner_catalog(owner) == old_catalog
+    assert await _evidence_snapshot(selected, settled.reservation_id) == (
+        old_rows,
+        old_final,
+        None,
+    )
+
+    status, installed = await _owner_cli(
+        owner,
+        selected,
+        pins,
+        archive,
+        private_owner,
+        label="confirmed-upgrade",
+        execute=True,
+    )
+    assert status == 0 and installed["status"] == "PASS", installed
+    assert installed["database_head_before"] == "0059"
+    assert installed["database_head_after"] == "0060"
+    assert installed["grants_executed"] == 1
+    assert installed["restricted_grant_statements_after"] == 46
+    assert (
+        installed["commit_provenance_verified"]
+        is installed["ddl_rehearsal_executed"]
+        is True
+    )
+    assert installed["preserved_rows_sha256"] == dry["preserved_rows_sha256"]
+    assert installed["role_before_sha256"] == dry["role_before_sha256"]
+    current_catalog = await _owner_catalog(owner)
+    assert current_catalog[0] == "0060" and current_catalog[1] != old_catalog[1]
+    assert all(value is not None for value in current_catalog[2:])
+
+    new_pins = replace(
+        pins,
+        route=replace(pins.route, database_head="0060"),
+        installed_catalog_sha256=installed["installed_catalog_sha256"],
+    )
+    status, readback = await _owner_cli(
+        owner, selected, new_pins, archive, private_owner, label="installed-readback"
+    )
+    assert status == 0 and readback["status"] == "ALREADY_INSTALLED_READBACK_PASS", (
+        readback
+    )
+    assert readback["database_head_before"] == readback["database_head_after"] == "0060"
+    assert readback["grants_executed"] == 0
+    assert readback["installed_catalog_sha256"] == installed["installed_catalog_sha256"]
+    assert readback["role_before_sha256"] == installed["role_after_sha256"]
+    for receipt in (dry, installed, readback):
+        assert receipt["source_manifest_sha256"] == pins.route.source_manifest_sha256
+        assert receipt["source_commit"] == pins.source_commit
+        assert receipt["source_tree"] == pins.source_tree
+        assert receipt["source_archive_sha256"] == pins.source_archive_sha256
+        assert receipt["execution_authority"] is receipt["startup_admission"] is False
+        assert (
+            receipt["venue_requests"]
+            == receipt["order_writes"]
+            == receipt["notion_writes"]
+            == 0
+        )
+    assert await _owner_catalog(owner) == current_catalog
+    assert await _evidence_snapshot(selected, settled.reservation_id) == (
+        old_rows,
+        old_final,
+        None,
+    )
+
     profile = profiles.from_head("0060")
-    async with owner.begin() as connection:
-        await connection.run_sync(_upgrade60)
+    async with owner.connect() as connection:
         access = text("""
             SELECT pg_catalog.has_function_privilege(:login,
                 'public.qualification_native_retrospective_report_eligible_v60(text,text,text,text)',
                 'EXECUTE')
         """)
-        for name in names:
-            assert await connection.scalar(access, {"login": name}) is False
         plan = profiles.grant_plan(profile, names)
         assert len(plan) == 46 and plan[:-1] == profiles.grant_plan(
             profiles.DB0059, names
         )
         assert plan[-1].target == f"{schema.FUNCTION}({schema.FUNCTION_IDENTITY})"
-        await connection.exec_driver_sql(plan[-1].sql())
         assert await connection.scalar(access, {"login": names[0]}) is True
         for name in names[1:]:
             assert await connection.scalar(access, {"login": name}) is False
