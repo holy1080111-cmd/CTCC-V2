@@ -78,6 +78,15 @@ class _NativeDemoActionPlanV2:
     contracts: Decimal | None
     leverage: int | None
     confirmation: str | None
+    protected_request_sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
+class _ProtectedEntryPurposeV1:
+    service: object
+    issued: object
+    request: NativeDemoProtectedEntryRequestV1
+    plan: _NativeDemoActionPlanV2
 
 
 def _freeze_request_v2(request):
@@ -202,6 +211,11 @@ def _freeze_request_v2(request):
                 and raw["hold_confirmation"] == PROTECTED_ENTRY_CONFIRMATION_V1,
                 "native_demo_explicit_confirmation_required",
             )
+            from app.domain.source_primitives import canonical, sha
+
+            protected_request_sha256 = sha(canonical(raw))
+        else:
+            protected_request_sha256 = None
         return _NativeDemoActionPlanV2(
             "arm_execute",
             instrument,
@@ -209,6 +223,7 @@ def _freeze_request_v2(request):
             contracts,
             leverage,
             PROTECTED_ENTRY_CONFIRMATION_V1 if normal else None,
+            protected_request_sha256,
         )
     _need(
         set(raw) == {"confirmation"} and type(raw["confirmation"]) is str,
@@ -271,6 +286,26 @@ def _ready(service, state):
         "native_demo_live_or_paper_configuration_denied",
     )
     return settings
+
+
+def _replay_protected_entry_purpose_v1(purpose):
+    """Recover the one active same-task Normal request and its issued owner."""
+    _need(type(purpose) is _ProtectedEntryPurposeV1)
+    state = _ACTIVE.get(purpose.service)
+    _need(
+        type(state) is dict
+        and state.get("protected_entry_purpose") is purpose
+        and state.get("issued") is purpose.issued
+        and state.get("original_native_request") is purpose.request
+        and state.get("frozen_native_plan") is purpose.plan
+        and state.get("database_head") == "0058"
+        and type(purpose.request) is NativeDemoProtectedEntryRequestV1
+        and purpose.plan.confirmation == PROTECTED_ENTRY_CONFIRMATION_V1
+        and type(purpose.plan.protected_request_sha256) is str
+    )
+    _ready(purpose.service, state)
+    _check_request_v2(purpose.request, purpose.plan)
+    return state
 
 
 async def _read_shared_native_write_control_v2(service, state):
@@ -821,6 +856,13 @@ async def perform_native_demo_action_v2(service, request, *, operator_token):
                         native_invocation_v2 as invocation,
                     )
 
+                    purpose = None
+                    if state["normal_protected_entry"]:
+                        purpose = _ProtectedEntryPurposeV1(
+                            service, issued, request, selected
+                        )
+                        state["protected_entry_purpose"] = purpose
+                        _replay_protected_entry_purpose_v1(purpose)
                     intent = await invocation.complete_owned_native_current55_v2(
                         issued,
                         instrument_id=instrument,
@@ -829,11 +871,16 @@ async def perform_native_demo_action_v2(service, request, *, operator_token):
                         requested_contracts=selected.contracts,
                         requested_leverage=selected.leverage,
                         roots=_handoff_roots(state["roots"]),
+                        _protected_entry_purpose=purpose,
                     )
                     state["intent"] = intent
                     await require_ctcc_token(operator_token)
                     _ready(service, state)
                     _check_request_v2(request, selected)
+                    if purpose is not None:
+                        invocation.ledger._require_owned_protected_entry_intent_v1(
+                            intent, purpose
+                        )
                     from app.exchange.okx.native_demo_write_v2 import (
                         submit_owned_native_demo_v2,
                     )

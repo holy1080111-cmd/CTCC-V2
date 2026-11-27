@@ -14,6 +14,7 @@ from app.database.repositories import native_postsubmit_v1 as journal
 from app.domain import native_protective_hold_schema_v58 as schema
 from app.domain import native_submission_binding_schema_v58 as submission
 from app.domain.source_primitives import canonical, decode, sha
+from app.trade_qualification import control_bound_ledger as bound
 from app.trade_qualification import native_protective_exit_facts_v1 as facts
 
 
@@ -136,27 +137,64 @@ def _hold_document(state, filled_outcome, assessment, observations):
     }
 
 
-async def _append_protected_hold_locked_v1(binding, parts, filled_outcome, assessment):
-    """Append the normal HOLD in the same locked transaction as the filled DATA."""
-    state, _ = journal._source(binding)
+def _read_recovery_protected_entry_purpose_v1(binding):
+    """Select only the normal entry purpose in the committed consumed intent."""
+    state, source = journal._source(binding)
+    target = state["target"]
     journal.need(
-        state is parts[0]
-        and state["kind"] == "current"
-        and "protected_entry_caller" in state
+        state["kind"] == "recovery"
+        and source.control_owner is None
+        and type(target) is journal.NativeTargetReadbackV1
         and protected_schema_selected_v1(binding)
     )
+    return bound.read_control_bound_normal_protected_entry_v1(
+        target.intent, request=target.request
+    )
+
+
+async def _append_protected_hold_locked_v1(binding, parts, filled_outcome, assessment):
+    """Append the normal HOLD in the same locked transaction as the filled DATA."""
+    state, source = journal._source(binding)
+    journal.need(state is parts[0] and protected_schema_selected_v1(binding))
     await _require_installed_schema(binding, parts[3])
     current = await journal._target_locked(
         binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
     )
-    transport = state["response_source"].transport_facts
     journal.need(
         (current.current_state, current.current_state_revision) == ("uncertain", 3)
-        and current.request_json == transport.request_json
-        and current.intent == transport.intent
-        and current.consumed == transport.consumed
     )
-    prior = await journal._outcomes(parts[3], state["target"])
+    target = state["target"]
+    if state["kind"] == "current":
+        journal.need("protected_entry_caller" in state)
+        transport = state["response_source"].transport_facts
+        purpose = current.intent.normal_protected_entry_purpose
+        plan = state["protected_entry_caller"]["frozen_native_plan"]
+        journal.need(
+            current.request_json == transport.request_json
+            and current.intent == transport.intent
+            and current.consumed == transport.consumed
+            and type(purpose) is bound.NormalProtectedEntryPurposeV1
+            and purpose.operator_request_sha256 == plan.protected_request_sha256
+        )
+    else:
+        purpose = state.get("recovery_protected_entry_purpose")
+        journal.need(
+            state["kind"] == "recovery"
+            and source.control_owner is None
+            and state.get("recovery_history_loaded") is True
+            and state.get("recovery_close_history") is None
+            and state.get("normal_protected_history") is None
+            and current.core_json == target.core_json
+            and current.request_json == target.request_json
+            and current.intent == target.intent
+            and current.consumed == target.consumed
+            and type(purpose) is bound.NormalProtectedEntryPurposeV1
+            and bound.read_control_bound_normal_protected_entry_v1(
+                current.intent, request=current.request
+            )
+            == purpose
+        )
+    prior = await journal._outcomes(parts[3], target)
     journal._source(binding)
     journal.need(
         bool(prior)

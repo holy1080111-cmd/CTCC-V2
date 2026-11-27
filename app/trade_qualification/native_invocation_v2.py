@@ -11,6 +11,7 @@ from collections.abc import Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.demo_automation import native_caller_v2 as caller
 from app.trade_qualification import native_account_risk_assembly_v1 as account
 from app.trade_qualification import native_continuation_guard_v1 as _native_guard
 from app.trade_qualification import native_g12_publication_v2 as publication
@@ -85,18 +86,40 @@ def complete_owned_native_invocation_v2(
     requested_contracts,
     requested_leverage,
     roots,
+    _protected_entry_purpose=None,
 ):
     """MOVE once; leverage is a ceiling for source-derived G11 selection."""
     if type(roots) is not NativeInvocationRootsV2:
         raise ValueError("native_invocation_exact_roots_required")
+    caller_state = None
+    if _protected_entry_purpose is not None:
+        caller_state = caller._replay_protected_entry_purpose_v1(
+            _protected_entry_purpose
+        )
+        plan = _protected_entry_purpose.plan
+        if (
+            _protected_entry_purpose.issued is not original_issued_account_owner
+            or plan.contracts != requested_contracts
+            or plan.leverage != requested_leverage
+            or "protected_entry_candidate_binding" in caller_state
+        ):
+            raise ValueError("native_invocation_protected_entry_binding_changed")
     original = candidate.combine_owned_original_g11_v1(
         original_local_owner,
         original_issued_account_owner,
         requested_contracts=requested_contracts,
         requested_leverage=requested_leverage,
     )
-    state = {"owner": original, "roots": roots}
+    state = {
+        "owner": original,
+        "roots": roots,
+        "protected_entry_purpose": _protected_entry_purpose,
+    }
     try:
+        if caller_state is not None:
+            caller_state["protected_entry_candidate_binding"] = candidate._OWNERS[
+                original
+            ]["account_binding"]
         state["pending"] = publication.publish_owned_native_candidate_v2(
             original, evidence_root=roots.evidence_root
         )
@@ -117,7 +140,9 @@ async def _run(state):
         state["owner"] = None
         state["owner"] = await state["pending"]
         state["pending"] = None
-        state["pending"] = ledger.begin_owned(state["owner"])
+        state["pending"] = ledger.begin_owned(
+            state["owner"], _protected_entry_purpose=state["protected_entry_purpose"]
+        )
         state["owner"] = None
         result = await state["pending"]
         state["pending"] = None
@@ -187,6 +212,7 @@ def complete_owned_native_current55_v2(
     requested_contracts,
     requested_leverage,
     roots,
+    _protected_entry_purpose=None,
 ):
     """One genuine Armed55 source into NEW original→G12→NEW R7→durable intent."""
     if (
@@ -203,6 +229,17 @@ def complete_owned_native_current55_v2(
         or not 1 <= requested_leverage <= 20
     ):
         raise ValueError("native_current55_invocation_configuration_invalid")
+    if _protected_entry_purpose is not None:
+        caller._replay_protected_entry_purpose_v1(_protected_entry_purpose)
+        plan = _protected_entry_purpose.plan
+        if (
+            _protected_entry_purpose.issued is not issued_owner
+            or plan.instrument_id != instrument_id
+            or plan.strategy != strategy
+            or plan.contracts != requested_contracts
+            or plan.leverage != requested_leverage
+        ):
+            raise ValueError("native_invocation_protected_entry_binding_changed")
     post = roots.continuation.postpublication
     all_roots = (
         roots.original_public_root,
@@ -229,6 +266,7 @@ def complete_owned_native_current55_v2(
         "roots": roots,
         "requested_contracts": requested_contracts,
         "requested_leverage": requested_leverage,
+        "protected_entry_purpose": _protected_entry_purpose,
     }
     try:
         state["pending"] = original55.capture_owned_original_current55_local_v2(
@@ -255,6 +293,7 @@ async def _run_current55(state):
             requested_contracts=state["requested_contracts"],
             requested_leverage=state["requested_leverage"],
             roots=state["roots"].continuation,
+            _protected_entry_purpose=state["protected_entry_purpose"],
         )
         state["local_owner"], state["issued_owner"] = None, None
         result = await state["pending"]
@@ -267,5 +306,5 @@ async def _run_current55(state):
 _NATIVE_GUARD = _native_guard.install_native_guards_v1(
     _native_sys.modules[__name__],
     ("complete_owned_native_invocation_v2", "complete_owned_native_current55_v2"),
-    dependencies=(candidate, publication, recheck, ledger, original55, account),
+    dependencies=(candidate, publication, recheck, ledger, original55, account, caller),
 )

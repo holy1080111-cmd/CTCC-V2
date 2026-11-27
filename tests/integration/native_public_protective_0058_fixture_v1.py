@@ -236,7 +236,15 @@ async def prepare_public_source(monkeypatch, owner, selected, template):
 
 
 async def prepare_public_reservation(
-    selected, item, recorded, issued_row, source_plan, template
+    selected,
+    item,
+    recorded,
+    issued_row,
+    source_plan,
+    template,
+    *,
+    protected_request_sha256=None,
+    retain_uncertain=True,
 ):
     at = datetime.now(UTC)
     request = request_for_issued(
@@ -281,8 +289,13 @@ async def prepare_public_reservation(
     inner = wire.build_native_intent(
         request, consumed, execution_binding=native_binding(request)
     )
-    intent = bound.build_control_bound_intent(
-        request, inner, reserved_raw, recorded["control"], recorded["event"]
+    arguments = (request, inner, reserved_raw, recorded["control"], recorded["event"])
+    intent = (
+        bound.build_control_bound_intent(*arguments)
+        if protected_request_sha256 is None
+        else bound.build_control_bound_normal_protected_entry_intent_v1(
+            *arguments, operator_request_sha256=protected_request_sha256
+        )
     )
     target = facts.facts.NativeReconciliationTargetV1(
         request,
@@ -355,24 +368,25 @@ async def prepare_public_reservation(
         session.add(transition)
         await session.flush()
         intent_id = transition.id
-        row.state = "uncertain"
-        row.state_revision = 3
-        row.updated_at = at + timedelta(microseconds=2)
-        scope_row.ledger_revision += 1
-        scope_row.updated_at = row.updated_at
-        session.add(
-            Transition(
-                reservation_id=target.reservation_id,
-                state_revision=3,
-                from_state="consumed",
-                to_state="uncertain",
-                reason_code="post_submit_native_uncertain_v1",
-                evidence_json=canonical(
-                    {"component": COMPONENT, "execution_authority": False}
-                ).decode(),
-                occurred_at=row.updated_at,
+        if retain_uncertain:
+            row.state = "uncertain"
+            row.state_revision = 3
+            row.updated_at = at + timedelta(microseconds=2)
+            scope_row.ledger_revision += 1
+            scope_row.updated_at = row.updated_at
+            session.add(
+                Transition(
+                    reservation_id=target.reservation_id,
+                    state_revision=3,
+                    from_state="consumed",
+                    to_state="uncertain",
+                    reason_code="post_submit_native_uncertain_v1",
+                    evidence_json=canonical(
+                        {"component": COMPONENT, "execution_authority": False}
+                    ).decode(),
+                    occurred_at=row.updated_at,
+                )
             )
-        )
     return PublicJournal0058(selected, target, intent, intent_id), recorded
 
 

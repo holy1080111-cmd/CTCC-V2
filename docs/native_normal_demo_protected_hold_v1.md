@@ -48,11 +48,25 @@ historical process's sockets. The UI clears its known protected-position latch
 only for this exact terminal classification with verified fresh-resource cleanup;
 generic successful requests do not unlock another entry.
 
-A restart after the paired commit can find the protected-hold lineage before
-the original caller finishes disarm or cleanup. A restart before the paired
-commit may still lack durable evidence of the authorized operation. Historical
-generic-only observations also lack that evidence. Both cases retain risk
-until the exact lineage or another independently verified closure is available.
+The original typed request's exact field digest and the normal protected-entry
+purpose commit inside the consumed intent before its first possible POST. The
+writer and the final transport compare the independent intent readback with the
+same request. The purpose is bound to the reservation and the exact existing
+inner intent and has no execution or retry authority.
+
+After a restart before the paired commit, recovery can read that purpose from
+the committed intent. It must first confirm the absence of an existing HOLD and
+controlled-close intent. Fresh account and original order pages must then
+prove full fill and working original protection. Recovery can commit the paired
+records without claiming the old caller's disarm or resource cleanup. It
+preserves risk if the order or original protection cannot be proven. Historical
+unmarked intents remain eligible for their original journal and closure checks.
+A generic observation alone does not establish normal-entry purpose.
+
+The DB0058 schema and inner intent version are unchanged. Deploy the matching
+application reader and writer together. Earlier application builds reject the
+extended intent bytes. Preserve the updated reader for account reconciliation
+after new marked intents have been committed.
 
 An isolated PostgreSQL 17.11 TLS run at `026dd8d3` exercised the installed DB0058
 roles and triggers with a declared synthetic protected short in long/short

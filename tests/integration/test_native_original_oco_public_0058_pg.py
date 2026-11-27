@@ -101,8 +101,9 @@ async def test_actual0058_public_original_oco_closure_and_new_postflat_journal_p
     ) == roles
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["owned_response", "restart"])
 async def test_actual0058_normal_filled_data_and_hold_commit_together_and_replay(
-    monkeypatch, _actual58_demo_lab, _template
+    monkeypatch, _actual58_demo_lab, _template, restart
 ):
     """Production DB writer/trigger path, with only fictional Source ingress."""
     owner, selected, _ = _actual58_demo_lab
@@ -113,24 +114,22 @@ async def test_actual0058_normal_filled_data_and_hold_commit_together_and_replay
     _, item, recorded, issued, source_plan, _ = await prepare_public_source(
         monkeypatch, owner, selected, _template
     )
+    operator_digest = sha(b"declared DB0058 protected-entry request")
     journal, _ = await prepare_public_reservation(
-        selected, item, recorded, issued, source_plan, _template
+        selected,
+        item,
+        recorded,
+        issued,
+        source_plan,
+        _template,
+        protected_request_sha256=operator_digest,
+        retain_uncertain=not restart,
     )
     original, _ = declared_public_original_oco(journal.target)
     original = _sessions(original, "normal58-original")
     await wait_until(original[-1][1].eof_at)
     assessment = facts.assess_native_reconciliation_v1(journal.target, original)
     assert assessment.filled_and_protected is True
-    async with selected.writer_factory() as session, session.begin():
-        await journal.append(
-            session,
-            {"version": "ctcc.declared_public58_initial.v1"},
-            kind="initial",
-        )
-        manifest, _ = await journal.manifest(
-            session, original, assessment, label="normal58-original"
-        )
-
     # The fixture supplies the already authenticated private Source boundary;
     # the real DB0058 selected transaction, target, append, SQL guards and
     # independent durable replay remain production code. This does not attest
@@ -143,16 +142,14 @@ async def test_actual0058_normal_filled_data_and_hold_commit_together_and_replay
         source_plan["origin"],
         recorded["control"].pins.credential_session_sha256,
         object(),
-        object(),
+        None if restart else object(),
     )
     state = {
-        "kind": "current",
+        "kind": "recovery" if restart else "current",
         "reservation_id": journal.target.reservation_id,
         "assessment": assessment,
         "durable_assessment": assessment,
-        "durable_readback_manifest_id": manifest,
         "durable_observations": original,
-        "protected_entry_caller": object(),
     }
 
     def fixture_source(actual):
@@ -176,13 +173,48 @@ async def test_actual0058_normal_filled_data_and_hold_commit_together_and_replay
                     binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
                 )
                 state["target"] = replace(target, facts=journal.target)
-            state["response_source"] = SimpleNamespace(
-                transport_facts=SimpleNamespace(
-                    request_json=target.request_json,
-                    intent=target.intent,
-                    consumed=target.consumed,
+            purpose = target.intent.normal_protected_entry_purpose
+            assert purpose.operator_request_sha256 == operator_digest
+            assert purpose.reservation_id == journal.target.reservation_id
+            if restart:
+                assert (target.current_state, target.current_state_revision) == (
+                    "consumed",
+                    2,
                 )
-            )
+                assert await protected.read_owned_protected_history_v1(binding) is None
+                assert (
+                    await postsubmit.read_native_recovery_close_history_v1(binding)
+                    is None
+                )
+                state["recovery_protected_entry_purpose"] = (
+                    protected._read_recovery_protected_entry_purpose_v1(binding)
+                )
+                assert state["recovery_protected_entry_purpose"] == purpose
+                await postsubmit.record_native_initial_v1(binding)
+            else:
+                state["protected_entry_caller"] = {
+                    "frozen_native_plan": SimpleNamespace(
+                        protected_request_sha256=operator_digest
+                    )
+                }
+                state["response_source"] = SimpleNamespace(
+                    transport_facts=SimpleNamespace(
+                        request_json=target.request_json,
+                        intent=target.intent,
+                        consumed=target.consumed,
+                    )
+                )
+                async with selected.writer_factory() as session, session.begin():
+                    await journal.append(
+                        session,
+                        {"version": "ctcc.declared_public58_initial.v1"},
+                        kind="initial",
+                    )
+            async with selected.writer_factory() as session, session.begin():
+                manifest, _ = await journal.manifest(
+                    session, original, assessment, label="normal58-original"
+                )
+            state["durable_readback_manifest_id"] = manifest
             result = await postsubmit.finish_native_reconciliation_v1(binding)
             assert result.risk_hold_retained is True
             assert result.execution_authority is result.order_retry_authority is False
@@ -230,6 +262,7 @@ async def test_actual0058_normal_filled_data_and_hold_commit_together_and_replay
             assert generic.xmin == holding.xmin
             assert generic.xmin != str(int(reader_xid) % (2**32))
             assert tuple(status) == ("uncertain", 3)
+            assert ("owned_filled_result" in state) is not restart
             assert spool_count == 0
             assert not any(
                 row.version

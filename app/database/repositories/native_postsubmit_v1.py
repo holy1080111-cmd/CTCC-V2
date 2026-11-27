@@ -1672,6 +1672,18 @@ async def finish_native_reconciliation_v1(binding):
         type(actual) is computation.NativeReconciliationAssessmentV1
         and actual.receipt_json == state["assessment"].receipt_json
     )
+    if state["kind"] == "current":
+        purpose = state["target"].intent.normal_protected_entry_purpose
+        caller = state.get("protected_entry_caller")
+        need(
+            (purpose is None and caller is None)
+            or (
+                type(purpose) is control_bound.NormalProtectedEntryPurposeV1
+                and type(caller) is dict
+                and purpose.operator_request_sha256
+                == caller["frozen_native_plan"].protected_request_sha256
+            )
+        )
     if actual.classification == "terminal_zero_fill_flat":
         async with _transaction(binding) as parts:
             current = await _target_locked(
@@ -1773,7 +1785,10 @@ async def finish_native_reconciliation_v1(binding):
     hold = None
     async with _transaction(binding) as parts:
         outcome = await _append(binding, parts, capture, kind="reconciliation")
-        if actual.filled_and_protected is True and "protected_entry_caller" in state:
+        if actual.filled_and_protected is True and (
+            "protected_entry_caller" in state
+            or "recovery_protected_entry_purpose" in state
+        ):
             hold = await protective._append_protected_hold_locked_v1(
                 binding, parts, outcome, actual
             )
@@ -1829,7 +1844,8 @@ async def finish_native_reconciliation_v1(binding):
             observations,
             readback_metadata,
         )
-        state["owned_filled_result"] = result
+        if state["kind"] == "current":
+            state["owned_filled_result"] = result
         if hold is not None:
             state["normal_hold_committed"] = (*hold, readback_metadata)
     return result

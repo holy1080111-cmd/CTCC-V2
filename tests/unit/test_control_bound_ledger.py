@@ -12,15 +12,26 @@ from app.database.repositories.demo_control import DemoControlRepository
 from app.trade_qualification import control_bound_ledger as bound
 from app.trade_qualification import demo_control as control
 from app.trade_qualification.reservations import QualificationLedgerError
-from app.trade_qualification.submission_intent import build_submission_intent
+from app.trade_qualification.submission_intent import (
+    build_submission_intent,
+    replay_submission_intent,
+)
 from tests.unit.qualification_execution_binding_fixtures import (
     consumed_receipt,
     execution_binding,
 )
 from tests.unit.qualification_ledger_fixtures import ledger_fixture
+from tests.unit.test_native_reconciliation_facts_v1 import (
+    synthetic as synthetic,  # noqa: PLC0414 -- pytest fixture registration.
+)
+from tests.unit.test_native_reconciliation_facts_v1 import (
+    target as target,  # noqa: PLC0414 -- pytest fixture registration.
+)
 
 TOKEN = b"ctcc_unit_test_control_token_001"  # Synthetic, nonrepeating sentinel.
 EVENT = "c" * 64
+NORMAL_PURPOSE = "normal_protected_entry_purpose"
+OPERATOR_REQUEST_SHA256 = "a" * 64
 
 
 @pytest.fixture(scope="module")
@@ -63,6 +74,28 @@ def records():
     return fixture, state, expectation, reserved, raw, inner, envelope
 
 
+@pytest.fixture(scope="module")
+def protected_intents(target):
+    body = json.loads(target.intent_json)
+    inner, consumed = replay_submission_intent(
+        body["intent_json"], target.request, expected_sha256=body["intent_sha256"]
+    )
+    args = (
+        target.request,
+        inner,
+        body["reservation_binding_json"],
+        control.decode(body["consume_control_state_json"]),
+        body["consume_control_event_sha256"],
+    )
+    legacy = bound.build_control_bound_intent(*args)
+    assert legacy.canonical_json == target.intent_json
+    assert legacy.sha256 == target.intent_sha256
+    marked = bound.build_control_bound_normal_protected_entry_intent_v1(
+        *args, operator_request_sha256=OPERATOR_REQUEST_SHA256
+    )
+    return args, consumed, legacy, marked
+
+
 def test_exact_v2_bytes_enveloped_and_every_result_stays_denied(records):
     fixture, state, expectation, reserved, raw, inner, envelope = records
     assert (
@@ -92,6 +125,139 @@ def test_exact_v2_bytes_enveloped_and_every_result_stays_denied(records):
     assert body["owned_policy_verified"] is False and body["account_complete"] is False
     assert TOKEN.decode() not in raw + envelope.canonical_json
     assert TOKEN.hex() not in raw + envelope.canonical_json
+
+
+def test_normal_purpose_changes_only_the_new_field_and_has_no_authority(
+    protected_intents,
+):
+    args, consumed, legacy, marked = protected_intents
+    request, inner, *_ = args
+    body = json.loads(marked.canonical_json)
+    assert body.pop(NORMAL_PURPOSE) == {
+        "schema": "ctcc.demo.normal_protected_entry_intent_purpose.v1",
+        "action": "entry_hold",
+        "operator_request_sha256": OPERATOR_REQUEST_SHA256,
+        "reservation_id": consumed.reservation_id,
+        "reservation_request_sha256": consumed.request_sha256,
+        "inner_intent_sha256": inner.sha256,
+        "execution_authority": False,
+        "order_retry_authority": False,
+    }
+    assert control.canonical(body) == legacy.canonical_json
+    assert marked.sha256 != legacy.sha256
+    rebuilt, receipt = bound.replay_control_bound_intent(
+        marked.canonical_json, request, expected_sha256=marked.sha256
+    )
+    assert rebuilt == marked and receipt == consumed and rebuilt.admission == "DENY"
+    purpose = rebuilt.normal_protected_entry_purpose
+    assert type(purpose) is bound.NormalProtectedEntryPurposeV1
+    assert purpose.operator_request_sha256 == OPERATOR_REQUEST_SHA256
+    assert (
+        purpose.execution_authority is False and purpose.order_retry_authority is False
+    )
+    assert (
+        bound.read_control_bound_normal_protected_entry_v1(marked, request=request)
+        == purpose
+    )
+    assert legacy.normal_protected_entry_purpose is None
+    forged_cache = replace(legacy, normal_protected_entry_purpose=purpose)
+    assert forged_cache != legacy
+    assert (
+        bound.read_control_bound_normal_protected_entry_v1(
+            forged_cache, request=request
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        (None, None),
+        ("schema", "ctcc.demo.unknown.v1"),
+        ("action", "entry_round_trip"),
+        ("operator_request_sha256", True),
+        ("reservation_id", "unrelated-reservation"),
+        ("reservation_request_sha256", "e" * 64),
+        ("inner_intent_sha256", "e" * 64),
+        ("execution_authority", 0),
+        ("order_retry_authority", True),
+        ("passed", True),
+    ],
+)
+def test_rehashed_normal_purpose_does_not_change_reservation_or_authority(
+    protected_intents, field, value
+):
+    args, _, _, marked = protected_intents
+    body = json.loads(marked.canonical_json)
+    if field is None:
+        body[NORMAL_PURPOSE] = value
+    else:
+        body[NORMAL_PURPOSE][field] = value
+    raw = control.canonical(body)
+    candidate = bound.ControlBoundSubmissionIntentRecord(raw, control.digest(raw))
+    with pytest.raises(QualificationLedgerError, match="bound_control_intent_invalid"):
+        bound.read_control_bound_normal_protected_entry_v1(candidate, request=args[0])
+
+
+def test_normal_purpose_requires_native_demo_and_the_original_request_digest(
+    records, protected_intents
+):
+    fixture, state, _, _, raw, inner, legacy = records
+    assert (
+        bound.read_control_bound_normal_protected_entry_v1(
+            legacy, request=fixture.request
+        )
+        is None
+    )
+    with pytest.raises(
+        QualificationLedgerError, match="normal_protected_entry_purpose_invalid"
+    ):
+        bound.build_control_bound_normal_protected_entry_intent_v1(
+            fixture.request,
+            inner,
+            raw,
+            state,
+            EVENT,
+            operator_request_sha256=OPERATOR_REQUEST_SHA256,
+        )
+    args, _, _, marked = protected_intents
+    with pytest.raises(
+        QualificationLedgerError, match="normal_protected_entry_purpose_invalid"
+    ):
+        bound.build_control_bound_normal_protected_entry_intent_v1(
+            *args, operator_request_sha256=None
+        )
+    body = json.loads(marked.canonical_json)
+    body[NORMAL_PURPOSE]["operator_request_sha256"] = "e" * 64
+    with pytest.raises(QualificationLedgerError, match="bound_control_intent_invalid"):
+        bound.replay_control_bound_intent(
+            control.canonical(body), args[0], expected_sha256=marked.sha256
+        )
+
+
+def test_normal_purpose_size_limit_only_applies_to_marked_intents(
+    protected_intents, monkeypatch
+):
+    args, _, legacy, marked = protected_intents
+    monkeypatch.setattr(
+        bound,
+        "MAX_NORMAL_PROTECTED_INTENT_BYTES",
+        len(marked.canonical_json.encode()) - 1,
+    )
+    with pytest.raises(
+        QualificationLedgerError, match="bound_control_evidence_too_large"
+    ):
+        bound.build_control_bound_normal_protected_entry_intent_v1(
+            *args, operator_request_sha256=OPERATOR_REQUEST_SHA256
+        )
+    with pytest.raises(QualificationLedgerError, match="bound_control_intent_invalid"):
+        bound.read_control_bound_normal_protected_entry_v1(marked, request=args[0])
+    assert bound.build_control_bound_intent(*args) == legacy
+    assert (
+        bound.read_control_bound_normal_protected_entry_v1(legacy, request=args[0])
+        is None
+    )
 
 
 @pytest.mark.parametrize(

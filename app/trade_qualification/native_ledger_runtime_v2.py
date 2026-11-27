@@ -31,6 +31,7 @@ from app.database.repositories import (
 )
 from app.database.repositories import native_zero_fok_event_schema_v55 as _zero_event55
 from app.database.repositories import qualification_ledger as _native_repository
+from app.demo_automation import native_caller_v2 as _demo_caller
 from app.domain import native_database_profile_v1 as _database_profiles
 from app.domain import native_zero_fok_closure_schema_v55 as _zero_schema55
 from app.domain.native_clock import native_stamp
@@ -1137,7 +1138,7 @@ class _Attempt(Coroutine):
                 _release(self.record)
 
 
-def begin(repository, owner, *, key):
+def begin(repository, owner, *, key, _protected_entry_purpose=None):
     from app.database.repositories import qualification_ledger as repository_module
     from app.trade_qualification import native_postpublication_recheck_v2 as r7
 
@@ -1156,12 +1157,33 @@ def begin(repository, owner, *, key):
         "task": asyncio.current_task(),
         "binding": object(),
         "phase": "prepared",
+        "protected_entry_purpose": _protected_entry_purpose,
     }
     _native_guard.save_native_guard_v1(record, _NATIVE_GUARD)
     try:
         actual = r7._evaluate(state)
         original_issued = r7._check(state)[2]
         request = _request(state, actual)
+        if _protected_entry_purpose is not None:
+            active = _demo_caller._replay_protected_entry_purpose_v1(
+                _protected_entry_purpose
+            )
+            plan = _protected_entry_purpose.plan
+            fixed = json.loads(request.origin.original_candidate_json)
+            if (
+                active.get("protected_entry_candidate_binding")
+                is not state["published"]["candidate"]["account_binding"]
+                or "protected_entry_ledger_binding" in active
+                or request.scope.environment != "demo"
+                or original_issued.database_head != "0058"
+                or actual[0].database_head != "0058"
+                or request.risk_inputs.instrument.instrument_id != plan.instrument_id
+                or request.risk_inputs.requested_contracts != plan.contracts
+                or fixed["result"]["strategy"] != plan.strategy
+                or fixed["caller_leverage_ceiling"] != plan.leverage
+            ):
+                _deny("native_ledger_protected_entry_binding_changed")
+            active["protected_entry_ledger_binding"] = record["binding"]
         if any(
             marker[2] != _FINALIZED_PHASE_V1
             and marker[4] == (request.scope.environment, request.scope.account_id)
@@ -1186,7 +1208,7 @@ def begin(repository, owner, *, key):
         raise
 
 
-def begin_owned(owner):
+def begin_owned(owner, *, _protected_entry_purpose=None):
     """Use only the real R7 factory and fixed native clock, never caller IO."""
     from app.database.repositories import qualification_ledger as repository_module
     from app.trade_qualification import native_postpublication_recheck_v2 as r7
@@ -1202,7 +1224,54 @@ def begin_owned(owner):
     repository = repository_module.QualificationLedgerRepository(
         issued.session_factory, clock=_clock
     )
-    return begin(repository, owner, key=repository_module._NATIVE_V2_KEY)
+    return begin(
+        repository,
+        owner,
+        key=repository_module._NATIVE_V2_KEY,
+        _protected_entry_purpose=_protected_entry_purpose,
+    )
+
+
+def _protected_entry_digest_v1(record):
+    purpose = record.get("protected_entry_purpose")
+    if purpose is None:
+        return None
+    active = _demo_caller._replay_protected_entry_purpose_v1(purpose)
+    if (
+        active.get("protected_entry_ledger_binding") is not record["binding"]
+        or active.get("protected_entry_candidate_binding")
+        is not record["r7"]["published"]["candidate"]["account_binding"]
+    ):
+        _deny("native_ledger_protected_entry_binding_changed")
+    return purpose.plan.protected_request_sha256
+
+
+def _protected_entry_request_sha256_v1(repository, binding):
+    record, _ = _record(repository, binding)
+    return _protected_entry_digest_v1(record)
+
+
+def _check_protected_entry_intent_v1(record, intent):
+    """Only compare purpose from the exact builder or freshly replayed intent."""
+    purpose = intent.normal_protected_entry_purpose
+    digest = _protected_entry_digest_v1(record)
+    if (None if purpose is None else purpose.operator_request_sha256) != digest:
+        _deny("native_ledger_protected_entry_intent_changed")
+
+
+def _require_owned_protected_entry_intent_v1(owner, purpose):
+    """Refuse normal caller dispatch without its independently read purpose."""
+    _NATIVE_GUARD()
+    record = _INTENTS.get(owner) if type(owner) is OwnedNativeDurableIntentV2 else None
+    if (
+        purpose is None
+        or type(record) is not dict
+        or record.get("protected_entry_purpose") is not purpose
+        or record.get("phase") != "intent_prepared"
+    ):
+        _deny("native_ledger_protected_entry_intent_required")
+    _record(record["repository"], record["binding"])
+    _check_protected_entry_intent_v1(record, record["intent"])
 
 
 def _transport_module_v2(key):
@@ -1293,6 +1362,7 @@ def _replay_native_intent_for_transport_v2(state, *, key):
         request,
         expected_sha256=record["intent"].sha256,
     )
+    _check_protected_entry_intent_v1(record, intent)
     if (
         intent != record["prepared_intent"]
         or consumed != record["consumed"]
@@ -1374,6 +1444,7 @@ async def _lock_native_intent_for_transport_v2(state, *, session, key):
     _actual_session(repository, binding, session)
     if intent != record["intent"]:
         _deny("native_ledger_durable_intent_changed")
+    _check_protected_entry_intent_v1(record, intent)
     metadata = tuple(
         (
             await session.execute(
@@ -1539,6 +1610,7 @@ async def _run(record):
             _record(repository, binding)
             if committed != intent:
                 _deny("native_ledger_intent_readback_unknown")
+            _check_protected_entry_intent_v1(record, committed)
             record["intent"] = committed
             record["phase"] = "intent_prepared"
             result = object.__new__(OwnedNativeDurableIntentV2)
@@ -1573,6 +1645,9 @@ _NATIVE_GUARD = _native_guard.install_native_guards_v1(
     (
         "begin",
         "begin_owned",
+        "_protected_entry_request_sha256_v1",
+        "_check_protected_entry_intent_v1",
+        "_require_owned_protected_entry_intent_v1",
         "prepare_native_flat_ledger_cleanup_v1",
         "replay_native_zero_r7_retirement_v2",
         "replay_native_flat_ledger_cleanup_v1",
@@ -1587,6 +1662,7 @@ _NATIVE_GUARD = _native_guard.install_native_guards_v1(
     dependencies=(
         wire,
         ledger,
+        _demo_caller,
         _native_repository,
         _native_control,
         _native_intent,

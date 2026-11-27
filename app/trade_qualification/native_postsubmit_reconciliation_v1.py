@@ -1267,6 +1267,7 @@ def _take_native_filled_result_for_close_v1(result, *, key):
         state.get("filled_result_taken_for_close") is not True
         and state.get("normal_hold_taken") is not True
         and "protected_entry_caller" not in state
+        and state["target"].intent.normal_protected_entry_purpose is None
     )
     state["filled_result_taken_for_close"] = True
     view = NativeFilledResultForCloseV1(
@@ -3236,6 +3237,41 @@ def _native_recovery_request_id_v1(request):
     return result
 
 
+def _recovered_protected_entry_result_v1(state, result):
+    """Translate the independently read committed pair into DATA-only recovery."""
+    _identity(state)
+    verified = state.get("verified_filled_readback")
+    hold = state.get("normal_hold_committed")
+    _need(
+        state["kind"] == "recovery"
+        and "recovery_protected_entry_purpose" in state
+        and type(result) is NativeReconciliationResultV1
+        and result.classification == "filled_and_protected_hold_retained"
+        and result.risk_hold_retained is True
+        and result.reservation_id == state["reservation_id"]
+        and type(verified) is tuple
+        and len(verified) == 4
+        and verified[0] == result.outcome_id
+        and type(verified[1]) is facts.NativeReconciliationAssessmentV1
+        and verified[1].filled_and_protected is True
+        and facts.sha(verified[1].receipt_json) == result.receipt_sha256
+        and verified[2] == state["durable_observations"]
+        and type(hold) is tuple
+        and len(hold) == 3
+        and hold[0] != result.outcome_id
+        and hold[2] is verified[3]
+    )
+    recovered = NativeReconciliationResultV1(
+        result.reservation_id,
+        "original_position_protected_hold_retained",
+        hold[0],
+        result.receipt_sha256,
+        True,
+    )
+    state["verified_normal_protected_recovery"] = (recovered, *verified[1:])
+    return recovered
+
+
 def _recovery_committed_pages_v1(state, result):
     """Only actual registered, committed evidence can release fresh local custody."""
     if result is not state.get("result"):
@@ -4171,14 +4207,13 @@ async def _run(state):
             state["target"] = await repository.read_native_target_v1(state["binding"])
             _source(state)
             if state["kind"] == "recovery":
-                from app.database.repositories import (
-                    native_protective_hold_v1 as holding,
-                )
-
                 state["phase"] = "durable_original_protected_history"
+                protected_schema = _protective.protected_schema_selected_v1(
+                    state["binding"]
+                )
                 protected = (
-                    await holding.read_owned_protected_history_v1(state["binding"])
-                    if holding.protected_schema_selected_v1(state["binding"])
+                    await _protective.read_owned_protected_history_v1(state["binding"])
+                    if protected_schema
                     else None
                 )
                 if protected is not None:
@@ -4195,6 +4230,22 @@ async def _run(state):
                 history = await repository.read_native_recovery_close_history_v1(
                     state["binding"]
                 )
+                if protected_schema:
+                    purpose = _protective._read_recovery_protected_entry_purpose_v1(
+                        state["binding"]
+                    )
+                    if purpose is not None:
+                        _need(
+                            history is None,
+                            "native_normal_protected_entry_close_conflict",
+                        )
+                        target = state["target"]
+                        if target.current_state != "reconciled_flat":
+                            _need(
+                                (target.current_state, target.current_state_revision)
+                                in {("consumed", 2), ("uncertain", 3)}
+                            )
+                            state["recovery_protected_entry_purpose"] = purpose
                 if history is not None:
                     # A committed close request is a permanent no-retry fact.
                     # Fresh GETs reconstruct only that exact existing request.
@@ -4257,6 +4308,11 @@ async def _run(state):
             state["phase"] = "reconciliation"
             result = await repository.finish_native_reconciliation_v1(state["binding"])
             _source(state)
+            if (
+                "recovery_protected_entry_purpose" in state
+                and state["assessment"].filled_and_protected is True
+            ):
+                result = _recovered_protected_entry_result_v1(state, result)
             state["result"] = result
             return result
     except BaseException as error:  # noqa: BLE001 -- Preserve the reconciliation failure through owner cleanup.
@@ -4325,6 +4381,7 @@ from app.database.repositories import (
 from app.database.repositories import demo_control_current55_v2 as _control55
 from app.database.repositories import native_closed_reporting_v55 as _closed_reporting
 from app.database.repositories import native_postsubmit_v1 as _repository
+from app.database.repositories import native_protective_hold_v1 as _protective
 from app.database.repositories import native_zero_fok_event_schema_v55 as _event55
 from app.database.repositories import submission_reporting as _shared_reporting
 from app.demo_automation import native_caller_v2 as _caller
@@ -4416,6 +4473,7 @@ _NATIVE_GUARD = guard.install_native_guards_v1(
         _repository.ledger,
         _repository.issued,
         _repository.control_bound,
+        _protective,
         _control55,
         _catalog55,
         _catalog55.policy,

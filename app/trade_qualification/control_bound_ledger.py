@@ -6,8 +6,9 @@ Existing reservation and v1/v2 intent bytes are embedded unchanged.
 """
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from typing import Literal
 
 from app.trade_qualification import account_capture
 from app.trade_qualification import demo_control as control
@@ -24,6 +25,9 @@ INTENT_VERSION = "ctcc-control-bound-submit-intent-v1"
 RESERVED_REASON = "risk_reserved_control_bound_v1"
 CONSUMED_REASON = "consumed_with_control_bound_intent_v1"
 MAX_RESERVED_BYTES = 65536
+MAX_NORMAL_PROTECTED_INTENT_BYTES = 1024 * 1024
+_NORMAL_PROTECTED_ENTRY_KEY = "normal_protected_entry_purpose"
+_NORMAL_PROTECTED_ENTRY_SCHEMA = "ctcc.demo.normal_protected_entry_intent_purpose.v1"
 
 
 def _deny(code):
@@ -266,9 +270,24 @@ def replay_reserved_evidence(raw, request):
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class NormalProtectedEntryPurposeV1:
+    """DATA bound to one native Demo intent by its original authorized writer."""
+
+    operator_request_sha256: str
+    reservation_id: str
+    reservation_request_sha256: str
+    inner_intent_sha256: str
+    schema: str = field(default=_NORMAL_PROTECTED_ENTRY_SCHEMA, init=False)
+    action: Literal["entry_hold"] = field(default="entry_hold", init=False)
+    execution_authority: Literal[False] = field(default=False, init=False)
+    order_retry_authority: Literal[False] = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class ControlBoundSubmissionIntentRecord:
     canonical_json: str
     sha256: str
+    normal_protected_entry_purpose: NormalProtectedEntryPurposeV1 | None = None
 
     @property
     def execution_authority(self):
@@ -283,20 +302,69 @@ class ControlBoundSubmissionIntentRecord:
         return "DENY"
 
 
+def _operator_request_sha256(value):
+    try:
+        return control.sha(value)
+    except control.DemoControlError:
+        _deny("bound_control_normal_protected_entry_purpose_invalid")
+
+
+def _normal_protected_entry_purpose(request, inner, consumed, operator_request_sha256):
+    from app.trade_qualification import native_ledger_contracts_v2 as native
+
+    if not native.is_native_request(request) or request.scope.environment != "demo":
+        _deny("bound_control_normal_protected_entry_purpose_invalid")
+    return NormalProtectedEntryPurposeV1(
+        operator_request_sha256=_operator_request_sha256(operator_request_sha256),
+        reservation_id=consumed.reservation_id,
+        reservation_request_sha256=consumed.request_sha256,
+        inner_intent_sha256=inner.sha256,
+    )
+
+
 def build_control_bound_intent(request, inner, reserved_raw, state, event_sha256):
     """Envelope exact existing v2 bytes; a new wire format, never a permit."""
+    return _build_control_bound_intent(
+        request, inner, reserved_raw, state, event_sha256
+    )
+
+
+def build_control_bound_normal_protected_entry_intent_v1(
+    request, inner, reserved_raw, state, event_sha256, *, operator_request_sha256
+):
+    """Encode fixed Normal Demo purpose DATA for an already authorized writer."""
+    return _build_control_bound_intent(
+        request,
+        inner,
+        reserved_raw,
+        state,
+        event_sha256,
+        operator_request_sha256=_operator_request_sha256(operator_request_sha256),
+    )
+
+
+def _build_control_bound_intent(
+    request, inner, reserved_raw, state, event_sha256, *, operator_request_sha256=None
+):
     if type(inner) is not SubmissionIntentRecord:
         _deny("bound_control_exact_intent_required")
     replayed, consumed = replay_submission_intent(
         inner.canonical_json, request, expected_sha256=inner.sha256
     )
+    purpose = (
+        None
+        if operator_request_sha256 is None
+        else _normal_protected_entry_purpose(
+            request, replayed, consumed, operator_request_sha256
+        )
+    )
     return _assemble_control_bound_intent(
-        request, replayed, consumed, reserved_raw, state, event_sha256
+        request, replayed, consumed, reserved_raw, state, event_sha256, purpose=purpose
     )
 
 
 def _assemble_control_bound_intent(
-    request, replayed, consumed, reserved_raw, state, event_sha256
+    request, replayed, consumed, reserved_raw, state, event_sha256, *, purpose
 ):
     """Join already replayed inputs within one public call; never a permit."""
     inner_document = json.loads(replayed.canonical_json)
@@ -334,20 +402,23 @@ def _assemble_control_bound_intent(
         or consumed.ledger_revision <= reserved.ledger_revision
     ):
         _deny("bound_control_consume_binding_changed")
-    raw = _json(
-        {
-            "version": INTENT_VERSION,
-            "intent_json": replayed.canonical_json,
-            "intent_sha256": replayed.sha256,
-            "reservation_binding_json": reserved_raw,
-            "reservation_binding_sha256": control.digest(reserved_raw),
-            "consume_control_state_json": state_json,
-            "consume_control_event_sha256": event_sha256,
-            "consume_checked_at": consumed.updated_at.isoformat(),
-            **_no_authority(),
-        }
-    )
-    return ControlBoundSubmissionIntentRecord(raw, control.digest(raw))
+    document = {
+        "version": INTENT_VERSION,
+        "intent_json": replayed.canonical_json,
+        "intent_sha256": replayed.sha256,
+        "reservation_binding_json": reserved_raw,
+        "reservation_binding_sha256": control.digest(reserved_raw),
+        "consume_control_state_json": state_json,
+        "consume_control_event_sha256": event_sha256,
+        "consume_checked_at": consumed.updated_at.isoformat(),
+        **_no_authority(),
+    }
+    if purpose is None:
+        raw = _json(document)
+    else:
+        document[_NORMAL_PROTECTED_ENTRY_KEY] = asdict(purpose)
+        raw = _json(document, maximum=MAX_NORMAL_PROTECTED_INTENT_BYTES)
+    return ControlBoundSubmissionIntentRecord(raw, control.digest(raw), purpose)
 
 
 def replay_control_bound_intent(raw, request, *, expected_sha256):
@@ -356,9 +427,20 @@ def replay_control_bound_intent(raw, request, *, expected_sha256):
         body = _document(raw)
         if control.digest(raw) != expected_sha256:
             raise ValueError
+        marked = _NORMAL_PROTECTED_ENTRY_KEY in body
+        if marked and len(raw.encode("utf-8")) > MAX_NORMAL_PROTECTED_INTENT_BYTES:
+            raise ValueError
         inner, consumed = replay_submission_intent(
             body["intent_json"], request, expected_sha256=body["intent_sha256"]
         )
+        purpose = None
+        if marked:
+            value = body[_NORMAL_PROTECTED_ENTRY_KEY]
+            if type(value) is not dict:
+                raise ValueError
+            purpose = _normal_protected_entry_purpose(
+                request, inner, consumed, value["operator_request_sha256"]
+            )
         state = control.decode(body["consume_control_state_json"])
         rebuilt = _assemble_control_bound_intent(
             request,
@@ -367,9 +449,22 @@ def replay_control_bound_intent(raw, request, *, expected_sha256):
             body["reservation_binding_json"],
             state,
             body["consume_control_event_sha256"],
+            purpose=purpose,
         )
         if rebuilt.canonical_json != raw or rebuilt.sha256 != expected_sha256:
             raise ValueError
         return rebuilt, consumed
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
         _deny("bound_control_intent_invalid")
+
+
+def read_control_bound_normal_protected_entry_v1(
+    intent, *, request
+) -> NormalProtectedEntryPurposeV1 | None:
+    """Verify the complete intent envelope and return purpose DATA only."""
+    if type(intent) is not ControlBoundSubmissionIntentRecord:
+        _deny("bound_control_intent_invalid")
+    rebuilt, _ = replay_control_bound_intent(
+        intent.canonical_json, request, expected_sha256=intent.sha256
+    )
+    return rebuilt.normal_protected_entry_purpose

@@ -18,6 +18,7 @@ from app.domain import native_protective_hold_schema_v58 as hold_schema
 from app.domain import native_submission_binding_schema_v58 as submission_schema
 from app.domain.demo_automation import ARM_PHRASE, EXECUTE_PHRASE
 from app.exchange.okx import native_demo_write_v2 as write
+from app.trade_qualification import control_bound_ledger as bound
 from app.trade_qualification import native_postsubmit_reconciliation_v1 as post
 from app.trade_qualification import native_protected_hold_lifecycle_v1 as holding
 from app.trade_qualification import native_protected_hold_recovery_v1 as recovery
@@ -53,12 +54,17 @@ def test_normal_mode_binds_extra_exact_phrase_to_same_original_frozen_entry():
     original = request.model_dump(exclude={"hold_confirmation"})
     legacy = caller._freeze_request_v2(NativeDemoArmExecuteRequestV2(**original))
     assert legacy.confirmation is None and legacy != planned
+    assert legacy.protected_request_sha256 is None
     assert (
         planned.instrument_id,
         planned.strategy,
         planned.contracts,
         planned.leverage,
     ) == (legacy.instrument_id, legacy.strategy, legacy.contracts, legacy.leverage)
+    request.contracts = "1.0"
+    assert caller._freeze_request_v2(request).contracts == planned.contracts
+    with pytest.raises(DemoAutomationSafetyError):
+        caller._check_request_v2(request, planned)
 
 
 @pytest.mark.parametrize(
@@ -195,6 +201,89 @@ async def test_protected_entry_caller_requires_exact_owned_response(mismatch):
     else:
         with pytest.raises((DemoAutomationSafetyError, post.NativePostsubmitError)):
             require_caller(state, source)
+
+
+@pytest.mark.parametrize("same_readback", (True, False))
+def test_recovered_hold_result_requires_same_readback_as_protected_fill(same_readback):
+    assessment = post.facts.NativeReconciliationAssessmentV1(
+        b"synthetic-assessment", "filled_and_protected_hold_retained", False, True
+    )
+    generic = post.NativeReconciliationResultV1(
+        "a" * 64,
+        assessment.classification,
+        "b" * 64,
+        post.facts.sha(assessment.receipt_json),
+        True,
+    )
+    pages, metadata = (object(),), ("synthetic-readback", object())
+    binding = object()
+    state = {
+        "binding": binding,
+        "kind": "recovery",
+        "reservation_id": generic.reservation_id,
+        "recovery_protected_entry_purpose": object(),
+        "verified_filled_readback": (generic.outcome_id, assessment, pages, metadata),
+        "durable_observations": pages,
+        "normal_hold_committed": (
+            "c" * 64,
+            b"synthetic-HOLD",
+            metadata if same_readback else ("synthetic-readback", metadata[1]),
+        ),
+    }
+    with pytest.raises(post.NativePostsubmitError):
+        post._recovered_protected_entry_result_v1(state, generic)
+    assert "verified_normal_protected_recovery" not in state
+
+    # Isolated DATA projection only. Even a matching synthetic proof failed
+    # the defining-namespace native registry above.
+    project = foreign_primitive_v1(
+        post._recovered_protected_entry_result_v1, {"_identity": lambda _: None}
+    )
+    if not same_readback:
+        with pytest.raises(post.NativePostsubmitError):
+            project(state, generic)
+        assert "verified_normal_protected_recovery" not in state
+        return
+
+    result = project(state, generic)
+    assert result.classification == "original_position_protected_hold_retained"
+    assert result.outcome_id == "c" * 64
+    assert result.risk_hold_retained is True
+    assert result.execution_authority is result.order_retry_authority is False
+    assert state["verified_normal_protected_recovery"] == (
+        result,
+        assessment,
+        pages,
+        metadata,
+    )
+    assert "owned_filled_result" not in state
+
+
+def test_durable_normal_purpose_refuses_close_without_original_caller_state():
+    purpose = bound.NormalProtectedEntryPurposeV1(
+        operator_request_sha256="a" * 64,
+        reservation_id="b" * 64,
+        reservation_request_sha256="c" * 64,
+        inner_intent_sha256="d" * 64,
+    )
+    state = {
+        "target": SimpleNamespace(
+            intent=SimpleNamespace(normal_protected_entry_purpose=purpose)
+        )
+    }
+    take_close = foreign_primitive_v1(
+        post._take_native_filled_result_for_close_v1,
+        {
+            "_filled_result_record_for_close_v1": lambda *_args, **_kwargs: (
+                state,
+                None,
+                None,
+            )
+        },
+    )
+    with pytest.raises(post.NativePostsubmitError):
+        take_close(object(), key=object())
+    assert "filled_result_taken_for_close" not in state
 
 
 @pytest.mark.asyncio

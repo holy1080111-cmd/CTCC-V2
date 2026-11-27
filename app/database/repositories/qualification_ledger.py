@@ -2263,13 +2263,27 @@ class QualificationLedgerRepository:
                 else None
             )
             if control_expectation is not None:
-                intent = bound.build_control_bound_intent(
+                protected_request_sha256 = (
+                    native_runtime._protected_entry_request_sha256_v1(
+                        self, _native_binding
+                    )
+                    if is_native
+                    else None
+                )
+                arguments = (
                     request,
                     intent,
                     reserved_entry.evidence_json,
                     control_state,
                     control_event,
                 )
+                if protected_request_sha256 is None:
+                    intent = bound.build_control_bound_intent(*arguments)
+                else:
+                    intent = bound.build_control_bound_normal_protected_entry_intent_v1(
+                        *arguments,
+                        operator_request_sha256=protected_request_sha256,
+                    )
             self._journal(
                 session,
                 record,
@@ -2299,6 +2313,15 @@ class QualificationLedgerRepository:
                         control_state=control_state,
                         control_event_sha256=control_event,
                     )
+                    if (
+                        native_runtime._protected_entry_request_sha256_v1(
+                            self, _native_binding
+                        )
+                        != protected_request_sha256
+                    ):
+                        raise QualificationLedgerError(
+                            "native_ledger_protected_entry_binding_changed"
+                        )
                 else:
                     self._late_guard(row, fresh_request, current)
                 if control_expectation is not None:
