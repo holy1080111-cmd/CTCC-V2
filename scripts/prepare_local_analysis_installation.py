@@ -109,6 +109,7 @@ def _render(
     source_commit: str,
     source_tree: str,
     host_port: int,
+    source_root: Path | None = None,
 ) -> bytes:
     _need(
         re.fullmatch(r"[0-9a-f]{32}", install_id, re.ASCII) is not None
@@ -124,7 +125,9 @@ def _render(
         "__SOURCE_SHORT__": source_manifest_sha256[:12],
         "__SOURCE_COMMIT__": source_commit,
         "__SOURCE_TREE__": source_tree,
-        "__SOURCE_ROOT_JSON__": json.dumps(_SOURCE.as_posix()),
+        "__SOURCE_ROOT_JSON__": json.dumps(
+            (_SOURCE if source_root is None else source_root).as_posix()
+        ),
         "__LOOPBACK_PORT_JSON__": json.dumps(f"127.0.0.1:{host_port}:8000"),
         "__PAPER_PUBLIC_PORT__": str(host_port),
         "__POSTGRES_PASSWORD_PATH_JSON__": json.dumps(

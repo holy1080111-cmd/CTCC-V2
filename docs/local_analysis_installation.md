@@ -116,6 +116,28 @@ and hostname when it connects. Expired or mismatched TLS material blocks
 Paper startup and keeps readiness from passing. Preserve the existing
 installation and volumes if this occurs. Docker TLS renewal remains pending.
 
+Use the read-only TLS inspector to see the installed CA and server certificate
+dates. The inspector uses one isolated container on the local Docker Desktop
+engine and works with the project stopped. Run it from the installer’s exact
+deployment checkout when that checkout includes the inspector.
+
+```powershell
+py -3.12 -B -m scripts.inspect_paper58_docker_tls_v1 "$Install"
+```
+
+For the reviewed `37213845` installation, run the inspector from the reviewed
+source that contains it and supply that installation’s original deployment
+checkout.
+
+```powershell
+py -3.12 -B -m scripts.inspect_paper58_docker_tls_v1 "$Install" --deployment-source "$DeploymentSource"
+```
+
+The JSON result gives the observed UTC validity interval for each certificate.
+`PAPER_TLS_CURRENT` exits successfully. `PAPER_TLS_EXPIRED`,
+`PAPER_TLS_NOT_YET_VALID`, and `REFUSED` exit with a failure code. Continue to
+use `/readiness` after the normal start to check the running Paper service.
+
 Open the dashboard address printed during preparation after `/readiness`
 reports `ready` for database head `0058`. The default addresses are
 `http://127.0.0.1:8100/dashboard` and
