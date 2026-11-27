@@ -14,9 +14,11 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/container_startup_0058_v1.py"
 CHILD = """
 import importlib.abc, json, os, runpy, sys
+from pathlib import Path
 request = json.loads(sys.stdin.read())
 os.environ.clear()
 os.environ.update(request)
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[1]))
 class Forbidden(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split('.')[0] in {'app','alembic','uvicorn','sqlalchemy','asyncpg','httpx','ccxt'}:
@@ -31,7 +33,9 @@ def _paper_environment():
     template = yaml.safe_load(
         (ROOT / "config/compose.local-analysis.template.yaml").read_text("utf-8")
     )
-    return dict(template["services"]["api"]["environment"])
+    return dict(
+        template["services"]["api"]["environment"], CTCC_PAPER_PUBLIC_PORT="8100"
+    )
 
 
 def _run(environment):
@@ -87,6 +91,10 @@ def test_default_and_unsupported_modes_stop_before_application_import(mode):
         ("SUBMISSION_OUTBOX_ENABLED", "true"),
         ("OKX_DEMO_API_KEY", "synthetic_key_do_not_echo"),
         ("OKX_LIVE_API_SECRET", "synthetic_secret_do_not_echo"),
+        ("OKX_DEMO_ENDPOINT", "synthetic_source_do_not_echo"),
+        ("API_TOKEN", "synthetic_token_do_not_echo"),
+        ("DATABASE_URL", "synthetic_route_do_not_echo"),
+        ("NOTION_OUTBOX_TOKEN_FILE", "synthetic_path_do_not_echo"),
     ],
 )
 def test_legacy_or_unsafe_configuration_never_imports_services(name, value):
@@ -108,7 +116,11 @@ def test_closed_paper_configuration_has_no_head_only_or_receipt_bypass():
         CTCC_SCHEMA_VERIFIED="true",
         CTCC_CONTAINER_ADMITTED="true",
     )
-    assert _run(environment) == "container_paper_source_admission_pending"
+    assert _run(environment) == (
+        "container_paper_profile_refused"
+        if sys.platform == "linux"
+        else "container_paper_platform_refused"
+    )
 
 
 def test_container_and_generated_profile_use_same_no_ddl_entry_point():
@@ -128,9 +140,9 @@ def test_container_and_generated_profile_use_same_no_ddl_entry_point():
     template = yaml.safe_load(
         (ROOT / "config/compose.local-analysis.template.yaml").read_text("utf-8")
     )
-    command = template["services"]["api"]["command"][0]
-    assert "exec python -B -m scripts.container_startup_0058_v1" in command
-    assert "alembic" not in command and "uvicorn" not in command
+    api = template["services"]["api"]
+    assert "command" not in api and "entrypoint" not in api
+    assert api["read_only"] is True
     compose = yaml.safe_load((ROOT / "compose.yaml").read_text("utf-8"))
     assert "command" not in compose["services"]["api"]
     assert compose["services"]["api"]["restart"] == "no"

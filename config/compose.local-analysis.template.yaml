@@ -12,15 +12,11 @@ services:
         CTCC_SOURCE_COMMIT: __SOURCE_COMMIT__
         CTCC_SOURCE_TREE: __SOURCE_TREE__
     pull_policy: build
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |-
-        DATABASE_URL="$$(cat /run/secrets/analysis_database_url)"
-        API_TOKEN="$$(cat /run/secrets/analysis_api_token)"
-        export DATABASE_URL API_TOKEN
-        exec python -B -m scripts.container_startup_0058_v1
+    read_only: true
+    tmpfs: ["/tmp:rw,nodev,nosuid,mode=1777"]
     environment:
       CTCC_CONTAINER_MODE_V1: persistent_paper
+      CTCC_PAPER_PUBLIC_PORT: "__PAPER_PUBLIC_PORT__"
       ENVIRONMENT: production
       TRADING_MODE: analysis_only
       WEB_CONCURRENCY: "1"
@@ -50,11 +46,9 @@ services:
       READINESS_REQUIRE_DATABASE: "true"
       READINESS_REQUIRE_REDIS: "true"
       REDIS_URL: redis://redis:6379/0
-    secrets:
-      - analysis_database_url
-      - analysis_api_token
     volumes:
       - analysis_socket:/run/ctcc-analysis
+      - paper_profile:/run/ctcc-paper-profile:ro
     networks: [analysis_internal]
     depends_on:
       postgres:
@@ -94,14 +88,26 @@ services:
 
   postgres:
     image: postgres:17-alpine@sha256:f02121de6f74d30d8a94cd1d9584125e2178d7e6c377d8130112d4e52d867995
-    environment:
-      POSTGRES_USER: ctcc
-      POSTGRES_DB: ctcc
-      POSTGRES_PASSWORD_FILE: /run/secrets/analysis_postgres_password
+    user: postgres
+    entrypoint: ["postgres"]
+    command:
+      - "-D"
+      - /var/lib/postgresql/data
+      - "-c"
+      - listen_addresses=*
+      - "-c"
+      - port=5432
+      - "-c"
+      - ssl=on
+      - "-c"
+      - ssl_cert_file=/run/ctcc-postgres-tls/server.pem
+      - "-c"
+      - ssl_key_file=/run/ctcc-postgres-tls/server.key
     secrets:
       - analysis_postgres_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - postgres_tls:/run/ctcc-postgres-tls:ro
     networks: [analysis_internal]
     restart: unless-stopped
     cpus: "0.75"
@@ -136,12 +142,16 @@ networks:
 volumes:
   analysis_socket:
   postgres_data:
+    external: true
+    name: ctcc-analysis-__INSTALL_ID__-postgres-data
+  postgres_tls:
+    external: true
+    name: ctcc-analysis-__INSTALL_ID__-postgres-tls
+  paper_profile:
+    external: true
+    name: ctcc-analysis-__INSTALL_ID__-paper-profile
   redis_data:
 
 secrets:
   analysis_postgres_password:
     file: __POSTGRES_PASSWORD_PATH_JSON__
-  analysis_database_url:
-    file: __DATABASE_URL_PATH_JSON__
-  analysis_api_token:
-    file: __API_TOKEN_PATH_JSON__

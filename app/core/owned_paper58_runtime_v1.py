@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
+import ssl
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from sqlalchemy import text
@@ -45,6 +48,25 @@ class Paper58RuntimeRefused(RuntimeError):
 def _need(condition):
     if condition is not True:
         raise Paper58RuntimeRefused("paper58_runtime_refused") from None
+
+
+@dataclass(frozen=True, slots=True)
+class Paper58DatabaseBinding:
+    system_sha256: str
+    database_oid: int
+    owner_oid: int
+    actor_oid: int
+
+    def __post_init__(self):
+        _need(
+            type(self.system_sha256) is str
+            and re.fullmatch(r"[a-f0-9]{64}", self.system_sha256) is not None
+            and all(
+                type(oid) is int and 16384 <= oid < 2**32
+                for oid in (self.database_oid, self.owner_oid, self.actor_oid)
+            )
+            and self.owner_oid != self.actor_oid
+        )
 
 
 def _startup_failure(stage, error):
@@ -139,6 +161,32 @@ async def _read_only_catalog_transaction(connection):
     await connection.exec_driver_sql("SET LOCAL search_path TO pg_catalog")
 
 
+async def _held_database_endpoint(connection, tls, expected):
+    row = (
+        await connection.execute(
+            text("""
+SELECT d.oid::pg_catalog.int8, d.datdba::pg_catalog.int8,
+       pg_catalog.pg_postmaster_start_time()
+  FROM pg_catalog.pg_database AS d
+ WHERE d.datname = pg_catalog.current_database()
+""")
+        )
+    ).one()
+    transport = (await connection.get_raw_connection()).driver_connection._transport
+    session_tls = transport.get_extra_info("ssl_object")
+    peer = transport.get_extra_info("peername")
+    _need(
+        row[:2] == (expected.database_oid, expected.owner_oid)
+        and type(session_tls) is ssl.SSLObject
+        and session_tls.context is tls
+        and type(peer) is tuple
+        and len(peer) in (2, 4)
+    )
+    certificate = session_tls.getpeercert(binary_form=True)
+    _need(type(certificate) is bytes and bool(certificate))
+    return row[2], peer, sha256(certificate).digest()
+
+
 async def _recover_paper_service(connection):
     sessions = async_sessionmaker(
         bind=connection, expire_on_commit=False, autoflush=False
@@ -166,6 +214,7 @@ async def open_fresh_owned_paper58_runtime_v1(
     actor_database_url: str,
     ca_file: Path,
     ca_sha256: str,
+    expected_database: Paper58DatabaseBinding | None = None,
 ):
     """Open a recovered Paper service on the same restricted PG session throughout.
 
@@ -177,6 +226,10 @@ async def open_fresh_owned_paper58_runtime_v1(
     async with AsyncExitStack() as resources:
         stage = "route_and_tls"
         try:
+            _need(
+                expected_database is None
+                or type(expected_database) is Paper58DatabaseBinding
+            )
             owner_route, actor_route = _routes(owner_database_url, actor_database_url)
             tls = verified_native_pg_tls_context_v1(ca_file, ca_sha256)
             owner_engine = _engine(owner_route, tls, search_path="pg_catalog")
@@ -208,6 +261,24 @@ SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_roles
                     actor_oid=actor_oid,
                     actor_name=actor_route.username,
                 )
+                if expected_database is not None:
+                    stage = "owner_database_binding"
+                    system = await held.scalar(
+                        text(
+                            "SELECT system_identifier::pg_catalog.text "
+                            "FROM pg_catalog.pg_control_system()"
+                        )
+                    )
+                    _need(
+                        actor_oid == expected_database.actor_oid
+                        and type(system) is str
+                        and re.fullmatch(r"[0-9]+", system) is not None
+                        and sha256(system.encode("ascii")).hexdigest()
+                        == expected_database.system_sha256
+                    )
+                    endpoint = await _held_database_endpoint(
+                        held, tls, expected_database
+                    )
                 stage = "actor_connection"
                 actual = await resources.enter_async_context(actor_engine.connect())
                 async with actual.begin():
@@ -221,6 +292,14 @@ SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_roles
                         actor_oid=actor_oid,
                         actor_name=actor_route.username,
                     )
+                    if expected_database is not None:
+                        stage = "actor_database_binding"
+                        _need(
+                            await _held_database_endpoint(
+                                actual, tls, expected_database
+                            )
+                            == endpoint
+                        )
                     stage = "actor_process_lease"
                     _need(
                         await actual.scalar(

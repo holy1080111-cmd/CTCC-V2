@@ -20,6 +20,7 @@ from app.api.routers.analysis import (
 )
 from app.core.owned_paper58_runtime_v1 import (
     OwnedPaper58Runtime,
+    Paper58DatabaseBinding,
     Paper58RuntimeRefused,
     open_fresh_owned_paper58_runtime_v1,
 )
@@ -57,6 +58,7 @@ def build_owned_paper58_app_v1(
     ca_sha256: str,
     token: str,
     port: int,
+    expected_database: Paper58DatabaseBinding | None = None,
 ) -> FastAPI:
     if (
         type(token) is not str
@@ -80,6 +82,7 @@ def build_owned_paper58_app_v1(
             actor_database_url=actor_database_url,
             ca_file=ca_file,
             ca_sha256=ca_sha256,
+            expected_database=expected_database,
         ) as runtime:
             app.state.owned_paper58_runtime = runtime
             try:

@@ -49,10 +49,15 @@ def test_rendered_compose_is_local_analysis_only(monkeypatch, tmp_path: Path) ->
     for name in ("api", "postgres", "redis"):
         assert "ports" not in services[name]
         assert services[name]["networks"] == ["analysis_internal"]
-    assert api["volumes"] == ["analysis_socket:/run/ctcc-analysis"]
-    assert "exec python -B -m scripts.container_startup_0058_v1" in api["command"][0]
-    assert "alembic" not in api["command"][0]
+    assert api["volumes"] == [
+        "analysis_socket:/run/ctcc-analysis",
+        "paper_profile:/run/ctcc-paper-profile:ro",
+    ]
+    assert not ({"entrypoint", "command", "secrets"} & api.keys())
+    assert api["read_only"] is True
+    assert api["tmpfs"] == ["/tmp:rw,nodev,nosuid,mode=1777"]
     assert api["environment"]["CTCC_CONTAINER_MODE_V1"] == "persistent_paper"
+    assert api["environment"]["CTCC_PAPER_PUBLIC_PORT"] == "18100"
     assert compose["networks"]["analysis_internal"]["internal"] is True
     assert compose["networks"]["analysis_ingress"] == {"driver": "bridge"}
     ingress = services["ingress"]
@@ -102,20 +107,48 @@ def test_rendered_compose_is_local_analysis_only(monkeypatch, tmp_path: Path) ->
     assert b"postgresql+asyncpg://ctcc:" not in compose_raw
     assert (root / "api_token").read_bytes() not in compose_raw
     assert (root / "postgres_password").read_bytes() not in compose_raw
-    assert compose["services"]["postgres"]["image"].startswith(
-        "postgres:17-alpine@sha256:"
-    )
-    assert compose["services"]["redis"]["image"].startswith("redis:8-alpine@sha256:")
-    assert set(compose["volumes"]) == {"analysis_socket", "postgres_data", "redis_data"}
+    assert "database_url" not in compose_raw.decode()
+    assert "api_token" not in compose_raw.decode()
+    assert compose["secrets"] == {
+        "analysis_postgres_password": {"file": (root / "postgres_password").as_posix()}
+    }
+    postgres = services["postgres"]
+    assert postgres["image"].startswith("postgres:17-alpine@sha256:")
+    assert postgres["user"] == "postgres"
+    assert postgres["entrypoint"] == ["postgres"]
+    assert postgres["command"] == [
+        "-D",
+        "/var/lib/postgresql/data",
+        "-c",
+        "listen_addresses=*",
+        "-c",
+        "port=5432",
+        "-c",
+        "ssl=on",
+        "-c",
+        "ssl_cert_file=/run/ctcc-postgres-tls/server.pem",
+        "-c",
+        "ssl_key_file=/run/ctcc-postgres-tls/server.key",
+    ]
+    assert postgres["secrets"] == ["analysis_postgres_password"]
+    assert postgres["volumes"] == [
+        "postgres_data:/var/lib/postgresql/data",
+        "postgres_tls:/run/ctcc-postgres-tls:ro",
+    ]
+    assert services["redis"]["image"].startswith("redis:8-alpine@sha256:")
+    project = result["project_name"]
+    assert compose["volumes"] == {
+        "analysis_socket": None,
+        "postgres_data": {"external": True, "name": f"{project}-postgres-data"},
+        "postgres_tls": {"external": True, "name": f"{project}-postgres-tls"},
+        "paper_profile": {"external": True, "name": f"{project}-paper-profile"},
+        "redis_data": None,
+    }
     for name, value in api["environment"].items():
         monkeypatch.setenv(name, str(value))
-    monkeypatch.setenv(
-        "DATABASE_URL", "postgresql+asyncpg://ctcc:synthetic@postgres:5432/ctcc"
+    settings = Settings(
+        _env_file=None, api_token=(root / "api_token").read_text(encoding="ascii")
     )
-    monkeypatch.setenv(
-        "API_TOKEN", "synthetic-offline-token-with-no-authority-123456789"
-    )
-    settings = Settings(_env_file=None)
     assert settings.trading_mode == "analysis_only"
     assert settings.api_token_is_safe
     assert not settings.okx_demo_enabled and not settings.okx_live_enabled

@@ -1,9 +1,4 @@
-"""Current container entry point; never migrate a persistent database at boot.
-
-Persistent Paper is a supported target, but its complete source58 catalog/actor
-admission is not yet established. Keep that boundary closed before importing
-the application, database, provider, or service recovery graph.
-"""
+"""Launch the admitted local Paper container without provisioning at boot."""
 
 from __future__ import annotations
 
@@ -33,13 +28,12 @@ _FALSE = (
     "NOTION_OUTBOX_ENABLED",
     "SUBMISSION_OUTBOX_ENABLED",
 )
-_EXCHANGE_SECRETS = (
-    "OKX_DEMO_API_KEY",
-    "OKX_DEMO_API_SECRET",
-    "OKX_DEMO_API_PASSPHRASE",
-    "OKX_LIVE_API_KEY",
-    "OKX_LIVE_API_SECRET",
-    "OKX_LIVE_API_PASSPHRASE",
+_PRIVATE_ENV = (
+    "API_TOKEN",
+    "DATABASE_URL",
+    "NOTION_API_TOKEN",
+    "CTCC_WINDOWS_TOOL_CONFIG_FILE",
+    "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_FILE",
 )
 
 
@@ -63,7 +57,12 @@ def _require_closed_mode() -> None:
     if (
         any(os.environ.get(name) != value for name, value in required.items())
         or any(os.environ.get(name) != "false" for name in _FALSE)
-        or any(os.environ.get(name, "") != "" for name in _EXCHANGE_SECRETS)
+        or any(os.environ.get(name) for name in _PRIVATE_ENV)
+        or any(
+            value and name not in _FALSE
+            for name, value in os.environ.items()
+            if name.startswith(("OKX_", "NOTION_OUTBOX_", "SUBMISSION_OUTBOX_"))
+        )
     ):
         raise ContainerStartupRefused("container_configuration_refused")
 
@@ -71,13 +70,19 @@ def _require_closed_mode() -> None:
 def main() -> int:
     try:
         _require_closed_mode()
-        # A mode name, exact head, or caller receipt is not catalog admission.
-        # The later source-owned Paper preflight must precede all app imports
-        # and invoke the existing Paper recovery context, without auto-DDL.
-        raise ContainerStartupRefused("container_paper_source_admission_pending")
+        from scripts.run_paper58_container_v1 import (
+            Paper58ContainerRefused,
+            serve_paper58_container_v1,
+        )
+
+        try:
+            serve_paper58_container_v1()
+        except Paper58ContainerRefused as error:
+            raise ContainerStartupRefused(str(error)) from None
     except ContainerStartupRefused as error:
         print(json.dumps({"status": "REFUSED", "code": str(error)}, sort_keys=True))
         return 78
+    return 0
 
 
 if __name__ == "__main__":

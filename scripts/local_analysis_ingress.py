@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import os
+import re
 import socket
 import sys
 
@@ -67,12 +69,24 @@ async def _serve() -> None:
 
 
 def _check_backend() -> bool:
+    port = os.environ.get("CTCC_PAPER_PUBLIC_PORT", "")
+    unix_family = getattr(socket, "AF_UNIX", None)
+    if (
+        unix_family is None
+        or re.fullmatch(r"[1-9][0-9]{3,4}", port) is None
+        or not 1024 <= int(port) <= 65535
+    ):
+        return False
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as session:
+        with socket.socket(unix_family, socket.SOCK_STREAM) as session:
             session.settimeout(3)
             session.connect(_SOCKET_PATH)
             session.sendall(
-                b"GET /readiness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                (
+                    "GET /readiness HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
             )
             response = http.client.HTTPResponse(session)
             try:

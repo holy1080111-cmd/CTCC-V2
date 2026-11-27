@@ -1,10 +1,10 @@
 # Local analysis installation
 
-Persistent manual Paper remains a supported tool target. Current container
-startup is **unaccepted and refused** while complete source58 catalog and Paper
-actor admission plus the existing recovery context are pending. Preparation and
-configuration checks below do not open the database, run migrations, or start
-the API. They report `CONFIGURATION_VERIFIED_STARTUP_UNACCEPTED`.
+The generated Compose starts the owned Paper application after validating the
+read-only image source, the private Paper profile, and the configured DB0058
+cluster. Preparation and configuration checks do not open the database, run
+migrations, or start the API. They report
+`CONFIGURATION_VERIFIED_STARTUP_UNACCEPTED`.
 
 The intended installation runs the CTCC dashboard, offline analysis and
 persistent Paper ledger on this PC without OKX, Demo or Live execution. Its
@@ -37,15 +37,36 @@ Both checks must pass. The first check refuses changed files, extra files, a cha
 
 ## Start and use
 
-Do not start a newly prepared persistent installation as an accepted tool yet.
-The current explicit `persistent_paper` mode stops before application/provider/
-database imports with `container_paper_source_admission_pending`. A missing or
-unsafe configuration is also refused. Rebuilding does not migrate an existing
-ledger, and changing an environment flag cannot supply missing schema proof.
-The source-owned admission and recovery follow-up must pass before the use and
-recovery procedures below become available for this source.
+The generated project references three external volumes named
+`ctcc-analysis-<installation ID>-postgres-data`, `-postgres-tls`, and
+`-paper-profile`. PostgreSQL starts directly on the existing data directory.
+First-time provisioning of the dedicated cluster, exact DB0058 catalog and
+restricted Paper actor is a separate maintenance operation. Creating empty
+volumes or rebuilding the image leaves startup refused. The container
+provisioning workflow still requires acceptance on Docker.
 
-Open the dashboard address printed during preparation. The default is `http://127.0.0.1:8100/dashboard`; readiness is `http://127.0.0.1:8100/readiness`. The dashboard asks for an API token. Open the private `api_token` file in the installation directory as the same Windows user, copy its contents into that prompt, and keep it out of chat, screenshots, and reports. The local analysis API uses the same token in the `X-CTCC-Token` header.
+The TLS volume contains `server.pem` and `server.key` for the dedicated
+PostgreSQL listener. The certificate must cover the internal `postgres` DNS
+name. Give the private key to the PostgreSQL container's user with mode `0600`.
+The dedicated data volume must accept the allocated owner and actor logins
+over TLS on the private network. The generated bootstrap password is used for
+the PostgreSQL health check.
+
+The Paper profile volume is mounted read-only. It contains
+`paper-profile.json`, `api_token`, `paper_owner_database_url`,
+`paper_actor_database_url`, and `pg-ca.pem`, owned by the image's `ctcc`
+user. Protect the directory with mode `0700` or `0500` and the files with
+mode `0600` or `0400`. Use profile schema
+`ctcc.paper58.owned_linux_container_profile.v1`. It records the source manifest
+hash, public port, the three secret-file hashes, the CA hash, and the measured
+cluster system hash and database, owner and actor OIDs. The API binds only the
+Unix socket. The separate ingress publishes the verified local port.
+
+After successful startup and readiness, open the dashboard address printed
+during preparation. The default is `http://127.0.0.1:8100/dashboard`; readiness
+is `http://127.0.0.1:8100/readiness`. The dashboard uses the private
+`api_token` supplied in the Paper profile. Keep it out of chat, screenshots,
+and reports. The local API uses it in the `X-CTCC-Token` header.
 
 Manual Paper activity uses the same API token and persists through PostgreSQL across restarts. Automatic Paper ticks and execution stay off. To analyze historical data, select an exported MarketSnapshot JSON file. CTCC recomputes the analysis at its recorded capture time. To cancel or close, first read the local Paper ledger. Select the pending order or open position, enter an explicit close price when applicable, and confirm the action with the local token. The page uses only the local server. Readiness and the dashboard do not establish trading or market-data completeness.
 

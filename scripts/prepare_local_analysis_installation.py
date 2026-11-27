@@ -126,11 +126,10 @@ def _render(
         "__SOURCE_TREE__": source_tree,
         "__SOURCE_ROOT_JSON__": json.dumps(_SOURCE.as_posix()),
         "__LOOPBACK_PORT_JSON__": json.dumps(f"127.0.0.1:{host_port}:8000"),
+        "__PAPER_PUBLIC_PORT__": str(host_port),
         "__POSTGRES_PASSWORD_PATH_JSON__": json.dumps(
             (root / "postgres_password").as_posix()
         ),
-        "__DATABASE_URL_PATH_JSON__": json.dumps((root / "database_url").as_posix()),
-        "__API_TOKEN_PATH_JSON__": json.dumps((root / "api_token").as_posix()),
     }
     _need(set(_PLACEHOLDER.findall(text)) == set(replacements))
     for placeholder, value in replacements.items():
