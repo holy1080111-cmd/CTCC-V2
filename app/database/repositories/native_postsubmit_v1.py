@@ -1661,7 +1661,8 @@ async def finish_previously_closed_recovery_v1(binding):
 
 
 async def finish_native_reconciliation_v1(binding):
-    """Only exact zero FOK uses the new SQL predicate; filled positions HOLD."""
+    """Commit exact flat closure or retained risk, including the owned normal HOLD."""
+    from app.database.repositories import native_protective_hold_v1 as protective
     from app.domain import native_zero_fok_closure_schema_v55 as schema
     from app.trade_qualification import native_postsubmit_reconciliation_v1 as native
 
@@ -1760,25 +1761,47 @@ async def finish_native_reconciliation_v1(binding):
         )
         state["owned_flat_result"] = result
         return result
+    capture = {
+        "version": "ctcc.native_verified_reconciliation_data.v1",
+        "manifest_outcome_id": state["durable_readback_manifest_id"],
+        "assessment": decode(actual.receipt_json, 140000),
+        "risk_hold_retained": True,
+        "filled_lifecycle_pending": True,
+        "execution_authority": False,
+        "order_retry_authority": False,
+    }
+    hold = None
     async with _transaction(binding) as parts:
-        outcome = await _append(
-            binding,
-            parts,
-            {
-                "version": "ctcc.native_verified_reconciliation_data.v1",
-                "manifest_outcome_id": state["durable_readback_manifest_id"],
-                "assessment": decode(actual.receipt_json, 140000),
-                "risk_hold_retained": True,
-                "filled_lifecycle_pending": True,
-                "execution_authority": False,
-                "order_retry_authority": False,
-            },
-            kind="reconciliation",
-        )
+        outcome = await _append(binding, parts, capture, kind="reconciliation")
+        if actual.filled_and_protected is True and "protected_entry_caller" in state:
+            hold = await protective._append_protected_hold_locked_v1(
+                binding, parts, outcome, actual
+            )
         metadata = parts[-1]
     async with _transaction(binding) as parts:
         rows = await _outcomes(parts[3], state["target"])
-        need(rows[-1].outcome_id == outcome and parts[-1][8] != metadata[8])
+        _source(binding)
+        need(bool(rows) and parts[-1][8] != metadata[8])
+        if hold is None:
+            need(rows[-1].outcome_id == outcome)
+        else:
+            await protective._require_installed_schema(binding, parts[3])
+            current = await _target_locked(
+                binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+            )
+            pair = [
+                (data, lineage)
+                for data, lineage in itertools.pairwise(rows)
+                if data.outcome_id == outcome and lineage.outcome_id == hold[0]
+            ]
+            need(
+                len(pair) == 1
+                and pair[0][0].capture_json.encode() == canonical(capture)
+                and pair[0][1].previous_sha256 == outcome
+                and pair[0][1].capture_json.encode() == hold[1]
+                and (current.current_state, current.current_state_revision)
+                == ("uncertain", 3)
+            )
         # Reconstruct the actual complete committed pages in this independent
         # transaction, rather than promoting a returned DATA classification.
         manifest, observations = _read_manifest(
@@ -1807,6 +1830,8 @@ async def finish_native_reconciliation_v1(binding):
             readback_metadata,
         )
         state["owned_filled_result"] = result
+        if hold is not None:
+            state["normal_hold_committed"] = (*hold, readback_metadata)
     return result
 
 

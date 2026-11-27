@@ -5,6 +5,7 @@ runtime Arm, API, order or real-account acceptance is created. Every actual
 public migration, role, source/issuer/intent/journal/closure trigger stays on.
 """
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,10 +15,19 @@ from sqlalchemy import text
 from app.core.native_role_witness_0056_v1 import (
     observe_restricted_native_roles_0056_witness_v1,
 )
+from app.database.repositories import native_postsubmit_v1 as postsubmit
+from app.database.repositories import native_protective_hold_v1 as protected
 from app.domain import native_database_profile_v1 as profiles
+from app.domain import native_protective_hold_schema_v58 as hold_schema
+from app.domain.source_primitives import sha
+from app.trade_qualification import native_postsubmit_reconciliation_v1 as native
+from app.trade_qualification import native_reconciliation_facts_v1 as facts
 from tests.integration.native_public_protective_0058_fixture_v1 import (
+    _sessions,
+    declared_public_original_oco,
     prepare_public_reservation,
     prepare_public_source,
+    wait_until,
 )
 from tests.integration.test_native_demo_profile_0058_pg import (
     _actual58_demo_lab as _actual58_demo_lab,  # noqa: PLC0414 -- exact isolated fixture registration.
@@ -89,6 +99,153 @@ async def test_actual0058_public_original_oco_closure_and_new_postflat_journal_p
             selected, source=ROOT, profile=profiles.DB0058
         )
     ) == roles
+
+
+async def test_actual0058_normal_filled_data_and_hold_commit_together_and_replay(
+    monkeypatch, _actual58_demo_lab, _template
+):
+    """Production DB writer/trigger path, with only fictional Source ingress."""
+    owner, selected, _ = _actual58_demo_lab
+    before = await _guards(owner)
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0058
+    )
+    _, item, recorded, issued, source_plan, _ = await prepare_public_source(
+        monkeypatch, owner, selected, _template
+    )
+    journal, _ = await prepare_public_reservation(
+        selected, item, recorded, issued, source_plan, _template
+    )
+    original, _ = declared_public_original_oco(journal.target)
+    original = _sessions(original, "normal58-original")
+    await wait_until(original[-1][1].eof_at)
+    assessment = facts.assess_native_reconciliation_v1(journal.target, original)
+    assert assessment.filled_and_protected is True
+    async with selected.writer_factory() as session, session.begin():
+        await journal.append(
+            session,
+            {"version": "ctcc.declared_public58_initial.v1"},
+            kind="initial",
+        )
+        manifest, _ = await journal.manifest(
+            session, original, assessment, label="normal58-original"
+        )
+
+    # The fixture supplies the already authenticated private Source boundary;
+    # the real DB0058 selected transaction, target, append, SQL guards and
+    # independent durable replay remain production code. This does not attest
+    # that a venue, native Source owner or post-submit caller was exercised.
+    binding = object()
+    source = native.NativeReconciliationSourceContextV1(
+        None,
+        item.scope,
+        selected.writer_factory,
+        source_plan["origin"],
+        recorded["control"].pins.credential_session_sha256,
+        object(),
+        object(),
+    )
+    state = {
+        "kind": "current",
+        "reservation_id": journal.target.reservation_id,
+        "assessment": assessment,
+        "durable_assessment": assessment,
+        "durable_readback_manifest_id": manifest,
+        "durable_observations": original,
+        "protected_entry_caller": object(),
+    }
+
+    def fixture_source(actual):
+        assert actual is binding
+        return state, source
+
+    def fixture_profile(actual):
+        assert actual is binding
+        return selected, roles
+
+    async def fixture_scan(actual, raw):
+        assert actual is binding and type(raw) is bytes and raw
+
+    with monkeypatch.context() as fixture:
+        fixture.setattr(postsubmit, "_source", fixture_source)
+        fixture.setattr(postsubmit, "_database_profile", fixture_profile)
+        fixture.setattr(postsubmit, "_scan", fixture_scan)
+        try:
+            async with postsubmit._transaction(binding) as parts:
+                target = await postsubmit._target_locked(
+                    binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+                )
+                state["target"] = replace(target, facts=journal.target)
+            state["response_source"] = SimpleNamespace(
+                transport_facts=SimpleNamespace(
+                    request_json=target.request_json,
+                    intent=target.intent,
+                    consumed=target.consumed,
+                )
+            )
+            result = await postsubmit.finish_native_reconciliation_v1(binding)
+            assert result.risk_hold_retained is True
+            assert result.execution_authority is result.order_retry_authority is False
+            held_id = state["normal_hold_committed"][0]
+            async with selected.writer_factory() as session, session.begin():
+                rows = (
+                    await session.execute(
+                        text(
+                            "SELECT sequence,outcome_id,previous_sha256,"
+                            "capture_json::jsonb->>'version' AS version,xmin::text "
+                            "FROM public.qualification_submission_outcomes "
+                            "WHERE reservation_id=:rid ORDER BY sequence"
+                        ),
+                        {"rid": journal.target.reservation_id},
+                    )
+                ).all()
+                status = (
+                    await session.execute(
+                        text(
+                            "SELECT state,state_revision FROM public.qualification_reservations "
+                            "WHERE reservation_id=:rid"
+                        ),
+                        {"rid": journal.target.reservation_id},
+                    )
+                ).one()
+                spool_count = await session.scalar(
+                    text(
+                        "SELECT count(*) FROM public.qualification_report_spool "
+                        "WHERE reservation_id=:rid"
+                    ),
+                    {"rid": journal.target.reservation_id},
+                )
+                reader_xid = await session.scalar(
+                    text("SELECT pg_current_xact_id()::text")
+                )
+            generic, holding = rows[-2:]
+            assert (generic.version, holding.version) == (
+                "ctcc.native_verified_reconciliation_data.v1",
+                hold_schema.HOLD_VERSION,
+            )
+            assert generic.sequence + 1 == holding.sequence
+            assert generic.outcome_id == result.outcome_id
+            assert holding.outcome_id == held_id
+            assert holding.previous_sha256 == generic.outcome_id
+            assert generic.xmin == holding.xmin
+            assert generic.xmin != str(int(reader_xid) % (2**32))
+            assert tuple(status) == ("uncertain", 3)
+            assert spool_count == 0
+            assert not any(
+                row.version
+                in (
+                    "ctcc.native_controlled_close_intent.v1",
+                    hold_schema.TERMINAL_VERSION,
+                )
+                for row in rows
+            )
+            replay = await protected.read_owned_protected_history_v1(binding)
+            assert replay.hold_outcome_id == held_id
+            assert replay.original_assessment_sha256 == sha(assessment.receipt_json)
+            assert replay.read_metadata[8] != reader_xid
+            assert await _guards(owner) == before
+        finally:
+            postsubmit._RECOVERY_HISTORY_BUFFERS_V1.pop(binding, None)
 
 
 @pytest.mark.parametrize(

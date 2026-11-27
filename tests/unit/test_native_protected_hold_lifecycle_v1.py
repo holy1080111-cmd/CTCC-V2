@@ -1,5 +1,6 @@
 """Normal typed requests and denied forged ownership; no DB, venue or Arm."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,8 @@ from app.demo_automation.native_requests_v2 import (
 from app.domain import native_protective_hold_schema_v58 as hold_schema
 from app.domain import native_submission_binding_schema_v58 as submission_schema
 from app.domain.demo_automation import ARM_PHRASE, EXECUTE_PHRASE
+from app.exchange.okx import native_demo_write_v2 as write
+from app.trade_qualification import native_postsubmit_reconciliation_v1 as post
 from app.trade_qualification import native_protected_hold_lifecycle_v1 as holding
 from app.trade_qualification import native_protected_hold_recovery_v1 as recovery
 from tests.unit.native_function_primitive_fixture_v1 import foreign_primitive_v1
@@ -86,6 +89,112 @@ def test_normal_holding_is_not_an_extra_flag_on_acceptance_request():
     request.__dict__["hold_confirmation"] = "changed"
     with pytest.raises(DemoAutomationSafetyError):
         caller._check_request_v2(request, planned)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mismatch",
+    (
+        None,
+        "unregistered_caller",
+        "different_task",
+        "acceptance_request",
+        "forged_response_dto",
+        "different_observed",
+        "different_transport",
+        "unfinished_attempt",
+        "different_owner",
+        "different_selection",
+    ),
+)
+async def test_protected_entry_caller_requires_exact_owned_response(mismatch):
+    """Exercise original validation logic with inert ownership and transport."""
+    request = _request()
+    observed, controller, selection, owner, service = (object() for _ in range(5))
+    transport = {"state": "spent"}
+    response = post.NativeSubmissionResponseDataV1(None, observed, None, transport)
+    source = post.NativeReconciliationSourceContextV1(
+        None, None, None, "synthetic", "a" * 64, object(), owner
+    )
+    attempt = object.__new__(write._SubmissionAttempt)
+    attempt._state = transport
+    attempt._closed = True
+    protected_caller = {
+        "service": service,
+        "settings": SimpleNamespace(
+            trading_mode="okx_demo",
+            okx_demo_enabled=True,
+            live_trading=False,
+            okx_live_enabled=False,
+            okx_live_allow_order_writes=False,
+            okx_live_auto_execution=False,
+            paper_auto_execution=False,
+        ),
+        "task": asyncio.current_task(),
+        "revoked": False,
+        "original_native_request": request,
+        "frozen_native_plan": caller._freeze_request_v2(request),
+        "submitted_or_unknown": True,
+        "database_head": "0058",
+        "observed": observed,
+        "protected_entry_attempt": attempt,
+        "controller": controller,
+        "selection": selection,
+    }
+    state = {
+        "kind": "current",
+        "protected_entry_caller": protected_caller,
+        "response_source": response,
+    }
+    owner_record = {"owner": owner, "identity_selection": selection}
+    ready = foreign_primitive_v1(
+        caller._ready,
+        {
+            "_service": lambda _: protected_caller["settings"],
+            "_ACTIVE": {service: protected_caller},
+        },
+    )
+    # This cloned primitive has foreign globals. No product registry or guard
+    # is replaced and a matching synthetic graph grants no native authority.
+    require_caller = foreign_primitive_v1(
+        post._require_protected_entry_caller_v1,
+        {
+            "_caller": SimpleNamespace(
+                _ready=ready, _check_request_v2=caller._check_request_v2
+            ),
+            "_control_owner55": SimpleNamespace(
+                _REQUIRE_KERNEL=lambda: None, _HANDLES={controller: owner_record}
+            ),
+        },
+    )
+    if mismatch == "unregistered_caller":
+        state["protected_entry_caller"] = protected_caller.copy()
+    elif mismatch == "different_task":
+        protected_caller["task"] = object()
+    elif mismatch == "acceptance_request":
+        protected_caller["original_native_request"] = NativeDemoArmExecuteRequestV2(
+            **request.model_dump(exclude={"hold_confirmation"})
+        )
+    elif mismatch == "forged_response_dto":
+        state["response_source"] = SimpleNamespace(
+            observed=observed, transport_state=transport
+        )
+    elif mismatch == "different_observed":
+        protected_caller["observed"] = object()
+    elif mismatch == "different_transport":
+        attempt._state = transport.copy()
+    elif mismatch == "unfinished_attempt":
+        attempt._closed = False
+    elif mismatch == "different_owner":
+        owner_record["owner"] = object()
+    elif mismatch == "different_selection":
+        owner_record["identity_selection"] = object()
+
+    if mismatch is None:
+        assert require_caller(state, source) is None
+    else:
+        with pytest.raises((DemoAutomationSafetyError, post.NativePostsubmitError)):
+            require_caller(state, source)
 
 
 @pytest.mark.asyncio

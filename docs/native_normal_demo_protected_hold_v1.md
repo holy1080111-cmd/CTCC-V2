@@ -13,12 +13,13 @@ G12 publication, fresh execution recheck, atomic reservation, durable intent and
 single-use order transport. It does not enable the legacy scheduler or retry.
 
 After an independently verified full fill and active original protection, the
-same-request producer appends the unique durable protected-hold lineage, reopens
-it in a separate database session, disarms entry authority, closes the owned
-HTTP/SDK/read resources, appends and reopens the cleanup journal, and retires only
-the matching in-memory ownership graph. Reservation state stays `uncertain`,
-revision 3. The event, intent, tombstones and risk reservation remain durable.
-The result is `protected_hold`, with retained risk and no execution/retry authority.
+same authenticated request commits the fill receipt and the unique protected-hold
+lineage in one locked database transaction. A separate session verifies both
+records, replays the original pages and confirms the reservation is still
+`uncertain`, revision 3. The same-request owner then disarms, closes its
+HTTP/SDK/read resources, commits and reopens the cleanup journal, and retires the
+matching in-memory ownership graph. The result is `protected_hold`, with retained
+risk and no execution/retry authority.
 
 The dashboard presents normal holding separately from the explicit acceptance
 round trip at `/native/arm-execute`. That acceptance action still immediately
@@ -47,11 +48,11 @@ historical process's sockets. The UI clears its known protected-position latch
 only for this exact terminal classification with verified fresh-resource cleanup;
 generic successful requests do not unlock another entry.
 
-The generic protected-fill observation and the normal-hold lineage currently
-commit separately. If the process stops between those commits, the generic
-observation is preserved and the reservation remains uncertain. Normal-hold
-recovery requires the separate durable lineage to establish the authorized
-operation.
+A restart after the paired commit can find the protected-hold lineage before
+the original caller finishes disarm or cleanup. A restart before the paired
+commit may still lack durable evidence of the authorized operation. Historical
+generic-only observations also lack that evidence. Both cases retain risk
+until the exact lineage or another independently verified closure is available.
 
 An isolated PostgreSQL 17.11 TLS run at `026dd8d3` exercised the installed DB0058
 roles and triggers with a declared synthetic protected short in long/short

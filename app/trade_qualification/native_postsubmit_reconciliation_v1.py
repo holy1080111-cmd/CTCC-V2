@@ -1266,6 +1266,7 @@ def _take_native_filled_result_for_close_v1(result, *, key):
     _need(
         state.get("filled_result_taken_for_close") is not True
         and state.get("normal_hold_taken") is not True
+        and "protected_entry_caller" not in state
     )
     state["filled_result_taken_for_close"] = True
     view = NativeFilledResultForCloseV1(
@@ -2644,8 +2645,43 @@ def _source(state):
             and value.source_generation is previous.source_generation
             and value.control_owner is previous.control_owner
         )
+    if "protected_entry_caller" in state:
+        _require_protected_entry_caller_v1(state, value)
     state["source"] = value
     return value
+
+
+def _require_protected_entry_caller_v1(state, source):
+    """Keep an exact authenticated normal-entry request attached to its spent POST."""
+    caller = state.get("protected_entry_caller")
+    _need(state["kind"] == "current" and type(caller) is dict)
+    _caller._ready(caller["service"], caller)
+    request = caller["original_native_request"]
+    plan = caller["frozen_native_plan"]
+    _need(
+        type(request) is _caller_models.NativeDemoProtectedEntryRequestV1
+        and plan.confirmation == _caller_models.PROTECTED_ENTRY_CONFIRMATION_V1
+        and caller["submitted_or_unknown"] is True
+        and caller["database_head"] == "0058"
+    )
+    _caller._check_request_v2(request, plan)
+    response = state["response_source"]
+    attempt = caller.get("protected_entry_attempt")
+    _need(
+        type(response) is NativeSubmissionResponseDataV1
+        and response.observed is caller["observed"]
+        and type(attempt) is _write._SubmissionAttempt
+        and attempt._closed is True
+        and attempt._state is response.transport_state
+    )
+    _control_owner55._REQUIRE_KERNEL()
+    owner = _control_owner55._HANDLES.get(caller["controller"])
+    _need(
+        type(owner) is dict
+        and source.control_owner is not None
+        and owner.get("owner") is source.control_owner
+        and owner.get("identity_selection") is caller["selection"]
+    )
 
 
 @contextmanager
@@ -3120,10 +3156,29 @@ class _Attempt(Coroutine):
 
 def reconcile_owned_native_response_v1(observed):
     """MOVE an actual Root-owned response identity into one DATA reconciliation."""
+    return _take_native_entry_response_v1(observed, protected_caller=None)
+
+
+def _reconcile_owned_protected_entry_v1(observed, caller, *, key):
+    """Only the active authenticated normal Demo caller selects protected holding."""
+    _NATIVE_GUARD()
+    _need(key is _caller._SETTLEMENT_KEY_V1 and type(caller) is dict)
+    _caller._ready(caller["service"], caller)
+    _need(
+        type(caller["original_native_request"])
+        is _caller_models.NativeDemoProtectedEntryRequestV1
+        and caller["observed"] is observed
+    )
+    return _take_native_entry_response_v1(observed, protected_caller=caller)
+
+
+def _take_native_entry_response_v1(observed, *, protected_caller):
     from app.exchange.okx import native_demo_write_v2 as write
 
     state = _new("current")
     try:
+        if protected_caller is not None:
+            state["protected_entry_caller"] = protected_caller
         state["root_handle"] = write._take_native_response_for_reconciliation_v1(
             observed, key=_SOURCE_KEY_V1
         )
@@ -4293,6 +4348,9 @@ _NATIVE_GUARD = guard.install_native_guards_v1(
     sys.modules[__name__],
     (
         "reconcile_owned_native_response_v1",
+        "_reconcile_owned_protected_entry_v1",
+        "_take_native_entry_response_v1",
+        "_require_protected_entry_caller_v1",
         "reconcile_native_recovery_v1",
         "_replay_native_zero_source_readset_v2",
         "_replay_native_zero_r7_retirement_for_source_v2",

@@ -112,22 +112,20 @@ async def assert_selected_protective_schema_before_arm_v1(selection):
         )
 
 
-def _hold_document(state):
-    original = state["normal_hold_original"]
+def _hold_document(state, filled_outcome, assessment, observations):
     target = state["target"]
-    journal.need(type(original) is tuple and len(original) == 4)
-    assessment = original[1]
     journal.need(
-        assessment.filled_and_protected is True
+        type(assessment) is journal.computation.NativeReconciliationAssessmentV1
+        and assessment.filled_and_protected is True
         and assessment.receipt_json == state["assessment"].receipt_json
     )
-    facts.original_protection(target.facts, original[2])
+    facts.original_protection(target.facts, observations)
     return {
         "version": schema.HOLD_VERSION,
         "reservation_id": target.reservation_id,
         "request_sha256": sha(target.request_json.encode()),
         "intent_sha256": target.intent.sha256,
-        "original_filled_outcome_id": original[0],
+        "original_filled_outcome_id": filled_outcome,
         "original_manifest_outcome_id": state["durable_readback_manifest_id"],
         "original_assessment_sha256": sha(assessment.receipt_json),
         "original_event_key": target.request.origin.original_event_key,
@@ -138,44 +136,42 @@ def _hold_document(state):
     }
 
 
-async def append_owned_protected_hold_v1(binding):
-    """Append one actual filled lineage and reopen it in a distinct DB session."""
+async def _append_protected_hold_locked_v1(binding, parts, filled_outcome, assessment):
+    """Append the normal HOLD in the same locked transaction as the filled DATA."""
     state, _ = journal._source(binding)
-    document = _hold_document(state)
-    async with journal._transaction(binding) as parts:
-        await _require_installed_schema(binding, parts[3])
-        current = await journal._target_locked(
-            binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+    journal.need(
+        state is parts[0]
+        and state["kind"] == "current"
+        and "protected_entry_caller" in state
+        and protected_schema_selected_v1(binding)
+    )
+    await _require_installed_schema(binding, parts[3])
+    current = await journal._target_locked(
+        binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+    )
+    transport = state["response_source"].transport_facts
+    journal.need(
+        (current.current_state, current.current_state_revision) == ("uncertain", 3)
+        and current.request_json == transport.request_json
+        and current.intent == transport.intent
+        and current.consumed == transport.consumed
+    )
+    prior = await journal._outcomes(parts[3], state["target"])
+    journal._source(binding)
+    journal.need(
+        bool(prior)
+        and prior[-1].outcome_id == filled_outcome
+        and not any(
+            decode(row.capture_json.encode(), 140000).get("version")
+            in {schema.HOLD_VERSION, "ctcc.native_controlled_close_intent.v1"}
+            for row in prior
         )
-        journal.need(
-            (current.current_state, current.current_state_revision) == ("uncertain", 3)
-        )
-        prior = await journal._outcomes(parts[3], state["target"])
-        journal.need(
-            not any(
-                decode(row.capture_json.encode(), 140000).get("version")
-                in {schema.HOLD_VERSION, "ctcc.native_controlled_close_intent.v1"}
-                for row in prior
-            )
-        )
-        outcome = await journal._append(binding, parts, document, kind="reconciliation")
-        metadata = parts[-1]
-    async with journal._transaction(binding) as parts:
-        await _require_installed_schema(binding, parts[3])
-        rows = await journal._outcomes(parts[3], state["target"])
-        journal.need(
-            parts[-1][8] != metadata[8]
-            and rows[-1].outcome_id == outcome
-            and decode(rows[-1].capture_json.encode(), 140000) == document
-        )
-        current = await journal._target_locked(
-            binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
-        )
-        journal.need(
-            (current.current_state, current.current_state_revision) == ("uncertain", 3)
-        )
-    state["normal_hold_committed"] = (outcome, canonical(document), parts[-1])
-    return outcome
+    )
+    document = _hold_document(
+        state, filled_outcome, assessment, state["durable_observations"]
+    )
+    outcome = await journal._append(binding, parts, document, kind="reconciliation")
+    return outcome, canonical(document)
 
 
 async def read_owned_protected_history_v1(binding):
@@ -208,11 +204,24 @@ async def read_owned_protected_history_v1(binding):
             original = journal.computation.assess_native_reconciliation_v1(
                 state["target"].facts, observations
             )
+            filled = [
+                item
+                for item in rows
+                if item.outcome_id == document["original_filled_outcome_id"]
+            ]
+            journal.need(len(filled) == 1 and filled[0].sequence < row.sequence)
+            original_data = decode(filled[0].capture_json.encode(), 140000)
             journal.need(
                 original.filled_and_protected is True
                 and sha(original.receipt_json)
                 == document["original_assessment_sha256"]
                 == manifest["assessment_sha256"]
+                and original_data["version"]
+                == "ctcc.native_verified_reconciliation_data.v1"
+                and original_data["manifest_outcome_id"]
+                == document["original_manifest_outcome_id"]
+                and canonical(original_data["assessment"]) == original.receipt_json
+                and original_data["risk_hold_retained"] is True
             )
             journal.need(
                 document["reservation_id"] == state["reservation_id"]

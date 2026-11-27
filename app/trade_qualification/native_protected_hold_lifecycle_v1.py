@@ -61,6 +61,7 @@ def _identity(saved):
         state is saved["state"]
         and source is saved["source"]
         and original is saved["original"]
+        and state.get("normal_hold_committed") is saved["hold"]
     )
     stamp = native_stamp()
     _need(
@@ -157,9 +158,8 @@ async def _closed_transports(saved):
 
 
 async def complete_owned_protected_hold_v1(result, caller_state, *, key):
-    """Durable actual hold -> genuine DISARM -> closed resources -> readback."""
+    """Consume the independently read HOLD, then disarm and close resources."""
     from app.database.repositories import native_postsubmit_v1 as journal
-    from app.database.repositories import native_protective_hold_v1 as repository
     from app.demo_automation import native_caller_v2 as caller
     from app.trade_qualification import native_postsubmit_reconciliation_v1 as post
 
@@ -186,12 +186,21 @@ async def complete_owned_protected_hold_v1(result, caller_state, *, key):
         and caller_state.get("reconciliation_data") is result
     )
     state, response, original = post._retained_filled_record_v1(result)
+    committed = state.get("normal_hold_committed")
     _need(
-        state.get("filled_result_taken_for_close") is not True
+        state.get("protected_entry_caller") is caller_state
+        and type(committed) is tuple
+        and len(committed) == 3
+        and type(committed[0]) is str
+        and type(committed[1]) is bytes
+        and committed[2] is original[3]
+        and committed[1]
+        == journal.canonical(
+            _repository._hold_document(state, original[0], original[1], original[2])
+        )
+        and state.get("filled_result_taken_for_close") is not True
         and state.get("normal_hold_taken") is not True
     )
-    state["normal_hold_taken"] = True
-    state["normal_hold_original"] = original
     controller = caller_state["controller"]
     from app.trade_qualification import native_demo_control_owner_v2 as facade
 
@@ -202,12 +211,14 @@ async def complete_owned_protected_hold_v1(result, caller_state, *, key):
         and owner_record.get("owner") is state["source"].control_owner
         and owner_record.get("identity_selection") is caller_state["selection"]
     )
+    state["normal_hold_taken"] = True
     started = native_stamp()
     saved = {
         "binding": state["binding"],
         "state": state,
         "source": response,
         "original": original,
+        "hold": committed,
         "result": result,
         "caller": caller_state,
         "task": asyncio.current_task(),
@@ -223,8 +234,7 @@ async def complete_owned_protected_hold_v1(result, caller_state, *, key):
     try:
         async with asyncio.timeout(_SECONDS):
             _identity(saved)
-            hold = await repository.append_owned_protected_hold_v1(state["binding"])
-            _identity(saved)
+            hold = committed[0]
             stopped = await controller.disarm()
             _need(
                 stopped.state.arm_request_id is None

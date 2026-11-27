@@ -839,15 +839,25 @@ async def perform_native_demo_action_v2(service, request, *, operator_token):
                     )
 
                     state["submitted_or_unknown"] = True
-                    observed = await submit_owned_native_demo_v2(intent)
+                    attempt = submit_owned_native_demo_v2(intent)
+                    if state["normal_protected_entry"]:
+                        state["protected_entry_attempt"] = attempt
+                    observed = await attempt
                     state["observed"] = observed
-                    from app.trade_qualification.native_postsubmit_reconciliation_v1 import (
-                        reconcile_owned_native_response_v1,
+                    from app.trade_qualification import (
+                        native_postsubmit_reconciliation_v1 as post,
                     )
 
                     # Root's writer transaction has exited. Same task/controller
                     # and original read context remain held for exact MOVE.
-                    result = await reconcile_owned_native_response_v1(observed)
+                    operation = (
+                        post._reconcile_owned_protected_entry_v1(
+                            observed, state, key=_SETTLEMENT_KEY_V1
+                        )
+                        if state["normal_protected_entry"]
+                        else post.reconcile_owned_native_response_v1(observed)
+                    )
+                    result = await operation
                     state["reconciliation_data"] = result
                     _need(
                         type(result.classification) is str
@@ -877,10 +887,6 @@ async def perform_native_demo_action_v2(service, request, *, operator_token):
                                 hold_outcome_id=held.hold_outcome_id,
                                 cleanup_outcome_id=held.cleanup_outcome_id,
                             )
-                        from app.trade_qualification import (
-                            native_postsubmit_reconciliation_v1 as post,
-                        )
-
                         # The continuation authenticates the exact private
                         # filled result. No status/hold boolean grants release.
                         settled = await post.complete_owned_native_filled_demo_v1(
@@ -916,10 +922,6 @@ async def perform_native_demo_action_v2(service, request, *, operator_token):
                                 else "not_eligible_under_current_report_policy"
                             ),
                         )
-                    from app.trade_qualification import (
-                        native_postsubmit_reconciliation_v1 as post,
-                    )
-
                     settled = await post.settle_owned_native_reconciliation_v1(result)
                     state["zero_settlement_data"] = settled
                     completed = post._take_native_zero_caller_completion_v2(
