@@ -70,8 +70,10 @@ effective OCO and its one child. Complete entry and exit fills, account history,
 and the flat inventory must corroborate the outcome. The source records this
 as terminal evidence with risk retained. DB0058 preserves the distinct raw
 manifest and evidence without a flat transition or a claim that protection was
-observed active earlier. A separate SQL closure predicate is required for a
-future risk release from this evidence.
+observed active earlier. The DB0059 successor verifies the same raw evidence,
+original marked intent, and freshly corroborated flat account under the account
+lock before it releases risk. The terminal witness and revision 4 commit together.
+A separate transaction reads back and replays both.
 [OKX algo order details](https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-get-algo-order-details)
 [OKX order details](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-order-details)
 
@@ -92,3 +94,23 @@ checks in [the DB0058 reporting guide](native_original_oco_reporting_0058.md).
 MFE, MAE and other unobserved values remain incomplete. Request binding,
 refusal ordering and the dashboard latch also have offline tests. Actual venue
 OCO semantics and authenticated end-to-end Demo acceptance remain pending.
+
+## DB0059 recovery console
+
+The owner upgrade command `scripts.native_owner_upgrade_0059_v1` defaults to
+read-only verification of the reviewed source archive, owner TLS route and
+restricted roles. A stopped migration requires `--execute` with the exact
+confirmation `UPGRADE CTCC OWNER DB0058 TO DB0059`. It preserves eligible
+marked Demo records in `uncertain` with risk retained, verifies the existing
+journal, and grants one predicate privilege to the pinned writer. Keep the
+reviewed pins and owner connection files private. A commit with an unknown
+result requires independent installed-head readback before any further action.
+
+Use the same Windows installer with `-Mode Configure -Tool demo-recovery` to
+create a private DB0059 profile, and `-Mode Launch -Tool demo-recovery` with that
+profile to open the console. The launcher verifies the exact DB0059 schema and
+roles before signed account recovery. Restart confirms the durable account and
+shared emergency stops before the console becomes ready. The console provides
+authenticated local journal discovery and explicit reservation reconciliation.
+Arm, order actions, leverage changes, counter initialization and clearing the
+stop are unavailable in this profile.

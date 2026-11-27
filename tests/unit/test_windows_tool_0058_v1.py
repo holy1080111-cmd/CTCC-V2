@@ -6,8 +6,10 @@ import os
 import subprocess
 import threading
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import uvicorn
@@ -357,6 +359,55 @@ def test_demo_source_settings_use_only_request_owned_capabilities():
     assert result.okx_demo_continuous_session_enabled is False
     assert result.okx_live_allow_order_writes is False
     assert result.okx_demo_read_max_retries == result.okx_public_max_retries == 0
+
+
+def test_demo_recovery_source_settings_keep_all_venue_writes_and_workers_disabled():
+    from app.core.native_manual_demo_lifespan_0056_v1 import (
+        require_manual_demo_recovery_only_settings_0059_v1,
+    )
+
+    result = configuration.Settings(
+        _env_file=None,
+        **profile._values(configuration.Settings, document("demo-recovery")),
+    )
+    require_manual_demo_recovery_only_settings_0059_v1(result)
+    assert result.trading_mode == "okx_demo"
+    assert result.okx_demo_enabled is True
+    assert result.okx_demo_allow_order_writes is False
+    assert result.okx_demo_auto_execution is False
+    assert result.notion_outbox_enabled is result.submission_outbox_enabled is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", ["0058", "0059"])
+async def test_windows_demo_recovery_launcher_requires_physical_successor(
+    monkeypatch, observed
+):
+    from app import main
+    from app.domain.native_database_profile_v1 import DB0059
+
+    @asynccontextmanager
+    async def startup(instance):
+        instance.state.native_manual_demo_database_head = observed
+        instance.state.native_manual_demo_recovery_confirmed = True
+        yield
+
+    application = SimpleNamespace(
+        state=SimpleNamespace(),
+        router=SimpleNamespace(lifespan_context=startup),
+    )
+    preflight = AsyncMock()
+    monkeypatch.setattr(main, "app", application)
+    monkeypatch.setattr(launcher, "_require_actual_demo_profile", preflight)
+    assert launcher.build_tool(document("demo-recovery")) is application
+    if observed == "0059":
+        async with application.router.lifespan_context(application):
+            assert application.state.native_manual_demo_database_head == "0059"
+    else:
+        with pytest.raises(tool.WindowsToolRefused):
+            async with application.router.lifespan_context(application):
+                pytest.fail("DB0058 was admitted through the DB0059 entry point")
+    preflight.assert_awaited_once_with(DB0059)
 
 
 def test_private_loader_failure_is_fixed_and_unset_get_settings_unchanged(monkeypatch):

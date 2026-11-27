@@ -1,5 +1,5 @@
 import logging
-from asyncio import CancelledError
+from asyncio import CancelledError, timeout
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import APIRouter, FastAPI
@@ -34,6 +34,18 @@ notion_outbox_runtime = NotionOutboxRuntime(settings)
 submission_outbox_runtime = SubmissionOutboxRuntime(settings)
 
 
+async def _require_general_venue_schema():
+    from scripts.verify_migration_identity import database_head
+
+    try:
+        async with timeout(5), engine.connect() as connection:
+            head = await connection.run_sync(database_head)
+    except Exception:  # noqa: BLE001 -- database routes and errors stay private.
+        raise RuntimeError("ctcc_venue_database_profile_unconfirmed") from None
+    if head == "0059":
+        raise RuntimeError("ctcc_db0059_requires_recovery_only_profile")
+
+
 @asynccontextmanager
 async def lifespan(instance: FastAPI):
     logger.info(
@@ -44,6 +56,7 @@ async def lifespan(instance: FastAPI):
     )
     if getattr(settings, "ctcc_native_demo_manual_lifespan_0056_v1", False):
         from app.core.native_manual_demo_lifespan_0056_v1 import (
+            require_manual_demo_recovery_only_settings_0059_v1,
             start_manual_demo_0056_v1,
         )
 
@@ -53,8 +66,10 @@ async def lifespan(instance: FastAPI):
             head = await start_manual_demo_0056_v1(
                 settings, AsyncSessionFactory, safe_demo_automation
             )
-            if type(head) is not str or head not in ("0056", "0057", "0058"):
+            if type(head) is not str or head not in ("0056", "0057", "0058", "0059"):
                 raise RuntimeError("native_manual_demo_database_head_unconfirmed")
+            if head == "0059":
+                require_manual_demo_recovery_only_settings_0059_v1(settings)
             instance.state.native_manual_demo_database_head = head
         except BaseException:
             with suppress(Exception, CancelledError):
@@ -131,6 +146,13 @@ async def lifespan(instance: FastAPI):
                 await engine.dispose()
         return
 
+    if settings.environment != "test" and settings.trading_mode in ("okx_demo", "live"):
+        try:
+            await _require_general_venue_schema()
+        except BaseException:
+            with suppress(Exception, CancelledError):
+                await engine.dispose()
+            raise
     if settings.environment != "test":
         await paper_service.recover()
         await auto_paper_orchestrator.recover()

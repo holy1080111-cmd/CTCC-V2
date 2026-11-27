@@ -62,7 +62,7 @@ async def test_verified_manual_startup_reaches_same_authenticated_journal_and_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("head", (None, True, "0059", "0058 "))
+@pytest.mark.parametrize("head", (None, True, "0060", "0058 "))
 async def test_unknown_head_never_exposes_manual_journal_or_ready(monkeypatch, head):
     instance = app(monkeypatch, ready=False)
     stop, dispose = AsyncMock(), AsyncMock()
@@ -80,3 +80,31 @@ async def test_unknown_head_never_exposes_manual_journal_or_ready(monkeypatch, h
     assert instance.state.native_manual_demo_database_head is None
     stop.assert_not_awaited()
     dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_general_venue_lifespan_cannot_open_physical0059(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    instance = app(monkeypatch, ready=False)
+    main.settings.ctcc_native_demo_manual_lifespan_0056_v1 = False
+    connect = AsyncMock(return_value="0059")
+    dispose = AsyncMock()
+
+    @asynccontextmanager
+    async def open_database():
+        yield SimpleNamespace(run_sync=connect)
+
+    venue_startup = AsyncMock()
+    monkeypatch.setattr(
+        main, "engine", SimpleNamespace(connect=open_database, dispose=dispose)
+    )
+    monkeypatch.setattr(main.okx_demo_service, "startup", venue_startup)
+    with pytest.raises(
+        RuntimeError, match="ctcc_db0059_requires_recovery_only_profile"
+    ):
+        async with main.lifespan(instance):
+            pytest.fail("general venue lifecycle reached physical DB0059")
+    connect.assert_awaited_once()
+    dispose.assert_awaited_once()
+    venue_startup.assert_not_awaited()

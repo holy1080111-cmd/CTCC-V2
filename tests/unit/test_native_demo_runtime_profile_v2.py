@@ -31,7 +31,7 @@ def test_runtime_profile_keeps_the_real_compiled_source_closure_intact():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("head", ["0055", "0056", "0057", "0058"])
+@pytest.mark.parametrize("head", ["0055", "0056", "0057", "0058", "0059"])
 @pytest.mark.parametrize("purpose", ["entry", "history", "recovery"])
 async def test_runtime_role_verification_failure_precedes_signed_get(
     monkeypatch, head, purpose
@@ -51,13 +51,13 @@ async def test_runtime_role_verification_failure_precedes_signed_get(
     head_read = AsyncMock(return_value=head)
     monkeypatch.setattr(selectors, "_observe_runtime_database_head_v2", head_read)
     refused = AsyncMock(side_effect=ValueError("fixture_role_refusal"))
-    if head in ("0056", "0057", "0058"):
+    if head in ("0056", "0057", "0058", "0059"):
         monkeypatch.setattr(selectors, "_source_roles_before_get_0056", refused)
     else:
         from app.core import native_role_preflight_v1 as roles55
 
         monkeypatch.setattr(roles55, "verify_selected_native_roles_v1", refused)
-    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2) as refusal:
         if purpose == "recovery":
             await selectors._select_configured_demo_runtime_recovery_identity_v2(
                 private_client=client,
@@ -72,19 +72,23 @@ async def test_runtime_role_verification_failure_precedes_signed_get(
                 history_only=purpose == "history",
             )
     head_read.assert_awaited_once_with(factories)
-    refused.assert_awaited_once_with(
-        factories,
-        **profiles.arguments(
-            profiles.from_head(head) if head != "0055" else profiles.DB0056
-        ),
-    )
+    if head == "0059" and purpose == "entry":
+        assert "native_demo_successor_recovery_only" in str(refusal.value)
+        refused.assert_not_awaited()
+    else:
+        refused.assert_awaited_once_with(
+            factories,
+            **profiles.arguments(
+                profiles.from_head(head) if head != "0055" else profiles.DB0056
+            ),
+        )
     client.account_config_selector_v2.assert_not_awaited()
     factories.frame_reader_engine.dispose.assert_awaited_once()
     factories.custody_engine.dispose.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rows", [[], ["0055", "0056"], ["0059"], [None]])
+@pytest.mark.parametrize("rows", [[], ["0055", "0056"], ["0060"], [None]])
 async def test_runtime_head_requires_exactly_one_supported_sql_row(monkeypatch, rows):
     statements = []
 
@@ -151,6 +155,56 @@ async def test_source_only_registration_cannot_dispatch_control_or_recovery(
         selectors._controlled_identity_0056(object())
     with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
         selectors._replay_configured_demo_recovery_identity_v2(object(), key=object())
+
+
+def test_actual59_history_selection_is_read_only_and_cannot_replay_control_or_recovery(
+    monkeypatch,
+):
+    roles = restricted_roles_fixture(profiles.DB0059)
+    entry = {
+        "source_roles_0056": roles,
+        "database_profile": profiles.DB0059,
+        "purpose_0056": selectors._SOURCE_ONLY_0056,
+        "record": object(),
+        "factories": object(),
+    }
+    monkeypatch.setattr(selectors, "_record", lambda _: entry)
+    selection = object()
+    assert (
+        selectors._runtime_selection_database_head_v2(selection, history_only=True)
+        == "0059"
+    )
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._runtime_selection_database_head_v2(selection)
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._controlled_identity_0056(selection)
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._replay_configured_demo_recovery_identity_v2(
+            selection, key=controlled._SOURCE_KEY_V6
+        )
+
+
+def test_actual59_restart_stop_selection_cannot_be_used_as_recovery_or_control(
+    monkeypatch,
+):
+    roles = restricted_roles_fixture(profiles.DB0059)
+    entry = {
+        "source_roles_0056": roles,
+        "database_profile": profiles.DB0059,
+        "purpose_0056": selectors._RUNTIME_RESTART_STOP_0059,
+        "record": object(),
+        "factories": object(),
+    }
+    monkeypatch.setattr(selectors, "_record", lambda _: entry)
+    selection = object()
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._runtime_selection_database_head_v2(selection, history_only=True)
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._controlled_identity_0056(selection)
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._replay_configured_demo_recovery_identity_v2(
+            selection, key=controlled._SOURCE_KEY_V6
+        )
 
 
 @pytest.mark.asyncio

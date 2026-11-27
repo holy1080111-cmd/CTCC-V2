@@ -67,6 +67,24 @@ def test_request_owned_ws_capability_does_not_require_a_background_service():
 
 
 @pytest.mark.parametrize(
+    "name",
+    (
+        "okx_demo_allow_order_writes",
+        "okx_demo_auto_execution",
+        "okx_ws_enabled",
+        "submission_outbox_enabled",
+        "notion_outbox_enabled",
+    ),
+)
+def test_actual59_recovery_only_settings_refuse_every_positive_subsystem(name):
+    manual.require_manual_demo_recovery_only_settings_0059_v1(settings())
+    with pytest.raises(manual.NativeManualDemoStartup0056Error):
+        manual.require_manual_demo_recovery_only_settings_0059_v1(
+            settings(**{name: True})
+        )
+
+
+@pytest.mark.parametrize(
     "fault", [None, "origin", "credentials", "retry", "instrument", "mixed"]
 )
 def test_actual_account_restart_settings_accept_only_the_explicit_manual_policy(
@@ -134,6 +152,13 @@ def lab(monkeypatch, profile=profiles.DB0056):
         assert kwargs == {"require_existing": True, "expected_revision": 7}
         seen.append("genuine_recover")
 
+    async def inspect_control(_factory):
+        return (
+            manual.original.ExistingControl(8, False, True, True, True)
+            if profile is profiles.DB0059 and "genuine_recover" in seen
+            else before
+        )
+
     automation = SimpleNamespace(
         settings=config,
         repository=SimpleNamespace(
@@ -148,6 +173,7 @@ def lab(monkeypatch, profile=profiles.DB0056):
             )
         ),
         recover=AsyncMock(side_effect=recover),
+        emergency_stop=AsyncMock(),
         status=AsyncMock(
             return_value=SimpleNamespace(
                 recovered=True, armed=False, emergency_stop=True
@@ -172,18 +198,28 @@ def lab(monkeypatch, profile=profiles.DB0056):
         AsyncMock(side_effect=role_read),
     )
     monkeypatch.setattr(
-        manual.original, "inspect_existing_control", AsyncMock(return_value=before)
+        manual.original,
+        "inspect_existing_control",
+        AsyncMock(side_effect=inspect_control),
     )
     monkeypatch.setattr(
         stop,
         "recover_configured_account_restart_0056_v1",
         AsyncMock(side_effect=account_stop),
     )
+    monkeypatch.setattr(
+        stop,
+        "recover_configured_account_restart_0059_v1",
+        AsyncMock(side_effect=account_stop),
+        raising=False,
+    )
     return config, factory, chosen, automation, seen, dispose, roles, stop, source
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("profile", (profiles.DB0056, profiles.DB0057, profiles.DB0058))
+@pytest.mark.parametrize(
+    "profile", (profiles.DB0056, profiles.DB0057, profiles.DB0058, profiles.DB0059)
+)
 async def test_original_stop_then_genuine_recovery_and_independent_readback(
     monkeypatch,
     profile,
@@ -193,6 +229,68 @@ async def test_original_stop_then_genuine_recovery_and_independent_readback(
         config, factory, automation
     ) == profiles.head(profile)
     assert seen == ["roles", "account_stop", "genuine_recover", "roles"]
+    automation.emergency_stop.assert_not_awaited()
+    dispose.assert_awaited_once_with(chosen)
+
+
+@pytest.mark.asyncio
+async def test_actual59_cold_unlatched_control_is_durably_stopped_before_recover(
+    monkeypatch,
+):
+    config, factory, chosen, automation, seen, dispose, *_ = lab(
+        monkeypatch, profiles.DB0059
+    )
+    unlatched = manual.original.ExistingControl(7, False, False, False, False)
+    latched = manual.original.ExistingControl(8, False, True, True, True)
+    recovered = manual.original.ExistingControl(9, False, True, True, True)
+
+    async def inspect(_factory):
+        if "genuine_recover" in seen:
+            return recovered
+        return latched if "emergency_stop" in seen else unlatched
+
+    async def stop_now():
+        seen.append("emergency_stop")
+
+    async def recover(**kwargs):
+        assert kwargs == {"require_existing": True, "expected_revision": 8}
+        seen.append("genuine_recover")
+
+    monkeypatch.setattr(manual.original, "inspect_existing_control", inspect)
+    automation.emergency_stop.side_effect = stop_now
+    automation.recover.side_effect = recover
+    automation.repository.load_state.return_value["_control_revision"] = 9
+    assert await manual.start_manual_demo_0056_v1(config, factory, automation) == "0059"
+    assert seen == [
+        "roles",
+        "account_stop",
+        "emergency_stop",
+        "genuine_recover",
+        "roles",
+    ]
+    automation.emergency_stop.assert_awaited_once()
+    dispose.assert_awaited_once_with(chosen)
+
+
+@pytest.mark.asyncio
+async def test_actual59_unconfirmed_stop_latch_never_reaches_recovery(monkeypatch):
+    config, factory, chosen, automation, seen, dispose, *_ = lab(
+        monkeypatch, profiles.DB0059
+    )
+    unlatched = manual.original.ExistingControl(7, False, False, False, False)
+
+    async def inspect(_factory):
+        return unlatched
+
+    async def stop_now():
+        seen.append("emergency_stop")
+
+    monkeypatch.setattr(manual.original, "inspect_existing_control", inspect)
+    automation.emergency_stop.side_effect = stop_now
+    with pytest.raises(manual.NativeManualDemoStartup0056Error):
+        await manual.start_manual_demo_0056_v1(config, factory, automation)
+    automation.emergency_stop.assert_awaited_once()
+    automation.recover.assert_not_awaited()
     dispose.assert_awaited_once_with(chosen)
 
 

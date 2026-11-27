@@ -189,7 +189,7 @@ def configure(package_root, identity, mode, port):
     package.need(package_root / "source" == package._SOURCE)
     package.verify_dependencies(package_root)
     package.need(
-        mode in ("analysis", "demo", "live", "paper")
+        mode in ("analysis", "demo", "demo-recovery", "live", "paper")
         and type(port) is int
         and 1024 <= port <= 65535
     )
@@ -207,7 +207,7 @@ def configure(package_root, identity, mode, port):
     token = secrets.token_urlsafe(48)
     values = {"api_token": token}
     runtime = None
-    if mode == "demo":
+    if mode in ("demo", "demo-recovery"):
         for name, label in (
             ("database_url", "Demo 限權寫入角色連線"),
             ("okx_demo_native_custody_database_url", "Demo custody 角色連線"),
@@ -230,13 +230,14 @@ def configure(package_root, identity, mode, port):
         # continuous scheduler switches. Defaults stay conservative and OFF.
         values["okx_demo_allowed_symbols"] = "BTC-USDT-SWAP,ETH-USDT-SWAP"
         values["okx_demo_scan_symbols"] = values["okx_demo_allowed_symbols"]
-        selected_profile = input(
-            "Demo 策略設定：1 標準，2 加入 HighVol Momentum（預設 1）："
-        ).strip()
-        package.need(selected_profile in ("", "1", "2"))
-        values["ctcc_demo_high_vol_momentum_v2"] = selected_profile == "2"
-        print("策略設定只會寫入新設定檔；仍需完整對帳、空倉檢查與人工啟動。")
-        _link_existing_notion(values, root)
+        if mode == "demo":
+            selected_profile = input(
+                "Demo 策略設定：1 標準，2 加入 HighVol Momentum（預設 1）："
+            ).strip()
+            package.need(selected_profile in ("", "1", "2"))
+            values["ctcc_demo_high_vol_momentum_v2"] = selected_profile == "2"
+            print("策略設定只會寫入新設定檔；仍需完整對帳、空倉檢查與人工啟動。")
+            _link_existing_notion(values, root)
     if mode == "live":
         print("Live 預設關閉。尚未配置專用 Live 角色及金鑰時，直接按 Enter。")
         filename = input("已審核的 Live 私人 runtime 設定檔路徑（可空白）：")
@@ -294,7 +295,9 @@ def main(arguments=None):
     parser.add_argument("--package", required=True, type=Path)
     parser.add_argument("--identity-sha256", required=True)
     parser.add_argument(
-        "--mode", required=True, choices=("analysis", "demo", "live", "paper")
+        "--mode",
+        required=True,
+        choices=("analysis", "demo", "demo-recovery", "live", "paper"),
     )
     parser.add_argument("--port", required=True, type=int)
     args = parser.parse_args(arguments)

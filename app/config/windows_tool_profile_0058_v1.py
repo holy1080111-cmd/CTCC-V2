@@ -10,7 +10,7 @@ from scripts import windows_tool_0058_v1 as package
 ENVIRONMENT_NAME = "CTCC_WINDOWS_TOOL_CONFIG_FILE"
 SCHEMA = "ctcc.windows_tool.physical0058.private_profile.v1"
 _COMMON = frozenset({"api_token"})
-_DEMO = frozenset(
+_DEMO_RECOVERY = frozenset(
     {
         "database_url",
         "ctcc_native_pg_tls_ca_file",
@@ -23,6 +23,10 @@ _DEMO = frozenset(
         "okx_demo_native_evidence_root",
         "okx_demo_allowed_symbols",
         "okx_demo_scan_symbols",
+    }
+)
+_DEMO = _DEMO_RECOVERY | frozenset(
+    {
         "ctcc_demo_high_vol_momentum_v2",
         "submission_outbox_enabled",
         "submission_outbox_root",
@@ -80,7 +84,7 @@ def read_profile(path):
             "live_runtime",
         }
         and document["schema"] == SCHEMA
-        and document["mode"] in ("analysis", "demo", "live")
+        and document["mode"] in ("analysis", "demo", "demo-recovery", "live")
         and type(document["port"]) is int
         and 1024 <= document["port"] <= 65535
         and type(document["settings"]) is dict
@@ -92,7 +96,12 @@ def read_profile(path):
     package.verify(root, document["package_identity_sha256"])
     allowed = (
         _COMMON
-        | {"analysis": frozenset(), "demo": _DEMO, "live": _LIVE}[document["mode"]]
+        | {
+            "analysis": frozenset(),
+            "demo": _DEMO,
+            "demo-recovery": _DEMO_RECOVERY,
+            "live": _LIVE,
+        }[document["mode"]]
     )
     package.need(
         set(document["settings"]).issubset(allowed)
@@ -142,14 +151,15 @@ def _values(settings_type, document):
         readiness_require_database=False,
         readiness_require_redis=False,
     )
-    if document["mode"] == "demo":
+    if document["mode"] in ("demo", "demo-recovery"):
+        execution_enabled = document["mode"] == "demo"
         values.update(
             trading_mode="okx_demo",
             ctcc_native_demo_manual_lifespan_0056_v1=True,
             okx_demo_enabled=True,
-            okx_demo_allow_order_writes=True,
-            okx_demo_auto_execution=True,
-            okx_ws_enabled=True,
+            okx_demo_allow_order_writes=execution_enabled,
+            okx_demo_auto_execution=execution_enabled,
+            okx_ws_enabled=execution_enabled,
             okx_ws_public_url="wss://wspap.okx.com:8443/ws/v5/public",
             okx_demo_max_leverage=20,
         )
@@ -164,12 +174,16 @@ def load_settings(settings_type, filename):
     try:
         document = read_profile(Path(filename))
         result = settings_type(_env_file=None, **_values(settings_type, document))
-        if document["mode"] == "demo":
+        if document["mode"] in ("demo", "demo-recovery"):
             from app.core.native_manual_demo_lifespan_0056_v1 import (
+                require_manual_demo_recovery_only_settings_0059_v1,
                 require_manual_demo_settings_0056_v1,
             )
 
-            require_manual_demo_settings_0056_v1(result)
+            if document["mode"] == "demo-recovery":
+                require_manual_demo_recovery_only_settings_0059_v1(result)
+            else:
+                require_manual_demo_settings_0056_v1(result)
             package.need(
                 result.okx_demo_credentials_configured
                 and result.ctcc_native_pg_tls_ca_sha256 != ""

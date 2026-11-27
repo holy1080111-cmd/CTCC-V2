@@ -1,21 +1,48 @@
 """Manual native Demo surface; every write retains original authentication."""
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.routing import APIRoute
 
 from app.api.routers import demo_automation as demo
 from app.api.routers.system import liveness
 from app.dashboard.native_manual_demo_0056_v1 import manual_demo_dashboard_0056_v1
 
+_RECOVERY_ROUTES = frozenset(
+    {
+        ("GET", "/"),
+        ("GET", "/dashboard"),
+        ("GET", "/liveness"),
+        ("GET", "/readiness"),
+        ("GET", "/api/demo-automation/status"),
+        ("GET", "/api/demo-automation/history"),
+        ("GET", "/api/demo-automation/native/journal"),
+        ("POST", "/api/demo-automation/stop"),
+        ("POST", "/api/demo-automation/emergency-stop"),
+        ("POST", "/api/demo-automation/native/reconcile"),
+    }
+)
+
 
 async def _require_ready(request: Request):
-    if getattr(
-        request.app.state, "native_manual_demo_recovery_confirmed", None
-    ) is not True or getattr(
-        request.app.state, "native_manual_demo_database_head", None
-    ) not in ("0056", "0057", "0058"):
+    head = getattr(request.app.state, "native_manual_demo_database_head", None)
+    if (
+        getattr(request.app.state, "native_manual_demo_recovery_confirmed", None)
+        is not True
+        or type(head) is not str
+        or head not in ("0056", "0057", "0058", "0059")
+    ):
         raise HTTPException(
             status_code=503, detail="native_manual_demo_recovery_unconfirmed"
         )
+    if head == "0059":
+        route = request.scope.get("route")
+        if (
+            not isinstance(route, APIRoute)
+            or (request.method, route.path) not in _RECOVERY_ROUTES
+        ):
+            raise HTTPException(
+                status_code=409, detail="native_manual_demo_recovery_only"
+            )
 
 
 router = APIRouter(dependencies=[Depends(_require_ready)])
@@ -33,11 +60,15 @@ router.add_api_route(
 
 @router.get("/readiness")
 async def readiness(request: Request):
+    head = request.app.state.native_manual_demo_database_head
     return {
-        "status": "MANUAL_DEMO_CONTROL_READY",
-        "database_head": request.app.state.native_manual_demo_database_head,
+        "status": "MANUAL_DEMO_RECOVERY_READY"
+        if head == "0059"
+        else "MANUAL_DEMO_CONTROL_READY",
+        "database_head": head,
         "startup_recovery_confirmed": True,
         "execution_authority": False,
+        **({"recovery_only": True} if head == "0059" else {}),
     }
 
 

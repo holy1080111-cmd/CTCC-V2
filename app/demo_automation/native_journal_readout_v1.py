@@ -123,7 +123,7 @@ async def read_native_journal_for_service_v1(service, *, limit, operator_token):
                 head = selectors._runtime_selection_database_head_v2(
                     selection, history_only=True
                 )
-                _need(head in ("0056", "0057", "0058"))
+                _need(head in ("0056", "0057", "0058", "0059"))
                 profile = selectors._selection_database_profile_0056(selection)
                 _need(profiles.head(profile) == head)
                 selected = selectors._record(selection)

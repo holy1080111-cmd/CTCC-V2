@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 
@@ -21,16 +22,14 @@ from tests.integration.test_gate3_fitted_candidate_custody_pg import (
     _actual_0056_role_observation_lab,  # noqa: F401
     _delta56_identifier,
 )
+from tests.integration.test_native_original_oco_public_0058_pg import (
+    _actual59_demo_lab as _actual59_demo_lab,  # noqa: PLC0414
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
-async def test_actual0056_manual_startup_uses_configured_roles_and_durable_restart_cas(
-    _actual_0056_role_observation_lab,  # noqa: F811
-):
-    owner, _, selected, _ = _actual_0056_role_observation_lab
-    identity, source_files, source_files_raw = measurement._read_hermetic_inputs()
-    source = measurement.source_identity(identity, source_files, source_files_raw)
+async def _seed_manual_restart(owner, *, shared_stop):
     at = datetime.now(UTC)
     scope = domain.ControlScope("demo", "730037")
     acquired = domain.acquire(
@@ -65,10 +64,20 @@ async def test_actual0056_manual_startup_uses_configured_roles_and_durable_resta
             action="arm_requested",
             previous_sha256=event,
         )
-        stopped = legacy._stopped_values(at, "7" * 64)
-        stopped["control_revision"] = 7
-        stopped["lock_reasons"] = ["emergency_stop_engaged", "fixture_manual_restart"]
-        await connection.execute(insert(DemoAutomationState).values(**stopped))
+        shared = legacy._stopped_values(at, "7" * 64)
+        shared.update(
+            control_revision=7,
+            emergency_stop=shared_stop,
+            locked=shared_stop,
+            restart_latch_required=shared_stop,
+            lock_reasons=["emergency_stop_engaged", "fixture_manual_restart"]
+            if shared_stop
+            else [],
+        )
+        await connection.execute(insert(DemoAutomationState).values(**shared))
+
+
+def _child_settings(selected, manifest_sha256):
     urls = tuple(
         factory.kw["bind"].url
         for factory in (
@@ -83,6 +92,7 @@ async def test_actual0056_manual_startup_uses_configured_roles_and_durable_resta
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "PYTHONPATH": str(_SOURCE_ROOT),
         "PYTHONDONTWRITEBYTECODE": "1",
+        "LOG_LEVEL": "CRITICAL",
         "ENVIRONMENT": "production",
         "TRADING_MODE": "okx_demo",
         "WEB_CONCURRENCY": "1",
@@ -91,6 +101,9 @@ async def test_actual0056_manual_startup_uses_configured_roles_and_durable_resta
         "OKX_DEMO_ENABLED": "true",
         "OKX_DEMO_ALLOW_ORDER_WRITES": "false",
         "OKX_DEMO_AUTO_EXECUTION": "false",
+        "OKX_WS_ENABLED": "false",
+        "SUBMISSION_OUTBOX_ENABLED": "false",
+        "NOTION_OUTBOX_ENABLED": "false",
         "OKX_DEMO_READ_MAX_RETRIES": "0",
         "OKX_DEMO_REST_BASE_URL": "https://openapi.okx.com",
         "OKX_DEMO_API_KEY": "ctcc-hermetic-manual-key-only",
@@ -110,32 +123,45 @@ async def test_actual0056_manual_startup_uses_configured_roles_and_durable_resta
         "CTCC_NATIVE_PG_TLS_CA_SHA256": os.environ[
             "CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_SHA256"
         ],
-        "CTCC_DEVVAL_EXPECTED_SOURCE_MANIFEST_SHA256": source["manifest_sha256"],
+        "CTCC_DEVVAL_EXPECTED_SOURCE_MANIFEST_SHA256": manifest_sha256,
         "CTCC_MANUAL_STARTUP_HERMETIC_CHILD": "1",
     }
 
-    async def child(**changes):
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-B",
-            "-m",
-            "tests.integration.native_manual_startup_0056_child_v1",
-            cwd=str(_SOURCE_ROOT),
-            env={**child_env, **changes},
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            async with asyncio.timeout(240):
-                stdout, stderr = await process.communicate()
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-        assert len(stdout) <= 4096 and stderr == b""
-        return process.returncode, json.loads(stdout.strip())
+    return urls, child_env
 
-    code, positive = await child()
+
+async def _run_child(child_env, **changes):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-B",
+        "-m",
+        "tests.integration.native_manual_startup_0056_child_v1",
+        cwd=str(_SOURCE_ROOT),
+        env={**child_env, **changes},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(240):
+            stdout, stderr = await process.communicate()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert len(stdout) <= 4096 and stderr == b""
+    return process.returncode, json.loads(stdout.strip())
+
+
+async def test_actual0056_manual_startup_uses_configured_roles_and_durable_restart_cas(
+    _actual_0056_role_observation_lab,  # noqa: F811
+):
+    owner, _, selected, _ = _actual_0056_role_observation_lab
+    identity, source_files, source_files_raw = measurement._read_hermetic_inputs()
+    source = measurement.source_identity(identity, source_files, source_files_raw)
+    await _seed_manual_restart(owner, shared_stop=True)
+    urls, child_env = _child_settings(selected, source["manifest_sha256"])
+
+    code, positive = await _run_child(child_env)
     assert code == 0
     assert positive == {
         "schema": "ctcc.native_manual_demo.actual_pg_child.v1",
@@ -184,7 +210,9 @@ async def test_actual0056_manual_startup_uses_configured_roles_and_durable_resta
         return shared, account
 
     original = await independent_state()
-    code, negative = await child(CTCC_DEVVAL_EXPECTED_SOURCE_MANIFEST_SHA256="0" * 64)
+    code, negative = await _run_child(
+        child_env, CTCC_DEVVAL_EXPECTED_SOURCE_MANIFEST_SHA256="0" * 64
+    )
     assert code == 2
     assert negative == {
         "status": "FAIL",
@@ -199,7 +227,9 @@ async def test_actual0056_manual_startup_uses_configured_roles_and_durable_resta
             f"GRANT DELETE ON public.demo_automation_state TO {writer}"
         )
     try:
-        code, denied = await child(CTCC_MANUAL_STARTUP_CHILD_MODE="deny_roles")
+        code, denied = await _run_child(
+            child_env, CTCC_MANUAL_STARTUP_CHILD_MODE="deny_roles"
+        )
         assert code == 0
         assert denied == {
             "status": "EXPECTED_DENIAL",
@@ -215,3 +245,83 @@ async def test_actual0056_manual_startup_uses_configured_roles_and_durable_resta
             await connection.exec_driver_sql(
                 f"REVOKE DELETE ON public.demo_automation_state FROM {writer}"
             )
+
+
+async def test_actual0059_manual_recovery_only_lifespan_and_restart(_actual59_demo_lab):
+    """Two real ASGI process lifespans over a disposable TLS cluster."""
+    owner, selected, _ = _actual59_demo_lab
+    await _seed_manual_restart(owner, shared_stop=False)
+    manifest_sha256 = hashlib.sha256(
+        (_SOURCE_ROOT / "MANIFEST.sha256").read_bytes()
+    ).hexdigest()
+    _, child_env = _child_settings(selected, manifest_sha256)
+    stop_event_sha256 = None
+    for mode, before, after in (
+        ("recovery59_cold", 7, 9),
+        ("recovery59_restart", 9, 10),
+    ):
+        code, result = await _run_child(child_env, CTCC_MANUAL_STARTUP_CHILD_MODE=mode)
+        assert code == 0, result
+        event = result["account_stop_event_sha256"]
+        assert type(event) is str and re.fullmatch(r"[0-9a-f]{64}", event)
+        if stop_event_sha256 is None:
+            stop_event_sha256 = event
+        assert result == {
+            "schema": "ctcc.native_manual_demo.actual_pg_child.0059.v1",
+            "status": "PASS",
+            "source_manifest_sha256": manifest_sha256,
+            "database_head": "0059",
+            "mode": mode,
+            "actual_configured_tls_writer": True,
+            "shared_control_cas_revisions": [before, after],
+            "independent_readback_transactions": 2,
+            "account_stop_event_sha256": stop_event_sha256,
+            "recovery_only_http_verified": True,
+            "armed": False,
+            "emergency_stop": True,
+            "restart_latch_required": True,
+            "signed_account_handoff": "synthetic_fixture_scope_no_exchange",
+            "exchange_requests": 0,
+            "order_writes": 0,
+            "execution_authority": False,
+        }
+        async with owner.begin() as connection:
+            await connection.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
+            shared = (
+                await connection.execute(
+                    text("""
+                    SELECT control_revision, armed, emergency_stop, locked,
+                           restart_latch_required
+                    FROM public.demo_automation_state WHERE id=1
+                """)
+                )
+            ).one()
+            account = (
+                await connection.execute(
+                    text("""
+                    SELECT control_revision, emergency_stop, arm_request_id, arm_expires_at
+                    FROM public.demo_account_controls
+                    WHERE environment='demo' AND account_id='730037'
+                """)
+                )
+            ).one()
+            journal = (
+                await connection.execute(
+                    text("""
+                    SELECT control_revision, action, event_sha256
+                    FROM public.demo_control_journal
+                    WHERE environment='demo' AND account_id='730037'
+                    ORDER BY control_revision
+                """)
+                )
+            ).all()
+        assert shared == (after, False, True, True, True)
+        assert account == (3, True, None, None)
+        assert [row[:2] for row in journal] == [
+            (1, "acquire"),
+            (2, "arm_requested"),
+            (3, "estop"),
+        ]
+        assert journal[-1].event_sha256 == stop_event_sha256

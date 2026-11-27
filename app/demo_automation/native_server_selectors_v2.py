@@ -52,6 +52,7 @@ _CONTROLLED_0056 = object()
 _RUNTIME_CONTROLLED = object()
 _RUNTIME_HISTORY = object()
 _RUNTIME_RECOVERY = object()
+_RUNTIME_RESTART_STOP_0059 = object()
 _RECOVERY_0056 = object()
 _ROUTE_ARTIFACT_NAME = "configured_demo_official_route_evidence_v2.json"
 _ROUTE_ARTIFACT_SHA = "426a0fe117bc756e2c8c2c850f5658134966e8be785d1f2aca46e4ed0e0d7544"
@@ -207,6 +208,18 @@ def _configured_inputs(private_client, read_session, instruments):
     return settings
 
 
+def _require_recovery_only_policy_0059(settings):
+    from app.core.native_manual_demo_lifespan_0056_v1 import (
+        NativeManualDemoStartup0056Error,
+        require_manual_demo_recovery_only_settings_0059_v1,
+    )
+
+    try:
+        require_manual_demo_recovery_only_settings_0059_v1(settings)
+    except NativeManualDemoStartup0056Error:
+        _need(False, "native_demo_successor_recovery_only")
+
+
 def _record(selection):
     state = (
         _SELECTIONS.get(selection)
@@ -230,6 +243,8 @@ def _record(selection):
         _server_settings_pin(state["settings"]) == state["server_settings_pin"],
         "native_demo_selector_server_database_settings_changed",
     )
+    if state.get("database_profile") is profiles.DB0059:
+        _require_recovery_only_policy_0059(state["settings"])
     _need(
         _route_artifact() == state["evidence"].route_artifact_json,
         "native_demo_route_artifact_changed",
@@ -332,6 +347,7 @@ async def select_configured_demo_identity_v2(
                         _RUNTIME_CONTROLLED,
                         _RUNTIME_HISTORY,
                         _RUNTIME_RECOVERY,
+                        _RUNTIME_RESTART_STOP_0059,
                     )
                 )
                 and not source_only_role_preflight
@@ -345,22 +361,36 @@ async def select_configured_demo_identity_v2(
         database_profile = profiles.DB0056
         if any(
             _source_use is purpose
-            for purpose in (_RUNTIME_CONTROLLED, _RUNTIME_HISTORY, _RUNTIME_RECOVERY)
+            for purpose in (
+                _RUNTIME_CONTROLLED,
+                _RUNTIME_HISTORY,
+                _RUNTIME_RECOVERY,
+                _RUNTIME_RESTART_STOP_0059,
+            )
         ):
             head = await _observe_runtime_database_head_v2(factories)
             _need(
-                head != "0059" or _source_use is _RUNTIME_RECOVERY,
+                head != "0059"
+                or _source_use
+                in (
+                    _RUNTIME_HISTORY,
+                    _RUNTIME_RECOVERY,
+                    _RUNTIME_RESTART_STOP_0059,
+                ),
                 "native_demo_successor_recovery_only",
             )
+            if _source_use is _RUNTIME_RESTART_STOP_0059:
+                _need(head == "0059", "native_demo_restart_stop_profile_refused")
             if head in ("0056", "0057", "0058", "0059"):
                 database_profile = profiles.from_head(head)
-                _source_use = (
-                    _RECOVERY_0056
-                    if _source_use is _RUNTIME_RECOVERY
-                    else _CONTROLLED_0056
-                    if _source_use is _RUNTIME_CONTROLLED
-                    else _SOURCE_ONLY_0056
-                )
+                if _source_use is not _RUNTIME_RESTART_STOP_0059:
+                    _source_use = (
+                        _RECOVERY_0056
+                        if _source_use is _RUNTIME_RECOVERY
+                        else _CONTROLLED_0056
+                        if _source_use is _RUNTIME_CONTROLLED
+                        else _SOURCE_ONLY_0056
+                    )
             else:
                 _source_use = None
                 source_only_role_preflight = True
@@ -397,6 +427,8 @@ async def select_configured_demo_identity_v2(
             and _server_settings_pin(settings) == server_pin,
             "native_demo_selector_settings_changed_before_get",
         )
+        if database_profile is profiles.DB0059:
+            _require_recovery_only_policy_0059(settings)
         prepare_demo_config_reader_v2()
         before = native_stamp()
         async with asyncio.timeout(5):
@@ -461,6 +493,8 @@ async def select_configured_demo_identity_v2(
                         if _source_use is _CONTROLLED_0056
                         else "configured_demo_recovery_data_selector_0056"
                         if _source_use is _RECOVERY_0056
+                        else "configured_demo_restart_stop_selector_0059"
+                        if _source_use is _RUNTIME_RESTART_STOP_0059
                         else "configured_demo_route_selector_v2"
                     ),
                     "route_artifact_sha256": _ROUTE_ARTIFACT_SHA,
@@ -630,6 +664,18 @@ async def _select_configured_demo_runtime_recovery_identity_v2(
         instrument_ids=instrument_ids,
         retain_read_transport=True,
         _source_use=_RUNTIME_RECOVERY,
+    )
+
+
+async def _select_configured_demo_runtime_restart_identity_0059_v1(
+    *, private_client, read_session, instrument_ids
+):
+    """Read signed identity for the DB0059 Stop only."""
+    return await select_configured_demo_identity_v2(
+        private_client=private_client,
+        read_session=read_session,
+        instrument_ids=instrument_ids,
+        _source_use=_RUNTIME_RESTART_STOP_0059,
     )
 
 

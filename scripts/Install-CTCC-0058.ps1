@@ -6,7 +6,7 @@ param(
     [string] $PackageIdentitySha256,
     [string] $Wheelhouse,
     [string] $ProfileFile,
-    [ValidateSet('analysis', 'demo', 'live', 'paper')] [string] $Tool = 'analysis',
+    [ValidateSet('analysis', 'demo', 'demo-recovery', 'live', 'paper')] [string] $Tool = 'analysis',
     [ValidateRange(1024, 65535)] [int] $Port = 8128,
     [string] $Python = 'python.exe',
     [switch] $DryRun

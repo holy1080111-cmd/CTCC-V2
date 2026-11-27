@@ -5,6 +5,7 @@ runtime Arm, API, order or real-account acceptance is created. Every actual
 public migration, role, source/issuer/intent/journal/closure trigger stays on.
 """
 
+import os
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -23,16 +24,21 @@ from sqlalchemy.pool import NullPool
 from app.core.native_role_witness_0056_v1 import (
     observe_restricted_native_roles_0056_witness_v1,
 )
+from app.database.models.demo_automation import DemoAutomationState
+from app.database.repositories import native_legacy_control_genesis_0056_v1 as genesis
 from app.database.repositories import native_postsubmit_v1 as postsubmit
 from app.database.repositories import native_protective_hold_v1 as protected
+from app.database.repositories.demo_control import DemoControlRepository
 from app.demo_automation.native_server_selectors_v2 import (
     ConfiguredNativeDemoFactoriesV2,
 )
 from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_protective_hold_schema_v58 as hold_schema
 from app.domain.source_primitives import canonical, decode, sha
+from app.trade_qualification import demo_control as control
 from app.trade_qualification import native_postsubmit_reconciliation_v1 as native
 from app.trade_qualification import native_reconciliation_facts_v1 as facts
+from scripts import native_owner_upgrade_0059_v1 as owner59
 from tests.integration.native_public_protective_0058_fixture_v1 import (
     _sessions,
     declared_public_original_oco,
@@ -518,14 +524,15 @@ async def test_actual0058_public_changed_or_incomplete_oco_remains_durably_held(
 
 
 @asynccontextmanager
-async def _marked_retrospective59(
-    monkeypatch, owner, selected, template, *, mutate=False
+async def _marked_retrospective(
+    monkeypatch, owner, selected, template, *, profile=profiles.DB0059, mutate=False
 ):
-    """Only synthetic venue ingress; all DB0059 locks, triggers and roles are real."""
+    """Only synthetic venue ingress; all locks, triggers and SQL roles are real."""
     roles = await observe_restricted_native_roles_0056_witness_v1(
-        selected, source=ROOT, profile=profiles.DB0059
+        selected, source=ROOT, profile=profile
     )
-    assert roles.observation.database_head == "0059"
+    assert roles.observation.database_head == profiles.head(profile)
+    label = f"retrospective{profiles.head(profile)[-2:]}"
     _, item, recorded, issued, source_plan, _ = await prepare_public_source(
         monkeypatch, owner, selected, template
     )
@@ -536,7 +543,7 @@ async def _marked_retrospective59(
         issued,
         source_plan,
         template,
-        protected_request_sha256=sha(b"declared retrospective59 protected entry"),
+        protected_request_sha256=sha(f"declared {label} protected entry".encode()),
         retain_uncertain=False,
     )
     observations = declared_retrospective_records(journal.target)
@@ -557,7 +564,7 @@ async def _marked_retrospective59(
         item.scope,
         selected.writer_factory,
         source_plan["origin"],
-        sha(b"declared fresh retrospective59 credential session"),
+        sha(f"declared fresh {label} credential session".encode()),
         object(),
         None,
     )
@@ -615,7 +622,7 @@ async def test_actual0059_retrospective_oco_sql_release_and_replay(
 
     owner, selected, _ = _actual59_demo_lab
     guards_before = await _guards(owner)
-    async with _marked_retrospective59(monkeypatch, owner, selected, _template) as (
+    async with _marked_retrospective(monkeypatch, owner, selected, _template) as (
         binding,
         state,
         journal,
@@ -762,7 +769,7 @@ async def test_actual0059_changed_retrospective_child_never_releases_risk(
 
     owner, selected, _ = _actual59_demo_lab
     guards_before = await _guards(owner)
-    async with _marked_retrospective59(
+    async with _marked_retrospective(
         monkeypatch, owner, selected, _template, mutate=True
     ) as (binding, state, journal, _roles):
         with pytest.raises(NativeReconciliationFactsError):
@@ -813,3 +820,165 @@ async def test_actual0059_changed_retrospective_child_never_releases_risk(
                 == 0
             )
         assert await _guards(owner) == guards_before
+
+
+async def _stop_retained_owner59_fixture(owner, selected, scope):
+    """Use a real stop, and close the already-declared synthetic owner's lease."""
+    repository = DemoControlRepository(
+        selected.writer_factory, clock=lambda: datetime.now(UTC)
+    )
+    stop = await repository.latch_stop(
+        scope, command_id=sha(b"declared owner59 retained fixture stop")
+    )
+    assert stop.state.emergency_stop is True and stop.state.arm_request_id is None
+    async with selected.writer_factory.begin() as session:
+        row = await repository._locked(session, scope)
+        stopped, head = await repository._snapshot(session, row)
+        assert (stopped, head) == (stop.state, stop.event_sha256)
+        now = datetime.now(UTC)
+        if stopped.lease_until > now:
+            # The fixture declares a synthetic owner hash rather than supplying
+            # his token. Write the genuine release event with the held SQL owner.
+            command_id = sha(b"declared owner59 retained fixture release")
+            released = control.advance(
+                stopped,
+                owner_sha256=stopped.owner_sha256,
+                owner_epoch=stopped.owner_epoch,
+                expected_revision=stopped.revision,
+                action="release",
+                command_id=command_id,
+                now=now,
+            )
+            await repository._store(
+                session,
+                row,
+                released,
+                command_id=command_id,
+                action="release",
+                previous_sha256=head,
+            )
+    verified = await repository.read(scope)
+    assert verified.state.emergency_stop is True
+    assert verified.state.arm_request_id is None
+    assert verified.state.lease_until <= verified.observed_at
+    factory = async_sessionmaker(owner, autoflush=False, expire_on_commit=False)
+    async with factory.begin() as session:
+        session.add(
+            DemoAutomationState(
+                **genesis._stopped_values(
+                    verified.state.updated_at, verified.event_sha256
+                )
+            )
+        )
+
+
+async def test_actual0058_owner59_migration_preserves_retained_demo_uncertainty(
+    monkeypatch, _actual58_demo_lab, _template
+):
+    """Run real owner rehearsal/commit/readback over held DATA in a TLS lab.
+
+    Venue observations and the original owner are declared synthetic. This
+    calls the actual locked SQL core, not the owner CLI archive/credential path.
+    """
+    owner, selected, names = _actual58_demo_lab
+    async with _marked_retrospective(
+        monkeypatch, owner, selected, _template, profile=profiles.DB0058
+    ) as (binding, _, journal, _):
+        held = await postsubmit.record_native_retrospective_oco_data_v1(binding)
+        assert held.risk_hold_retained is True and held.execution_authority is False
+        scope = control.ControlScope("demo", journal.target.request.scope.account_id)
+    await _stop_retained_owner59_fixture(owner, selected, scope)
+
+    async with owner.connect() as connection, connection.begin():
+        for sql in owner59.owner_tools.old._READBACK_SETTINGS:
+            await connection.exec_driver_sql(sql)
+        actual = tuple((await connection.execute(owner59.route._PROFILE_SQL)).one())
+        role_oids = tuple(
+            [
+                await connection.scalar(
+                    text(
+                        "SELECT oid::bigint FROM pg_catalog.pg_roles WHERE rolname=:name"
+                    ),
+                    {"name": name},
+                )
+                for name in names
+            ]
+        )
+    pins = owner59.OwnerProfileUpgrade0059PinsV1(
+        "a" * 40,
+        "b" * 40,
+        "c" * 64,
+        owner59.route.OwnerRoutePinsV1(
+            sha((ROOT / "MANIFEST.sha256").read_bytes()),
+            os.environ["CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_SHA256"],
+            sha(actual[11].encode("ascii")),
+            owner.url.host,
+            owner.url.port or 5432,
+            actual[2],
+            actual[0],
+            actual[5],
+            actual[4],
+            "0058",
+        ),
+        names,
+        role_oids,
+    )
+    before_identity, incarnation = await owner59._role_observation(
+        selected, owner, pins
+    )
+    before = await owner59._readonly_inventory(owner, pins)
+    assert before["retained_marked_demo_uncertain_count"] == 1
+    try:
+        final = await owner59._commit_once(owner, pins, owner59._script(), before)
+    except owner59.OwnerProfileUpgrade0059Refused as error:
+        pytest.fail("owner59_retained_fixture_refusal:" + error.stage)
+    after_pins = replace(
+        pins,
+        route=replace(pins.route, database_head="0059"),
+        installed_catalog_sha256=owner59._installed_pin(final),
+    )
+    after_identity, after_incarnation = await owner59._role_observation(
+        selected, owner, after_pins
+    )
+    assert after_incarnation == incarnation
+    assert before_identity.role_oids == after_identity.role_oids == role_oids
+    assert (
+        after_identity.execution_authority is after_identity.startup_admission is False
+    )
+    observed = await owner59._readonly_inventory(owner, after_pins)
+    assert observed == final and observed["retained_marked_demo_uncertain_count"] == 1
+    owner59._preserved(before, observed)
+
+    async with owner.connect() as connection, connection.begin():
+        assert (
+            await connection.scalar(
+                text("SELECT version_num FROM public.alembic_version")
+            )
+            == "0059"
+        )
+        acl = tuple(
+            (
+                await connection.execute(
+                    text("""SELECT a.grantee::bigint,a.grantor::bigint,a.privilege_type,a.is_grantable
+FROM pg_catalog.pg_proc f CROSS JOIN LATERAL pg_catalog.aclexplode(f.proacl) a
+WHERE f.oid=pg_catalog.to_regprocedure(:target) AND a.grantee<>f.proowner"""),
+                    {"target": f"public.{owner59._PREDICATE_TARGET}"},
+                )
+            ).all()
+        )
+        assert acl == ((role_oids[0], actual[4], "EXECUTE", False),)
+        retained = (
+            await connection.execute(
+                text("""SELECT r.state,r.state_revision,o.outcome_id,o.capture_json::jsonb->>'version'
+FROM public.qualification_reservations r
+JOIN public.qualification_submission_outcomes o ON o.reservation_id=r.reservation_id
+WHERE r.reservation_id=:rid ORDER BY o.sequence DESC LIMIT 1"""),
+                {"rid": held.reservation_id},
+            )
+        ).one()
+        assert tuple(retained) == (
+            "uncertain",
+            3,
+            held.outcome_id,
+            "ctcc.native_retrospective_oco_terminal_journal_data.v1",
+        )

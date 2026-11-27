@@ -64,7 +64,7 @@ def require_manual_demo_settings_0056_v1(settings):
 
 
 async def start_manual_demo_0056_v1(settings, session_factory, automation):
-    """Pin DB0056, stop the signed account, run actual recovery and read back.
+    """Pin the installed profile, stop the signed account and replay recovery.
 
     The old monitor's trust descriptor is never accepted as execution authority.
     Missing source, account or role proof refuses before accepting HTTP actions.
@@ -86,7 +86,10 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
         selected = selectors.select_configured_native_demo_factories_v2()
         _need(selected.writer_factory is session_factory)
         actual_head = await selectors._observe_runtime_database_head_v2(selected)
-        _need(actual_head in ("0056", "0057", "0058"))
+        _need(actual_head in ("0056", "0057", "0058", "0059"))
+        recovery_only = actual_head == "0059"
+        if recovery_only:
+            require_manual_demo_recovery_only_settings_0059_v1(settings)
         profile = profiles.from_head(actual_head)
         first = await roles56.observe_restricted_native_roles_0056_witness_v1(
             selected, source=_SOURCE, **profiles.arguments(profile)
@@ -99,9 +102,12 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
         before = await original.inspect_existing_control(session_factory)
         symbols = settings.okx_demo_scan_symbol_list
         _need(type(symbols) is list and bool(symbols))
-        stopped = await account_stop.recover_configured_account_restart_0056_v1(
-            symbols[0], reconcile_only=False
+        stop_account = (
+            account_stop.recover_configured_account_restart_0059_v1
+            if recovery_only
+            else account_stop.recover_configured_account_restart_0056_v1
         )
+        stopped = await stop_account(symbols[0], reconcile_only=False)
         _need(
             type(stopped) is account_stop.NativeAccountRestartRecovery0056V1
             and stopped.database_head == actual_head
@@ -110,6 +116,16 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
         )
         _need(await original.inspect_existing_control(session_factory) == before)
         _need(automation.repository is not None)
+        if recovery_only and not before.restart_latch_required:
+            await automation.emergency_stop()
+            latched = await original.inspect_existing_control(session_factory)
+            _need(
+                latched
+                == original.ExistingControl(
+                    before.revision + 1, False, True, True, True
+                )
+            )
+            before = latched
         # Use the genuine recovery method. It persists the restart latch and
         # revision, loads retained history, and never restores an Arm.
         await automation.recover(
@@ -118,6 +134,13 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
         after = await automation.repository.load_state()
         status = await automation.status()
         original._check_recovery(before, after, status)
+        if recovery_only:
+            _need(
+                await original.inspect_existing_control(session_factory)
+                == original.ExistingControl(
+                    before.revision + 1, False, True, True, True
+                )
+            )
         second = await roles56.observe_restricted_native_roles_0056_witness_v1(
             selected, source=_SOURCE, **profiles.arguments(profile)
         )
@@ -127,7 +150,10 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
             and native._v3_data_pin(settings.__dict__) == settings_pin
             and source56._source_manifest_sha256(_SOURCE) == source_sha
         )
-        require_manual_demo_settings_0056_v1(settings)
+        if recovery_only:
+            require_manual_demo_recovery_only_settings_0059_v1(settings)
+        else:
+            require_manual_demo_settings_0056_v1(settings)
         return actual_head
     except asyncio.CancelledError:
         failed = True
@@ -148,3 +174,11 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
                     raise NativeManualDemoStartup0056Error(
                         "native_manual_demo_0056_startup_refused"
                     ) from None
+
+
+def require_manual_demo_recovery_only_settings_0059_v1(settings):
+    """Require the manual profile with every optional action and worker disabled."""
+    require_manual_demo_settings_0056_v1(settings)
+    _need(
+        all(getattr(settings, name, None) is False for name in original._MUST_BE_FALSE)
+    )

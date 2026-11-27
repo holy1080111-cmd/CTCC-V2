@@ -52,7 +52,7 @@ _ENV_NAMES = frozenset(
 class BrowserNotOpened(ValueError):
     def __init__(self, mode, port, owner=None):
         _need(
-            mode in ("analysis", "demo", "live")
+            mode in ("analysis", "demo", "demo-recovery", "live")
             and type(port) is int
             and 1024 <= port <= 65535
         )

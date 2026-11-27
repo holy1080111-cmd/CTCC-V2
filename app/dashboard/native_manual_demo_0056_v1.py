@@ -8,7 +8,7 @@ import re
 from decimal import Decimal
 from typing import get_args
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from app.config.settings import get_settings
@@ -62,16 +62,16 @@ _SCRIPT = r"""
   let statusRevision = 0;
   let journalPending = null;
   const journalBlocked = () => journalPending === 'unknown' || journalPending > 0;
-  const positive = ['clearStop', 'initializeCounter', 'configureLeverage', 'armExecute', 'entryHold'];
+  const positive = config.recovery_only ? [] : ['clearStop', 'initializeCounter', 'configureLeverage', 'armExecute', 'entryHold'];
   const token = () => el('token').value.trim();
   const exact = (id, phrase) => el(id).value === phrase;
   const ready = () => status && status.recovered === true && status.armed === false;
   function update() {
     const auth = token().length >= 32;
     for (const id of positive) el(id).disabled = !auth || !ready() || busy || safetyBusy || uncertain || protectedReservation !== null || journalBlocked();
-    el('armExecute').disabled = el('armExecute').disabled || !config.execution_enabled || status.emergency_stop !== false || status.locked !== false;
-    el('configureLeverage').disabled = el('configureLeverage').disabled || !config.execution_enabled || status.emergency_stop !== false || status.locked !== false;
-    el('entryHold').disabled = el('entryHold').disabled || !config.execution_enabled || status.emergency_stop !== false || status.locked !== false;
+    if (!config.recovery_only) {
+      for (const id of ['armExecute', 'configureLeverage', 'entryHold']) el(id).disabled = el(id).disabled || !config.execution_enabled || status.emergency_stop !== false || status.locked !== false;
+    }
     el('reconcile').disabled = !auth || busy || !/^[a-f0-9]{64}$/.test(el('reservation').value);
     el('stop').disabled = !auth || safetyBusy;
     el('emergencyStop').disabled = !auth || safetyBusy;
@@ -93,6 +93,7 @@ _SCRIPT = r"""
   function latch() { uncertain = true; update(); }
   function checkedStatus(value) {
     if (!value || ['recovered', 'armed', 'emergency_stop', 'locked'].some(key => typeof value[key] !== 'boolean')) throw Error('回覆格式不完整，狀態維持未知。');
+    if (config.recovery_only && (!value.recovered || value.armed || !value.emergency_stop || !value.locked)) throw Error('無法確認啟動恢復與緊急停止狀態。');
     return value;
   }
   function renderStatus(value) {
@@ -103,7 +104,7 @@ _SCRIPT = r"""
       ['stopState','emergency_stop','已停止','未觸發'],
       ['lockState','locked','已鎖定','未鎖定']
     ]) el(id).textContent = status[key] ? yes : no;
-    el('statusMessage').textContent = '已讀取本機狀態；每次執行仍需完整來源、風控與保護驗證。';
+    el('statusMessage').textContent = config.recovery_only ? '目前處於對帳模式。啟動恢復後維持緊急停止。' : '已讀取本機狀態；每次執行仍需完整來源、風控與保護驗證。';
     show('statusDetail', value);
     update();
   }
@@ -139,7 +140,8 @@ _SCRIPT = r"""
   }
   function renderJournal(value) {
     const states = {reserved:'已預留，尚待核對',consumed:'已建立送出意圖',uncertain:'持倉或結果待核對',reconciled_flat:'本機已完成平倉對帳'};
-    if (!value || value.schema_version !== 'ctcc.native_journal_readout.v1' || !['0056','0057','0058'].includes(value.database_head) || !/^[a-f0-9]{64}$/.test(value.account_binding_sha256) || value.execution_authority !== false || value.order_retry_authority !== false || value.account_complete !== false || !Array.isArray(value.entries) || !Number.isInteger(value.limit) || value.limit < 1 || value.limit > 100 || ![value.total_native,value.unresolved_native,value.unresolved_other].every(n => Number.isSafeInteger(n) && n >= 0) || value.unresolved_native > value.total_native || value.entries.length !== Math.min(value.limit,value.total_native) || value.truncated !== (value.total_native > value.limit)) throw Error('本機紀錄回覆不完整，待處理狀態維持未知。');
+    const expectedHeads = config.recovery_only ? ['0059'] : ['0056','0057','0058'];
+    if (!value || value.schema_version !== 'ctcc.native_journal_readout.v1' || !expectedHeads.includes(value.database_head) || !/^[a-f0-9]{64}$/.test(value.account_binding_sha256) || value.execution_authority !== false || value.order_retry_authority !== false || value.account_complete !== false || !Array.isArray(value.entries) || !Number.isInteger(value.limit) || value.limit < 1 || value.limit > 100 || ![value.total_native,value.unresolved_native,value.unresolved_other].every(n => Number.isSafeInteger(n) && n >= 0) || value.unresolved_native > value.total_native || value.entries.length !== Math.min(value.limit,value.total_native) || value.truncated !== (value.total_native > value.limit)) throw Error('本機紀錄回覆不完整，待處理狀態維持未知。');
     const seen = new Set();
     const options = [];
     const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = '請選擇要對帳的交易'; options.push(placeholder);
@@ -200,7 +202,7 @@ _SCRIPT = r"""
     throw Error('伺服器回覆與操作不符，結果不確定；請對帳。');
   }
   async function action(name, makeBody) {
-    if (busy || (uncertain && name !== 'reconcile')) return;
+    if (busy || ((uncertain || config.recovery_only) && name !== 'reconcile')) return;
     if (name !== 'reconcile' && (safetyBusy || protectedReservation !== null || journalBlocked() || !ready() || (['arm-execute','entry-hold','configure-leverage'].includes(name) && (!config.execution_enabled || status.emergency_stop !== false || status.locked !== false)))) {
       el('resultMessage').textContent = '請先重新讀取已恢復且未 Arm 的狀態，並完成必要設定。'; return;
     }
@@ -214,7 +216,11 @@ _SCRIPT = r"""
       const value = await request('/api/demo-automation/native/' + name, 'POST', body);
       show('result', value);
       accepted(name, value, body);
-      el('resultMessage').textContent = protectedReservation !== null ? '已保留原 TP／SL 保護持倉，進場權限已撤銷。請追蹤原預留 ID ' + protectedReservation + '；不會自動平倉或加單。' : name === 'reconcile' ? '已取得對帳回覆。此頁不會據此自動解除不確定鎖定或重送。' : '已收到伺服器確認回覆。繼續操作前請重新讀取狀態。';
+      if (config.recovery_only && name === 'reconcile') {
+        el('resultMessage').textContent = value.risk_hold_retained ? '對帳完成，這筆交易的風險額度仍保留。' : '已核對平倉，這筆交易的風險額度已解除。緊急停止仍有效。';
+      } else {
+        el('resultMessage').textContent = protectedReservation !== null ? '已保留原 TP／SL 保護持倉，進場權限已撤銷。請追蹤原預留 ID ' + protectedReservation + '；不會自動平倉或加單。' : name === 'reconcile' ? '已取得對帳回覆。此頁不會據此自動解除不確定鎖定或重送。' : '已收到伺服器確認回覆。繼續操作前請重新讀取狀態。';
+      }
       if (!changesExposure) forgetStatus();
     } catch (error) { el('resultMessage').textContent = error.message; }
     finally {
@@ -284,22 +290,24 @@ _SCRIPT = r"""
   });
   el('stop').addEventListener('click',() => safety(false));
   el('emergencyStop').addEventListener('click',() => safety(true));
-  el('clearStop').addEventListener('click',() => action('clear-stop',() => ({confirmation:clearPhrase('clearPhrase',config.phrases.clear)})));
-  el('initializeCounter').addEventListener('click',() => action('initialize-policy-counter',() => ({confirmation:clearPhrase('counterPhrase',config.phrases.counter)})));
-  el('configureLeverage').addEventListener('click',() => action('configure-leverage',() => {
-    const order = baseOrder();
-    return {instrument_id:order.instrument_id,strategy:order.strategy,contracts:order.contracts,leverage_ceiling:order.leverage,confirmation:clearPhrase('leveragePhrase',config.phrases.leverage)};
-  }));
-  el('armExecute').addEventListener('click',() => action('arm-execute',() => {
-    const order = baseOrder();
-    if (!exact('armPhrase',config.phrases.arm) || !exact('executePhrase',config.phrases.execute)) throw Error('請完整輸入兩項 Arm 與執行確認文字。');
-    return {...order,arm_confirmation:clearPhrase('armPhrase',config.phrases.arm),execute_confirmation:clearPhrase('executePhrase',config.phrases.execute)};
-  }));
-  el('entryHold').addEventListener('click',() => action('entry-hold',() => {
-    const order = baseOrder();
-    if (!exact('armPhrase',config.phrases.arm) || !exact('executePhrase',config.phrases.execute) || !exact('holdPhrase',config.phrases.hold)) throw Error('請完整輸入 Arm、執行與保留原 TP／SL 三項確認文字。');
-    return {...order,arm_confirmation:clearPhrase('armPhrase',config.phrases.arm),execute_confirmation:clearPhrase('executePhrase',config.phrases.execute),hold_confirmation:clearPhrase('holdPhrase',config.phrases.hold)};
-  }));
+  if (!config.recovery_only) {
+    el('clearStop').addEventListener('click',() => action('clear-stop',() => ({confirmation:clearPhrase('clearPhrase',config.phrases.clear)})));
+    el('initializeCounter').addEventListener('click',() => action('initialize-policy-counter',() => ({confirmation:clearPhrase('counterPhrase',config.phrases.counter)})));
+    el('configureLeverage').addEventListener('click',() => action('configure-leverage',() => {
+      const order = baseOrder();
+      return {instrument_id:order.instrument_id,strategy:order.strategy,contracts:order.contracts,leverage_ceiling:order.leverage,confirmation:clearPhrase('leveragePhrase',config.phrases.leverage)};
+    }));
+    el('armExecute').addEventListener('click',() => action('arm-execute',() => {
+      const order = baseOrder();
+      if (!exact('armPhrase',config.phrases.arm) || !exact('executePhrase',config.phrases.execute)) throw Error('請完整輸入兩項 Arm 與執行確認文字。');
+      return {...order,arm_confirmation:clearPhrase('armPhrase',config.phrases.arm),execute_confirmation:clearPhrase('executePhrase',config.phrases.execute)};
+    }));
+    el('entryHold').addEventListener('click',() => action('entry-hold',() => {
+      const order = baseOrder();
+      if (!exact('armPhrase',config.phrases.arm) || !exact('executePhrase',config.phrases.execute) || !exact('holdPhrase',config.phrases.hold)) throw Error('請完整輸入 Arm、執行與保留原 TP／SL 三項確認文字。');
+      return {...order,arm_confirmation:clearPhrase('armPhrase',config.phrases.arm),execute_confirmation:clearPhrase('executePhrase',config.phrases.execute),hold_confirmation:clearPhrase('holdPhrase',config.phrases.hold)};
+    }));
+  }
   el('reconcile').addEventListener('click',() => action('reconcile',() => {
     if (!/^[a-f0-9]{64}$/.test(el('reservation').value)) throw Error('請輸入完整 64 字元預留 ID。');
     return {reservation_id:el('reservation').value};
@@ -361,36 +369,52 @@ def _phrase(label, field, phrase):
     return f'<label>{html.escape(label)}<code>{html.escape(phrase)}</code><input id="{field}" class="phrase" autocomplete="off" spellcheck="false" aria-label="{html.escape(label)}確認文字" placeholder="請完整輸入上方文字"></label>'
 
 
-def render_manual_demo_dashboard_0056_v1(settings):
-    config = _configuration(settings)
+def render_manual_demo_dashboard_0056_v1(settings, *, recovery_only=False):
+    if type(recovery_only) is not bool:
+        raise ValueError("native_manual_dashboard_profile_invalid")
+    if recovery_only:
+        config = {
+            "recovery_only": True,
+            "phrases": {"emergency": EMERGENCY_STOP_PHRASE},
+        }
+        title = "Demo 對帳"
+        description = "查找預留交易、核對成交與保護，並保留啟動時的緊急停止。"
+        initialization = ""
+        entry_controls = '<p id="progress" class="note" role="status">等待手動操作</p>'
+    else:
+        config = _configuration(settings)
+        title = "Demo 手動控制"
+        description = "讀取狀態、完成恢復，再手動執行一次。所有交易仍須通過完整驗證。"
+        symbols = "".join(
+            f'<option value="{html.escape(s)}">{html.escape(s)}</option>'
+            for s in config["symbols"]
+        )
+        strategies = "".join(
+            f'<option value="{name}">{label}</option>'
+            for name, label in zip(config["strategies"], _STRATEGY_LABELS, strict=True)
+        )
+        leverage = "".join(
+            f'<option value="{value}"{" disabled" if value > config["max_leverage"] else ""}>{value}x{"（超過設定上限）" if value > config["max_leverage"] else ""}</option>'
+            for value in _LEVERAGE
+        )
+        mode_note = (
+            "每次僅執行一個完整驗證流程；槓桿為上限，實際風險由伺服器重新計算。"
+            if config["execution_enabled"]
+            else "目前設定未開啟完整交易開關，僅可讀取狀態、停止與執行恢復程序。"
+        )
+        initialization = f"""<section class="card"><h2><span class="step">02</span>恢復與初始化</h2><p class="note">首次使用先初始化風控計數器，再核對並清除停止；已初始化者請保留原紀錄，不需重做。清除停止不會自動 Arm。</p>{_phrase("初始化風控計數器", "counterPhrase", COUNTER_CONFIRMATION_V1)}<button id="initializeCounter" disabled>初始化一次</button><div class="separator"></div>{_phrase("清除停止", "clearPhrase", CLEAR_CONFIRMATION_V2)}<button id="clearStop" disabled>核對並清除停止</button></section>"""
+        entry_controls = f"""<section class="card wide"><h2><span class="step">03</span>商品與風險設定</h2><p class="note">{mode_note} 本機設定的槓桿上限：{config["max_leverage"]}x，合約張數上限：{config["max_contracts"]}。</p><div class="fields"><label>永續合約<select id="instrument">{symbols}</select></label><label>進場策略<select id="strategy">{strategies}</select></label><label>合約張數<input id="contracts" inputmode="decimal" autocomplete="off" placeholder="依商品合約規格填入，例：1"></label><label>槓桿上限<select id="leverage">{leverage}</select></label></div>{_phrase("空倉時設定槓桿", "leveragePhrase", CONFIGURE_LEVERAGE_CONFIRMATION_V1)}<button id="configureLeverage" disabled>核對空倉並設定槓桿</button></section>
+<section class="card"><h2><span class="step">04</span>正常 Demo 開倉</h2><p class="note">通過完整驗證並成交後，保留原 TP／SL 的交易所保護，等待原保護出場。每次只授權一次進場，成交後撤銷進場權限；不會改價、加單或自動重送。</p>{_phrase("本次 Arm", "armPhrase", ARM_PHRASE)}{_phrase("本次執行", "executePhrase", EXECUTE_PHRASE)}{_phrase("保留原 TP／SL", "holdPhrase", PROTECTED_ENTRY_CONFIRMATION_V1)}<button id="entryHold" disabled>驗證開倉並保留原保護</button><details><summary>工程進出場驗收</summary><p class="note">此流程在成交並核對保護後，立即嘗試受控平倉，用於進出場驗收。</p><button id="armExecute" class="secondary" disabled>進出場驗收：成交後立即受控平倉</button></details><p id="progress" class="note" role="status">等待手動操作</p></section>"""
     script = _SCRIPT.replace(
         "__CONFIG__", json.dumps(config, ensure_ascii=True, separators=(",", ":"))
     )
-    symbols = "".join(
-        f'<option value="{html.escape(s)}">{html.escape(s)}</option>'
-        for s in config["symbols"]
-    )
-    strategies = "".join(
-        f'<option value="{name}">{label}</option>'
-        for name, label in zip(config["strategies"], _STRATEGY_LABELS, strict=True)
-    )
-    leverage = "".join(
-        f'<option value="{value}"{" disabled" if value > config["max_leverage"] else ""}>{value}x{"（超過設定上限）" if value > config["max_leverage"] else ""}</option>'
-        for value in _LEVERAGE
-    )
-    mode_note = (
-        "每次僅執行一個完整驗證流程；槓桿為上限，實際風險由伺服器重新計算。"
-        if config["execution_enabled"]
-        else "目前設定未開啟完整交易開關，僅可讀取狀態、停止與執行恢復程序。"
-    )
-    body = f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CTCC · Demo 手動控制</title><style>{_STYLE}</style></head><body><main>
-<header><div><div class="eyebrow">CTCC V2 · LOCAL CONTROL</div><h1>Demo 手動控制</h1><p class="muted">讀取狀態、完成恢復，再手動執行一次。所有交易仍須通過完整驗證。</p></div><span class="pill">OKX 模擬交易</span></header>
+    body = f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CTCC · {title}</title><style>{_STYLE}</style></head><body><main>
+<header><div><div class="eyebrow">CTCC V2 · LOCAL CONTROL</div><h1>{title}</h1><p class="muted">{description}</p></div><span class="pill">OKX 模擬交易</span></header>
 <section class="card"><h2><span class="step">01</span>連線與目前狀態</h2><label>本機 CTCC 操作權杖<input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="輸入本機私人設定中的操作權杖"></label><div class="row"><button id="refresh" disabled>讀取狀態</button><button id="history" class="secondary" disabled>舊流程紀錄</button><button id="forget" class="secondary">清除權杖</button><small>只保留於本頁記憶體，關閉或重新載入後需重輸。</small></div><div class="status-grid"><div><span>啟動恢復</span><strong id="recoveredState">未知</strong></div><div><span>Arm</span><strong id="armState">未知</strong></div><div><span>緊急停止</span><strong id="stopState">未知</strong></div><div><span>鎖定狀態</span><strong id="lockState">未知</strong></div></div><p id="statusMessage" class="note" role="status">尚未讀取狀態。</p><details><summary>查看本機狀態回覆</summary><pre id="statusDetail"></pre></details></section>
 <div id="uncertain" class="warning" hidden role="alert">操作結果不確定：此頁已鎖定新增曝險。請保留紀錄，使用預留 ID 對帳；請勿重送。對帳回覆不會自動解除此鎖定。</div>
-<div class="grid"><section class="card"><h2><span class="step">02</span>恢復與初始化</h2><p class="note">首次使用先初始化風控計數器，再核對並清除停止；已初始化者請保留原紀錄，不需重做。清除停止不會自動 Arm。</p>{_phrase("初始化風控計數器", "counterPhrase", COUNTER_CONFIRMATION_V1)}<button id="initializeCounter" disabled>初始化一次</button><div class="separator"></div>{_phrase("清除停止", "clearPhrase", CLEAR_CONFIRMATION_V2)}<button id="clearStop" disabled>核對並清除停止</button></section>
+<div class="grid">{initialization}
 <section class="card safety"><h2>安全控制</h2><p class="note">長時間執行中仍可操作。停止不會靜默平倉或取消既有保護。</p><button id="stop" class="secondary" disabled>停止並撤銷本機 Arm</button><div class="separator"></div>{_phrase("緊急停止", "emergencyPhrase", EMERGENCY_STOP_PHRASE)}<button id="emergencyStop" class="danger" disabled>緊急停止</button><p id="safetyMessage" class="note" role="status"></p><details><summary>查看停止回覆</summary><pre id="safetyResult"></pre></details></section>
-<section class="card wide"><h2><span class="step">03</span>商品與風險設定</h2><p class="note">{mode_note} 本機設定的槓桿上限：{config["max_leverage"]}x，合約張數上限：{config["max_contracts"]}。</p><div class="fields"><label>永續合約<select id="instrument">{symbols}</select></label><label>進場策略<select id="strategy">{strategies}</select></label><label>合約張數<input id="contracts" inputmode="decimal" autocomplete="off" placeholder="依商品合約規格填入，例：1"></label><label>槓桿上限<select id="leverage">{leverage}</select></label></div>{_phrase("空倉時設定槓桿", "leveragePhrase", CONFIGURE_LEVERAGE_CONFIRMATION_V1)}<button id="configureLeverage" disabled>核對空倉並設定槓桿</button></section>
-<section class="card"><h2><span class="step">04</span>正常 Demo 開倉</h2><p class="note">通過完整驗證並成交後，保留原 TP／SL 的交易所保護，等待原保護出場。每次只授權一次進場，成交後撤銷進場權限；不會改價、加單或自動重送。</p>{_phrase("本次 Arm", "armPhrase", ARM_PHRASE)}{_phrase("本次執行", "executePhrase", EXECUTE_PHRASE)}{_phrase("保留原 TP／SL", "holdPhrase", PROTECTED_ENTRY_CONFIRMATION_V1)}<button id="entryHold" disabled>驗證開倉並保留原保護</button><details><summary>工程進出場驗收</summary><p class="note">此流程在成交並核對保護後，立即嘗試受控平倉，用於進出場驗收。</p><button id="armExecute" class="secondary" disabled>進出場驗收：成交後立即受控平倉</button></details><p id="progress" class="note" role="status">等待手動操作</p></section>
+{entry_controls}
 <section class="card"><h2>未決結果對帳</h2><p class="note">送出後斷線或重新啟動，可先從本機找回交易，再讀取交易所核對。查詢與對帳不會重新送單。</p><button id="loadJournal" class="secondary" disabled>查找本機交易紀錄</button><p id="journalMessage" class="note" role="status">尚未讀取本機紀錄，待處理數量未知。</p><label>選取交易<select id="journalSelection" disabled><option value="">請先查找本機交易紀錄</option></select></label><label>預留 ID<input id="reservation" class="phrase" autocomplete="off" spellcheck="false" maxlength="64" placeholder="請從原操作紀錄複製完整 64 字元 ID"></label><button id="reconcile" disabled>對帳此預留紀錄</button><p class="note">若查詢失敗，請保持停止；不可將無法讀取當成沒有持倉或未曾送出。</p></section>
 <section class="card wide"><h2>操作結果</h2><p id="resultMessage" role="status">尚未送出操作。</p><pre id="result" aria-label="操作回覆"></pre></section></div></main><script>{script}</script></body></html>"""
     digest = lambda text: base64.b64encode(
@@ -411,9 +435,12 @@ def render_manual_demo_dashboard_0056_v1(settings):
     )
 
 
-async def manual_demo_dashboard_0056_v1():
+async def manual_demo_dashboard_0056_v1(request: Request):
     try:
-        return render_manual_demo_dashboard_0056_v1(get_settings())
+        return render_manual_demo_dashboard_0056_v1(
+            get_settings(),
+            recovery_only=request.app.state.native_manual_demo_database_head == "0059",
+        )
     except Exception:  # noqa: BLE001 -- no configured setting or secret may enter an error page.
         raise HTTPException(
             status_code=503, detail="native_manual_dashboard_configuration_unavailable"

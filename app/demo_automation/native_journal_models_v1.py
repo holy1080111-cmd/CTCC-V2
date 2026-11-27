@@ -43,7 +43,7 @@ class NativeJournalReadoutV1(BaseModel):
         "ctcc.native_journal_readout.v1"
     )
     account_binding_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    database_head: Literal["0056", "0057", "0058"]
+    database_head: Literal["0056", "0057", "0058", "0059"]
     observed_at: datetime
     limit: int = Field(ge=1, le=100)
     total_native: int = Field(ge=0)

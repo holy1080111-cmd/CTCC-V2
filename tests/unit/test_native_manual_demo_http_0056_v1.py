@@ -19,7 +19,7 @@ from app.domain.demo_automation import ARM_PHRASE, EXECUTE_PHRASE
 TOKEN = "synthetic-local-manual-demo-0056-only-000000"
 
 
-def app(monkeypatch, *, ready=True):
+def app(monkeypatch, *, ready=True, head="0056"):
     config = SimpleNamespace(
         app_name="test",
         app_version="test",
@@ -37,7 +37,7 @@ def app(monkeypatch, *, ready=True):
     monkeypatch.setattr(security, "get_settings", lambda: config)
     instance = main._build_app()
     instance.state.native_manual_demo_recovery_confirmed = ready
-    instance.state.native_manual_demo_database_head = "0056" if ready else None
+    instance.state.native_manual_demo_database_head = head if ready else None
     return instance
 
 
@@ -201,3 +201,85 @@ async def test_manual_lifespan_never_launches_background_ws_or_workers(monkeypat
     dispose.assert_awaited_once()
     background_ws.assert_not_awaited()
     outbox.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_actual59_manual_http_is_authenticated_recovery_only(monkeypatch):
+    """ASGI only: synthetic handler cannot attest a DB or an exchange account."""
+    instance = app(monkeypatch, head="0059")
+    recovery = AsyncMock(
+        return_value={
+            "invocation_id": "synthetic-recovery-only",
+            "reservation_id": "a" * 64,
+            "status": "reconciliation_data",
+            "classification": "synthetic-unknown-retained",
+            "outcome_id": "b" * 64,
+            "receipt_sha256": "c" * 64,
+            "risk_hold_retained": True,
+            "historical_transport_custody_unproven": True,
+            "execution_complete": False,
+            "execution_authority": False,
+            "order_retry_authority": False,
+        }
+    )
+    action = AsyncMock()
+    monkeypatch.setattr(
+        demo.safe_demo_automation, "reconcile_native_owned_v1", recovery
+    )
+    monkeypatch.setattr(demo.safe_demo_automation, "perform_native_action_v2", action)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=instance), base_url="http://test"
+    ) as client:
+        readiness = await client.get("/readiness")
+        assert readiness.status_code == 200
+        assert readiness.json() == {
+            "status": "MANUAL_DEMO_RECOVERY_READY",
+            "database_head": "0059",
+            "startup_recovery_confirmed": True,
+            "execution_authority": False,
+            "recovery_only": True,
+        }
+        dashboard = await client.get("/")
+        assert dashboard.status_code == 200
+        assert "<h1>Demo 對帳</h1>" in dashboard.text
+        for forbidden_id in (
+            "armExecute",
+            "entryHold",
+            "configureLeverage",
+            "clearStop",
+            "initializeCounter",
+        ):
+            assert f'id="{forbidden_id}"' not in dashboard.text
+        assert (
+            await client.post("/api/demo-automation/native/reconcile", json={})
+        ).status_code == 401
+        result = await client.post(
+            "/api/demo-automation/native/reconcile",
+            headers={"X-CTCC-Token": TOKEN},
+            json={"reservation_id": "a" * 64},
+        )
+        assert result.status_code == 200
+        assert result.json()["risk_hold_retained"] is True
+        assert result.json()["execution_authority"] is False
+        for path, method in manual._ROUTES.items():
+            if method == "POST" and path not in {
+                "/api/demo-automation/stop",
+                "/api/demo-automation/emergency-stop",
+                "/api/demo-automation/native/reconcile",
+            }:
+                denied = await client.post(
+                    path, headers={"X-CTCC-Token": TOKEN}, json={}
+                )
+                assert denied.status_code == 409, path
+                assert denied.json()["detail"] == "native_manual_demo_recovery_only"
+        for path in (
+            "/api/demo-automation/start",
+            "/api/demo-automation/run-once",
+            "/api/demo-automation/clear-emergency-stop",
+            "/api/okx-demo/reconcile",
+        ):
+            assert (await client.post(path)).status_code == 404
+    recovery.assert_awaited_once()
+    assert recovery.await_args.kwargs == {"operator_token": TOKEN}
+    assert recovery.await_args.args[0].reservation_id == "a" * 64
+    action.assert_not_awaited()
