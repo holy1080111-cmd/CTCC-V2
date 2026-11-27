@@ -419,7 +419,9 @@ _ASSESSMENT = r"""
        OR jsonb_typeof(evidence_ratio->'numerator') IS DISTINCT FROM 'string'
        OR jsonb_typeof(evidence_ratio->'denominator') IS DISTINCT FROM 'string' THEN RETURN false; END IF;
     numerator := evidence_ratio->>'numerator'; denominator := evidence_ratio->>'denominator';
-    IF numerator !~ '^(0|-?[1-9][0-9]{0,299})$' OR denominator !~ '^[1-9][0-9]{0,299}$' THEN RETURN false; END IF;
+    IF length(ltrim(numerator,'-'))>300 OR length(denominator)>300
+       OR numerator !~ '^(0|-?[1-9][0-9]*)$' OR denominator !~ '^[1-9][0-9]*$'
+       THEN RETURN false; END IF;
     n := numerator::numeric; den := denominator::numeric;
     value_number := CASE key_name
       WHEN 'contracts' THEN size
