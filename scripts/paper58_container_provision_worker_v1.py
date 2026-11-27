@@ -213,6 +213,26 @@ def _bound_input(path, pattern):
         return raw.decode("ascii")
 
 
+def _confirm_profile(manifest_sha256):
+    from scripts.run_paper58_container_v1 import (
+        _PROFILE,
+        _profile,
+        _read_inputs,
+        _verified_app,
+    )
+
+    _require_mount(PROFILE_VOLUME, read_only=True)
+    with _directory(PROFILE_VOLUME, modes=(0o500, 0o700), read_only=True) as fd:
+        inputs = _read_inputs(fd)
+        measured = _profile(inputs)
+        _need(measured["source_manifest_sha256"] == manifest_sha256)
+        _verified_app(measured, inputs)
+    return {
+        "status": "PAPER58_PROFILE_CONFIRMED",
+        "profile_sha256": hashlib.sha256(inputs[_PROFILE]).hexdigest(),
+    }
+
+
 async def _prepare_database(manifest_sha256, port, ca_sha256):
     from scripts.paper58_container_provision_database_v1 import (
         Paper58DatabaseProvisionRefused,
@@ -269,19 +289,29 @@ async def _prepare_database(manifest_sha256, port, ca_sha256):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("prepare-tls", "prepare-database"))
+    parser.add_argument(
+        "command", choices=("prepare-tls", "prepare-database", "confirm-profile")
+    )
     parser.add_argument("manifest_sha256")
     parser.add_argument("--port", type=int)
     parser.add_argument("--ca-sha256")
     args = parser.parse_args()
     stage = "source"
     try:
-        _need(os.geteuid() == 0 and re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256))
+        _need(re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256))
+        _need(
+            os.geteuid()
+            == (pwd.getpwnam("ctcc").pw_uid if args.command == "confirm-profile" else 0)
+        )
         _verify_source(args.manifest_sha256)
         if args.command == "prepare-tls":
             stage = "tls"
             _need(args.port is None and args.ca_sha256 is None)
             result = _prepare_tls()
+        elif args.command == "confirm-profile":
+            stage = "profile"
+            _need(args.port is None and args.ca_sha256 is None)
+            result = _confirm_profile(args.manifest_sha256)
         else:
             stage = "database"
             _need(

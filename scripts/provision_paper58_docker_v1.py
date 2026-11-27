@@ -30,7 +30,8 @@ _LABEL_INSTALL = "org.ctcc.paper58.installation"
 _LABEL_ATTEMPT = "org.ctcc.paper58.provision-attempt"
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _WORKER_REFUSAL = re.compile(
-    r"(?:source|tls|database|paper58_database_[a-z_]{1,40}_refused)\Z", re.ASCII
+    r"(?:source|tls|profile|database|paper58_database_[a-z_]{1,40}_refused)\Z",
+    re.ASCII,
 )
 _PG_BOOT = f"""\
 test "$(id -u postgres)" = 70
@@ -216,9 +217,13 @@ class _Docker:
                 and state.get("ExitCode") == 0
                 and state.get("OOMKilled") is False
             )
-            output = self.call(stage, "container", "logs", identity) if logs else ""
+            output = (
+                self.call(stage, "container", "logs", identity)
+                if logs or not successful
+                else ""
+            )
             self.call(stage, "container", "rm", identity)
-            response = json.loads(output) if logs else None
+            response = json.loads(output) if output else None
         except (Paper58DockerProvisionRefused, ValueError):
             raise _SettledWorkerRefused(stage) from None
         if not successful:
@@ -370,9 +375,9 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
         for role in ("postgres-data", "postgres-tls", "paper-profile")
     )
     network = prefix + "-bootstrap"
-    tls_task, pg_task, db_task, control_task = (
+    tls_task, pg_task, db_task, review_task, control_task = (
         prefix + "-bootstrap-" + role
-        for role in ("tls", "postgres", "database", "control")
+        for role in ("tls", "postgres", "database", "profile-review", "control")
     )
     image = prefix + ":" + manifest[:12]
     docker = _Docker(installation_root, expected, labels)
@@ -387,7 +392,10 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
         "local_linux_amd64_engine_required",
     )
     docker.create_names(
-        (data, tls, profile), network, (tls_task, pg_task, db_task, control_task), image
+        (data, tls, profile),
+        network,
+        (tls_task, pg_task, db_task, review_task, control_task),
+        image,
     )
     product_image, postgres_image_id = _build_images(docker, image)
     for volume in (data, tls, profile):
@@ -512,7 +520,7 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
         "log_min_error_statement=panic",
     )
     try:
-        result = docker.task(
+        docker.task(
             "provision_database",
             db_task,
             "--network",
@@ -543,15 +551,33 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
             "--ca-sha256",
             ca_sha256,
             timeout=420,
+            logs=False,
+        )
+        result = docker.task(
+            "provision_profile_readback",
+            review_task,
+            "--read-only",
+            "--network",
+            "none",
+            "--env",
+            f"CTCC_PAPER_PUBLIC_PORT={expected['host_port']}",
+            *_mount("volume", profile, _PROFILE, read_only=True),
+            "--entrypoint",
+            "python",
+            product_image,
+            "-B",
+            "-m",
+            _WORKER,
+            "confirm-profile",
+            manifest,
         )
     except _SettledWorkerRefused:
         _stop_and_verify(docker, postgres_container, network, control_task, data)
         raise
     valid_profile = (
         type(result) is dict
-        and set(result) == {"status", "database_head", "profile_sha256"}
-        and result["status"] == "PAPER58_PROFILE_PUBLISHED"
-        and result["database_head"] == "0058"
+        and set(result) == {"status", "profile_sha256"}
+        and result["status"] == "PAPER58_PROFILE_CONFIRMED"
         and type(result["profile_sha256"]) is str
         and _HEX64.fullmatch(result["profile_sha256"]) is not None
     )
