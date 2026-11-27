@@ -15,14 +15,26 @@ from scripts import current0058_full_hermetic_contract_v1 as contract
 from scripts import hermetic_workflow_profile_v1 as topology
 from scripts import verify_final_hermetic as shared
 from scripts.evidence_json import read_evidence_json
+from scripts.native_validation import run_pg3_fresh_native_v1 as native_worker
 from scripts.versioned_hermetic_engine_v1 import HermeticProfileV1
 from scripts.versioned_hermetic_union_v1 import verify_union as verify_versioned_union
 from tests.retained_custody_fresh_resource_v1 import assert_fresh_acceptance_data_v1
+from tests.retained_custody_fresh_stop_resource_v1 import (
+    assert_fresh_stop_acceptance_data_v1,
+)
 
 _NATIVE_NODE = (
     "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
     "::test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks"
 )
+_NATIVE_STOP_NODE = (
+    "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+    "::test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
+)
+_NATIVE_ROUTES = {
+    "migration": _NATIVE_NODE,
+    "normal-stop": _NATIVE_STOP_NODE,
+}
 _NATIVE_SCHEMA = "ctcc.current0058.pg3_native_component.v1"
 _PYTHON_ELF = "0e6475dfda68a9b2d93501449fc47593ca169010e8f4881577b97463fd0c1263"
 _VENDOR_TREE = "f2864cee254e795416117789eda90fd97d6d3c9492fde7090737d08f34a3ae28"
@@ -74,7 +86,32 @@ def _archive_member(archive, name, *, maximum=1024 * 1024):
     return raw
 
 
-def _native_required(archive_path, *, commit, tree, manifest_sha256):
+def _has_native_selector(selector, name, node):
+    markers = [
+        item
+        for item in selector.body
+        if isinstance(item, ast.Assign | ast.AnnAssign)
+        and any(
+            isinstance(target, ast.Name) and target.id == name
+            for target in (
+                item.targets if isinstance(item, ast.Assign) else [item.target]
+            )
+        )
+    ]
+    contract._need(
+        not markers
+        or (
+            len(markers) == 1
+            and isinstance(markers[0], ast.Assign)
+            and len(markers[0].targets) == 1
+            and isinstance(markers[0].value, ast.Constant)
+            and markers[0].value.value == node
+        )
+    )
+    return bool(markers)
+
+
+def _native_nodes(archive_path, *, commit, tree, manifest_sha256):
     raw = contract._read_archive(archive_path)
     profile = topology.profile(
         raw, commit=commit, tree=tree, archive_sha256=contract.digest(raw)
@@ -88,22 +125,12 @@ def _native_required(archive_path, *, commit, tree, manifest_sha256):
             _archive_member(archive, "scripts/current0058_collection_v1.py")
         )
         workflow = _archive_member(archive, ".github/workflows/ctcc-v2-ci.yml")
-    markers = [
-        item
-        for item in selector.body
-        if isinstance(item, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "PG3_NATIVE_NODE"
-            for target in item.targets
-        )
-    ]
+    migration = _has_native_selector(selector, "PG3_NATIVE_NODE", _NATIVE_NODE)
+    stop = _has_native_selector(selector, "PG3_NATIVE_STOP_NODE", _NATIVE_STOP_NODE)
+    lanes = profile["postgres_native_pg3_lanes"]
     contract._need(
-        not markers
-        or (
-            len(markers) == 1
-            and isinstance(markers[0].value, ast.Constant)
-            and markers[0].value.value == _NATIVE_NODE
-        )
+        type(lanes) is list
+        and lanes in ([], ["migration"], ["migration", "normal-stop"])
     )
     native_jobs = re.findall(rb"(?m)^  linux-postgres-native:[ \t]*\r?$", workflow)
     sources = set(topology.PG3_NATIVE_SOURCE_FILES)
@@ -111,17 +138,29 @@ def _native_required(archive_path, *, commit, tree, manifest_sha256):
     expected = profile["postgres_native_pg3"]
     contract._need(type(expected) is bool)
     contract._need(
-        bool(markers) is bool(native_jobs) is expected
+        migration is bool(native_jobs) is expected is bool(lanes)
+        and stop is (lanes == ["migration", "normal-stop"])
         and len(native_jobs) <= 1
         and present == (sources if expected else set())
     )
-    return expected
+    if stop:
+        contract._need(topology.PG3_NATIVE_STOP_SOURCE_FILES <= members)
+    return tuple(_NATIVE_ROUTES[lane] for lane in lanes)
 
 
 def _native_component(
-    attachment, *, commit, tree, manifest_sha256, github_run_id, github_run_attempt
+    attachment,
+    *,
+    commit,
+    tree,
+    manifest_sha256,
+    github_run_id,
+    github_run_attempt,
+    node=_NATIVE_NODE,
 ):
     need = contract._need
+    need(node in (_NATIVE_NODE, _NATIVE_STOP_NODE))
+    normal_stop = node == _NATIVE_STOP_NODE
     need(
         all(
             type(value) is str and _GITHUB_NUMBER.fullmatch(value) is not None
@@ -140,7 +179,7 @@ def _native_component(
     )
     raw = contract._read_archive(attachment / "ctcc-source.tar")
     archive_sha256 = contract.digest(raw)
-    node_path, _, node_name = _NATIVE_NODE.partition("::")
+    node_path = node.partition("::")[0]
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as stream:
         need(
             stream.pax_headers.get("comment") == commit
@@ -149,9 +188,19 @@ def _native_component(
         files = shared.archive_files(stream)
         manifest = _archive_member(stream, "MANIFEST.sha256", maximum=16 * 1024 * 1024)
     need(contract.digest(manifest) == manifest_sha256)
-    test_sha256 = files[node_path]["sha256"]
-    entry = f"{test_sha256}  {node_path}".encode("ascii")
-    need(manifest.splitlines().count(entry) == 1)
+    reviewed = {
+        node_path,
+        "scripts/retained_pg_bootstrap_custody_v1.py",
+        "tests/retained_custody_fresh_resource_v1.py",
+        *topology.PG3_NATIVE_SOURCE_FILES,
+    }
+    if normal_stop:
+        reviewed.update(topology.PG3_NATIVE_STOP_SOURCE_FILES)
+    manifest_lines = manifest.splitlines()
+    need(reviewed <= files.keys())
+    for name in reviewed:
+        entry = f"{files[name]['sha256']}  {name}".encode("ascii")
+        need(manifest_lines.count(entry) == 1)
 
     identity_raw = contract._read(root, "identity.json", 16 * 1024)
     identity = read_evidence_json(identity_raw)
@@ -165,7 +214,7 @@ def _native_component(
         "manifest_sha256": manifest_sha256,
         "github_run_id": github_run_id,
         "github_run_attempt": github_run_attempt,
-        "nodeid": _NATIVE_NODE,
+        "nodeid": node,
         "pytest_exitstatus": 0,
         "junit_sha256": contract.digest(junit_raw),
         "fresh_custody_sha256": contract.digest(stock_raw),
@@ -177,29 +226,19 @@ def _native_component(
         type(identity) is dict and identity_raw == contract.canonical(expected) + b"\n"
     )
     stock = read_evidence_json(stock_raw)
-    need(
-        type(stock) is dict
-        and set(stock) == _STOCK_FIELDS
-        and stock_raw == contract.canonical(stock) + b"\n"
-    )
-    assert_fresh_acceptance_data_v1(stock)
-    need(stock["before_sha256"] != stock["after_sha256"])
-
-    class_name = node_path.removesuffix(".py").replace("/", ".")
-    report = shared.verify_pytest_report(
-        root / "junit.xml",
-        required_cases=((class_name, node_name),),
-        allow_unrelated_skips=False,
-    )
-    need(
-        (report["tests"], report["passed"], report["skipped"]) == (1, 1, 0)
-        and report["sha256"] == expected["junit_sha256"]
-    )
-    shared.verify_selected_junit_nodes(
-        root / "junit.xml", [_NATIVE_NODE], expected_sha256=expected["junit_sha256"]
-    )
+    need(type(stock) is dict and stock_raw == contract.canonical(stock) + b"\n")
+    if normal_stop:
+        assert_fresh_stop_acceptance_data_v1(stock)
+        migration = stock["fresh_migration"]
+    else:
+        need(set(stock) == _STOCK_FIELDS)
+        assert_fresh_acceptance_data_v1(stock)
+        need(stock["before_sha256"] != stock["after_sha256"])
+        migration = stock
+    need((native_worker.STOP_NODE if normal_stop else native_worker.NODE) == node)
+    native_worker.verify_junit(junit_raw, normal_stop=normal_stop)
     return (
-        _NATIVE_NODE,
+        node,
         (
             archive_sha256,
             contract.digest(contract.canonical(files)),
@@ -215,7 +254,9 @@ def _native_component(
             "identity_sha256": contract.digest(identity_raw),
             "junit_sha256": expected["junit_sha256"],
             "fresh_custody_sha256": expected["fresh_custody_sha256"],
-            "selected_nodeid": _NATIVE_NODE,
+            "fixture_system_identifier_sha256": migration["system_identifier_sha256"],
+            "fixture_origin_sha256": migration["origin_sha256"],
+            "selected_nodeid": node,
             "selected_cases": 1,
             "passed_cases": 1,
             "skipped_cases": 0,
@@ -243,13 +284,14 @@ def verify_union(
     docker_pg3 = artifacts / f"ctcc-linux-postgres-3-{commit}"
     need(docker_pg3.is_dir() and not docker_pg3.is_symlink())
     source = {"commit": commit, "tree": tree, "manifest_sha256": manifest_sha256}
-    native = _native_required(docker_pg3 / "ctcc-source.tar", **source)
+    native_nodes = _native_nodes(docker_pg3 / "ctcc-source.tar", **source)
 
-    def verify_native(attachment):
+    def verify_native(attachment, node):
         return _native_component(
             attachment,
             github_run_id=github_run_id,
             github_run_attempt=github_run_attempt,
+            node=node,
             **source,
         )
 
@@ -257,7 +299,8 @@ def verify_union(
         HermeticProfileV1.CURRENT0058,
         artifacts,
         **source,
-        native_pg3=verify_native if native else None,
+        native_nodes=native_nodes,
+        verify_native=verify_native if native_nodes else None,
     )
 
 

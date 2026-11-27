@@ -142,3 +142,10 @@ same-run fixture may then reassert Stop once. Its receipt requires a single
 new UUID audit row, verified UTC time, two independent post-commit readbacks,
 clean shutdown and an unchanged stopped source. The retained DB0055 route
 continues to require its established predecessor and independent eligibility.
+
+For source58 archives declaring both PG3 native nodes, CI runs `migration`
+and `normal-stop` on separate native runners. Each uploads a singleton JUnit
+report and its own custody receipt. The aggregate requires matching source,
+GitHub run and attempt, distinct fixture identities, and exact coverage of
+the Docker PG3 collection plus both native nodes. The full suite still
+collects all 243 PG3 cases, including the existing rollback and refusal cases.

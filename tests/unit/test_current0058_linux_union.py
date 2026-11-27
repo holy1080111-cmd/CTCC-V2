@@ -20,9 +20,7 @@ from scripts.native_validation import run_pg3_fresh_native_v1 as native_worker
 COMMIT, TREE, MANIFEST, ARCHIVE = "a" * 40, "b" * 40, "c" * 64, "d" * 64
 
 
-@pytest.mark.parametrize("normal_stop", [False, True])
-def test_native_worker_rejects_other_case_junit(normal_stop):
-    node = native_worker.STOP_NODE if normal_stop else native_worker.NODE
+def _native_junit(node):
     source, name = node.split("::", 1)
     xml = ET.Element("testsuites", name="pytest tests")
     suite = ET.SubElement(
@@ -44,7 +42,13 @@ def test_native_worker_rejects_other_case_junit(normal_stop):
         name=name,
         time="0.1",
     )
-    raw = ET.tostring(xml)
+    return ET.tostring(xml)
+
+
+@pytest.mark.parametrize("normal_stop", [False, True])
+def test_native_worker_rejects_other_case_junit(normal_stop):
+    node = native_worker.STOP_NODE if normal_stop else native_worker.NODE
+    raw = _native_junit(node)
     native_worker.verify_junit(raw, normal_stop=normal_stop)
     with pytest.raises(native_worker.NativeComponentRefused):
         native_worker.verify_junit(raw, normal_stop=not normal_stop)
@@ -79,15 +83,7 @@ def _junit(path, nodes):
 
 @pytest.fixture
 def components(tmp_path, monkeypatch, request):
-    native = getattr(request, "param", False)
-    previous_selector = contract.collection.selected_for
-
-    def fixture_selector(mode, index, node):
-        if node == current._NATIVE_NODE:
-            return mode == "full" or (mode == "postgres" and index == 3 and not native)
-        return previous_selector(mode, index, node)
-
-    monkeypatch.setattr(contract.collection, "selected_for", fixture_selector)
+    native_nodes = contract.collection.PG3_NATIVE_NODES[: getattr(request, "param", 0)]
     source = Path(__file__).resolve().parents[2]
     files = {
         path.relative_to(source).as_posix(): {
@@ -120,7 +116,11 @@ def components(tmp_path, monkeypatch, request):
         )
         (root / "source-files.json").write_bytes(mapping)
         selected = [
-            node for node in full if contract.collection.selected_for(mode, index, node)
+            node
+            for node in full
+            if contract.collection.selected_for(
+                mode, index, node, native_nodes=native_nodes
+            )
         ]
         assert selected
         junit, collection_path = contract.component_report_paths(mode, index)
@@ -131,7 +131,9 @@ def components(tmp_path, monkeypatch, request):
         )
         report = union.shared.verify_pytest_report(
             root / junit,
-            required_cases=contract.required_cases(mode, index),
+            required_cases=contract.required_cases(
+                mode, index, native_nodes=native_nodes
+            ),
             allow_unrelated_skips=mode != "postgres",
         )
         identity = {
@@ -364,18 +366,37 @@ def test_union_requires_each_reviewed_case_in_executed_junit_even_if_full_nodes_
         _verify(path)
 
 
-@pytest.mark.parametrize("components", [True], indirect=True)
 @pytest.mark.parametrize(
-    "case", ["pass", "missing", "foreign", "wrong-source", "docker-collision"]
+    ("components", "case"),
+    [
+        (1, "pass"),
+        (2, "pass"),
+        (2, "missing-stop"),
+        (2, "swapped-stop"),
+        (2, "foreign"),
+        (2, "wrong-source"),
+        (2, "docker-collision"),
+        (2, "reused-system"),
+        (2, "reused-origin"),
+    ],
+    indirect=["components"],
 )
-def test_pg3_native_singleton_is_required_and_counted_exactly_once(components, case):
+def test_pg3_native_cases_are_required_and_counted_exactly_once(components, case):
     path, roots, records, full = components
-    native_name = f"ctcc-linux-native-pg3-{COMMIT}"
-    native = path / native_name
-    if case != "missing":
-        native.mkdir()
+    native_nodes = tuple(
+        node
+        for node in contract.collection.PG3_NATIVE_NODES
+        if node not in records[roots[3]]["selected_nodeids"]
+    )
+    names = {
+        current._NATIVE_NODE: f"ctcc-linux-native-pg3-{COMMIT}",
+        current._NATIVE_STOP_NODE: f"ctcc-linux-native-pg3-stop-{COMMIT}",
+    }
+    for node in native_nodes:
+        if node != current._NATIVE_STOP_NODE or case != "missing-stop":
+            (path / names[node]).mkdir()
     if case == "docker-collision":
-        records[roots[3]]["selected_nodeids"].append(current._NATIVE_NODE)
+        records[roots[3]]["selected_nodeids"].append(current._NATIVE_STOP_NODE)
     mapping = (roots[3] / "source-files.json").read_bytes()
     files = json.loads(mapping)
     common = (
@@ -384,22 +405,37 @@ def test_pg3_native_singleton_is_required_and_counted_exactly_once(components, c
         MANIFEST,
         contract.migration_digest(files),
     )
-    if case == "wrong-source":
-        common = "e" * 64, *common[1:]
-    node = current._NATIVE_NODE
-    if case == "foreign":
-        node += "_foreign"
 
-    def verify_native(attachment):
-        assert attachment == native
+    def verify_native(attachment, expected_node):
+        native_name = names[expected_node]
+        assert attachment == path / native_name
+        node = expected_node
+        is_stop = node == current._NATIVE_STOP_NODE
+        native_common = common
+        if is_stop:
+            if case == "swapped-stop":
+                node = current._NATIVE_NODE
+            elif case == "foreign":
+                node += "_foreign"
+            elif case == "wrong-source":
+                native_common = "e" * 64, *common[1:]
         return (
             node,
-            common,
+            native_common,
             {
                 "name": native_name,
+                "selected_nodeid": node,
                 "passed_cases": 1,
                 "skipped_cases": 0,
                 "selected_cases": 1,
+                "fixture_system_identifier_sha256": (
+                    "2" if is_stop and case != "reused-system" else "1"
+                )
+                * 64,
+                "fixture_origin_sha256": (
+                    "4" if is_stop and case != "reused-origin" else "3"
+                )
+                * 64,
             },
         )
 
@@ -410,7 +446,8 @@ def test_pg3_native_singleton_is_required_and_counted_exactly_once(components, c
             commit=COMMIT,
             tree=TREE,
             manifest_sha256=MANIFEST,
-            native_pg3=verify_native,
+            native_nodes=native_nodes,
+            verify_native=verify_native,
         )
 
     if case != "pass":
@@ -419,12 +456,11 @@ def test_pg3_native_singleton_is_required_and_counted_exactly_once(components, c
         return
     result = verify()
     assert result["selected_cases"] == result["passed_cases"] == len(full)
-    assert result["native_postgres_component_count"] == 1
-    assert (
-        result["postgres_component_3_cases"]
-        == len(records[roots[3]]["selected_nodeids"]) + 1
-    )
-    assert len(result["components"]) == 14
+    assert result["native_postgres_component_count"] == len(native_nodes)
+    assert result["postgres_component_3_cases"] == len(
+        records[roots[3]]["selected_nodeids"]
+    ) + len(native_nodes)
+    assert len(result["components"]) == 13 + len(native_nodes)
 
 
 def _subject_tar(path, entries):
@@ -446,6 +482,8 @@ def _subject_tar(path, entries):
         frozenset({"selector"}),
         frozenset({"files"}),
         frozenset({"workflow", "files"}),
+        frozenset({"workflow", "selector", "files", "stop", "stop-files"}),
+        frozenset({"workflow", "selector", "files", "stop"}),
     ],
 )
 def test_native_topology_is_bound_to_all_reviewed_source_markers(
@@ -472,6 +510,17 @@ def test_native_topology_is_bound_to_all_reviewed_source_markers(
                 for name in current.topology.PG3_NATIVE_SOURCE_FILES
             }
         )
+    if "stop" in markers:
+        entries["scripts/current0058_collection_v1.py"] += (
+            f"PG3_NATIVE_STOP_NODE = {current._NATIVE_STOP_NODE!r}\n".encode()
+        )
+    if "stop-files" in markers:
+        entries.update(
+            {
+                name: b"# synthetic Stop member\n"
+                for name in current.topology.PG3_NATIVE_STOP_SOURCE_FILES
+            }
+        )
     archive = tmp_path / "source.tar"
     tree = _subject_tar(archive, entries)
     monkeypatch.setattr(
@@ -480,6 +529,13 @@ def test_native_topology_is_bound_to_all_reviewed_source_markers(
         lambda *_args, **_kwargs: {
             "source_head": "0058",
             "postgres_native_pg3": "files" in markers,
+            "postgres_native_pg3_lanes": (
+                ["migration", "normal-stop"]
+                if "stop" in markers
+                else ["migration"]
+                if "files" in markers
+                else []
+            ),
         },
     )
     source = {
@@ -487,24 +543,46 @@ def test_native_topology_is_bound_to_all_reviewed_source_markers(
         "tree": tree,
         "manifest_sha256": contract.digest(manifest),
     }
-    if not markers or len(markers) == 3:
-        assert current._native_required(archive, **source) is bool(markers)
+    if not markers:
+        assert current._native_nodes(archive, **source) == ()
+    elif markers == {"workflow", "selector", "files"}:
+        assert current._native_nodes(archive, **source) == (current._NATIVE_NODE,)
+    elif markers == {"workflow", "selector", "files", "stop", "stop-files"}:
+        assert current._native_nodes(archive, **source) == (
+            current._NATIVE_NODE,
+            current._NATIVE_STOP_NODE,
+        )
     else:
         with pytest.raises(ValueError):
-            current._native_required(archive, **source)
+            current._native_nodes(archive, **source)
 
 
-@pytest.fixture
-def native_attachment(tmp_path, monkeypatch):
-    root = tmp_path / f"ctcc-linux-native-pg3-{COMMIT}"
+@pytest.fixture(params=[False, True], ids=["migration", "normal-stop"])
+def native_attachment(tmp_path, monkeypatch, request):
+    normal_stop = request.param
+    node = current._NATIVE_STOP_NODE if normal_stop else current._NATIVE_NODE
+    kind = "pg3-stop" if normal_stop else "pg3"
+    root = tmp_path / f"ctcc-linux-native-{kind}-{COMMIT}"
     output = root / "ctcc-native-validation"
     output.mkdir(parents=True)
-    _junit(output / "junit.xml", [current._NATIVE_NODE])
-    node_path = current._NATIVE_NODE.split("::")[0]
-    test_source = b"# declared synthetic native node source identity\n"
-    manifest = f"{contract.digest(test_source)}  {node_path}\n".encode("ascii")
+    (output / "junit.xml").write_bytes(_native_junit(node))
+    reviewed = {
+        node.partition("::")[0],
+        "scripts/retained_pg_bootstrap_custody_v1.py",
+        "tests/retained_custody_fresh_resource_v1.py",
+        *current.topology.PG3_NATIVE_SOURCE_FILES,
+    }
+    if normal_stop:
+        reviewed.update(current.topology.PG3_NATIVE_STOP_SOURCE_FILES)
+    entries = {
+        path: f"# synthetic native archive member {path}\n".encode("ascii")
+        for path in sorted(reviewed)
+    }
+    manifest = "".join(
+        f"{contract.digest(raw)}  {path}\n" for path, raw in entries.items()
+    ).encode("ascii")
     archive = root / "ctcc-source.tar"
-    tree = _subject_tar(archive, {"MANIFEST.sha256": manifest, node_path: test_source})
+    tree = _subject_tar(archive, {"MANIFEST.sha256": manifest, **entries})
     stock = {
         "schema": "ctcc.retained_pg.fresh_acceptance_result.v1",
         "status": "FRESH_CANONICAL17_COLD_TO_STOPPED0055_VERIFIED",
@@ -535,6 +613,43 @@ def native_attachment(tmp_path, monkeypatch):
         "before_sha256": "4" * 64,
         "after_sha256": "5" * 64,
     }
+    if normal_stop:
+        stock = {
+            "schema": "ctcc.retained_pg.fresh_stopped0055_negative_acceptance_result.v1",
+            "status": "FRESH_CANONICAL17_TO_STOPPED0055_NORMAL_NEGATIVE_STOP_VERIFIED",
+            "origin": "fresh_stopped0055_negative_stop_fixture",
+            "stopped_source_unchanged_verified": True,
+            "distinct_working_copy_verified": True,
+            "owned_server_fast_shutdown_verified": True,
+            "commit_attempts": 1,
+            "preserved_pg_inputs_read": 0,
+            "execution_authority": False,
+            "stopped_fixture_inventory_sha256": "6" * 64,
+            "fresh_migration": stock,
+            "normal_stop": {
+                "schema": "ctcc.retained0055.negative_stop_reassertion.v1",
+                "status": "COMMITTED_NEGATIVE_STOP_READBACK_VERIFIED",
+                "database_head": "0055",
+                "control_revision": 1,
+                "armed": False,
+                "emergency_stop": True,
+                "restart_latch_required": True,
+                "independent_readbacks": 2,
+                "old_rows_preserved_except_declared_control_delta": True,
+                "new_journal_rows": 1,
+                "schema_upgrade_authorized": False,
+                "full_schema0055_verified": False,
+                "human_arm_or_clear_authorization": False,
+                "exchange_flat": None,
+                "account_complete": False,
+                "execution_authority": False,
+                "verified_journal_uuid_utc": True,
+                "same_scope_reapplication_refused": True,
+                "operation_id": "c9094cf9-c8f8-4c51-b7d1-c4d70ce80b56",
+                "before_snapshot_sha256": "7" * 64,
+                "after_snapshot_sha256": "8" * 64,
+            },
+        }
     stock_raw = contract.canonical(stock) + b"\n"
     (output / "fresh-custody.json").write_bytes(stock_raw)
     identity = {
@@ -545,7 +660,7 @@ def native_attachment(tmp_path, monkeypatch):
         "manifest_sha256": contract.digest(manifest),
         "github_run_id": "123",
         "github_run_attempt": "2",
-        "nodeid": current._NATIVE_NODE,
+        "nodeid": node,
         "pytest_exitstatus": 0,
         "junit_sha256": contract.digest((output / "junit.xml").read_bytes()),
         "fresh_custody_sha256": contract.digest(stock_raw),
@@ -554,7 +669,7 @@ def native_attachment(tmp_path, monkeypatch):
         "execution_authority": False,
     }
     monkeypatch.setattr(contract, "migration_digest", lambda _files: "4" * 64)
-    return root, output, identity, stock
+    return root, output, identity, stock, node
 
 
 @pytest.mark.parametrize(
@@ -577,7 +692,7 @@ def native_attachment(tmp_path, monkeypatch):
 def test_native_singleton_verifies_raw_junit_stock_source_and_attempt(
     native_attachment, change
 ):
-    root, output, identity, stock = native_attachment
+    root, output, identity, stock, node = native_attachment
     tree = identity["tree"]
     if change == "old-attempt":
         identity["github_run_attempt"] = "1"
@@ -592,12 +707,17 @@ def test_native_singleton_verifies_raw_junit_stock_source_and_attempt(
     elif change == "boolean-exit":
         identity["pytest_exitstatus"] = False
     elif change == "changed-stock-rehashed":
-        stock["independent_readbacks"] = 1
+        stock.get("normal_stop", stock)["independent_readbacks"] = 1
         stock_raw = contract.canonical(stock) + b"\n"
         (output / "fresh-custody.json").write_bytes(stock_raw)
         identity["fresh_custody_sha256"] = contract.digest(stock_raw)
     elif change == "other-junit-rehashed":
-        _junit(output / "junit.xml", [current._NATIVE_NODE + "_foreign"])
+        foreign = (
+            current._NATIVE_NODE
+            if node == current._NATIVE_STOP_NODE
+            else current._NATIVE_STOP_NODE
+        )
+        (output / "junit.xml").write_bytes(_native_junit(foreign))
     elif change == "skipped-rehashed":
         path = output / "junit.xml"
         junit = ET.fromstring(path.read_bytes())
@@ -619,11 +739,12 @@ def test_native_singleton_verifies_raw_junit_stock_source_and_attempt(
             manifest_sha256=identity["manifest_sha256"],
             github_run_id=None if change == "no-trusted-run" else "123",
             github_run_attempt="2",
+            node=node,
         )
 
     if change == "pass":
         nodeid, _, component = verify()
-        assert nodeid == current._NATIVE_NODE
+        assert nodeid == node
         assert (
             component["selected_cases"],
             component["passed_cases"],

@@ -125,6 +125,9 @@ def parse_args(argv):
         "run-attempt",
     ):
         parser.add_argument("--" + key, required=True)
+    parser.add_argument(
+        "--lane", choices=("migration", "normal-stop"), default="migration"
+    )
     args = parser.parse_args(argv)
     args.source = {
         "commit": args.commit,
@@ -435,7 +438,7 @@ def read_fresh_custody(custody, operations, *, normal_stop):
     return raw
 
 
-def publish(custody, args, junit, fresh):
+def publish(custody, args, junit, fresh, *, normal_stop=False):
     identity = {
         "schema": SCHEMA,
         "commit": args.commit,
@@ -444,7 +447,7 @@ def publish(custody, args, junit, fresh):
         "manifest_sha256": args.manifest_sha256,
         "github_run_id": args.run_id,
         "github_run_attempt": args.run_attempt,
-        "nodeid": NODE,
+        "nodeid": STOP_NODE if normal_stop else NODE,
         "pytest_exitstatus": 0,
         "junit_sha256": sha(junit),
         "fresh_custody_sha256": sha(fresh),
@@ -525,11 +528,12 @@ def run_case(args, *, normal_stop=False):
 
 def run_worker(args):
     global PHASE
-    junit, fresh = run_case(args)
+    normal_stop = args.lane == "normal-stop"
+    junit, fresh = run_case(args, normal_stop=normal_stop)
     from scripts import retained_pg_bootstrap_custody_v1 as custody
 
     PHASE = "publication"
-    publish(custody, args, junit, fresh)
+    publish(custody, args, junit, fresh, normal_stop=normal_stop)
     print("PG3_NATIVE_FRESH_COMPONENT_PASS", flush=True)
     return 0
 

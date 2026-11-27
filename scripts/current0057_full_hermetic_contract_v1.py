@@ -333,7 +333,9 @@ def measurement_environment(mode, index):
     return ("-e", ENV + "=/validation-results") if requires_g12(mode, index) else ()
 
 
-def _verify_component(contract, root, archive, *, commit, tree, manifest_sha256):
+def _verify_component(
+    contract, root, archive, *, commit, tree, manifest_sha256, native_nodes=None
+):
     contract._need(isinstance(root, Path) and root.is_dir() and not root.is_symlink())
     contract._need(
         type(commit) is type(tree) is type(manifest_sha256) is str
@@ -483,9 +485,10 @@ def _verify_component(contract, root, archive, *, commit, tree, manifest_sha256)
         else ()
     )
     junit, selected = contract.component_report_paths(mode, index)
+    routing = {} if native_nodes is None else {"native_nodes": native_nodes}
     tests = shared.verify_pytest_report(
         root / junit,
-        required_cases=contract.required_cases(mode, index),
+        required_cases=contract.required_cases(mode, index, **routing),
         allow_unrelated_skips=mode != "postgres",
     )
     contract._need(
@@ -498,7 +501,7 @@ def _verify_component(contract, root, archive, *, commit, tree, manifest_sha256)
         root_trust_verified=trusted,
     )
     selection = contract.collection.verify_collection(
-        contract._read(root, selected), mode=mode, index=index, report=tests
+        contract._read(root, selected), mode=mode, index=index, report=tests, **routing
     )
     shared.verify_selected_junit_nodes(
         root / junit, selection["selected_nodeids"], expected_sha256=tests["sha256"]

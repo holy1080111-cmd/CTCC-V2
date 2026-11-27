@@ -27,6 +27,7 @@ jobs:
       postgres-components: ${{ steps.profile.outputs.postgres-components }}
       source-head: ${{ steps.profile.outputs.source-head }}
       native-pg3: ${{ steps.profile.outputs.native-pg3 }}
+      native-pg3-lanes: ${{ steps.profile.outputs.native-pg3-lanes }}
     steps:
       - name: Checkout exact topology source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +57,7 @@ jobs:
               print("postgres-components=" + json.dumps(topology["postgres_components"], separators=(",", ":")), file=output)
               print("source-head=" + topology["source_head"], file=output)
               print("native-pg3=" + json.dumps(topology["postgres_native_pg3"]), file=output)
+              print("native-pg3-lanes=" + json.dumps(topology["postgres_native_pg3_lanes"], separators=(",", ":")), file=output)
           PY
 
   linux-postgres:
@@ -119,11 +121,15 @@ jobs:
           retention-days: 30
 
   linux-postgres-native:
-    name: Linux native PostgreSQL fresh custody
+    name: Linux native PostgreSQL fresh custody ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     needs: [source-profile]
     if: ${{ needs.source-profile.outputs.native-pg3 == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(needs.source-profile.outputs.native-pg3-lanes) }}
     steps:
       - name: Checkout the exact validation source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,8 +147,14 @@ jobs:
 
       - name: Execute the measured native PG3 test once
         shell: bash
+        env:
+          CTCC_NATIVE_PG3_LANE: ${{ matrix.lane }}
         run: |
           set -euo pipefail
+          case "$CTCC_NATIVE_PG3_LANE" in
+            migration|normal-stop) ;;
+            *) exit 1 ;;
+          esac
           commit="$(git rev-parse HEAD)"
           test "$commit" = "$GITHUB_SHA"
           python3 scripts/manifest.py --check
@@ -154,12 +166,13 @@ jobs:
           bash scripts/native_validation/prepare_pg3_fresh_native_v1.sh run \
             "$archive" "$digest" "$commit" "$tree" "$manifest" \
             "$RUNNER_TEMP/ctcc-native-pg3-support" \
-            "$RUNNER_TEMP/ctcc-native-validation" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            "$RUNNER_TEMP/ctcc-native-validation" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$CTCC_NATIVE_PG3_LANE"
 
       - name: Preserve exact-source native PostgreSQL evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ctcc-linux-native-pg3-${{ github.sha }}
+          name: ctcc-linux-native-pg3${{ matrix.lane == 'normal-stop' && '-stop' || '' }}-${{ github.sha }}
           path: |
             ${{ runner.temp }}/ctcc-source.tar
             ${{ runner.temp }}/ctcc-native-validation/identity.json

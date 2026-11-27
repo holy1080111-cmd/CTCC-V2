@@ -17,6 +17,11 @@ PG3_NATIVE_NODE = (
     "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
     "::test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks"
 )
+PG3_NATIVE_STOP_NODE = (
+    "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+    "::test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
+)
+PG3_NATIVE_NODES = (PG3_NATIVE_NODE, PG3_NATIVE_STOP_NODE)
 SUCCESSOR_PATHS = frozenset(
     {
         "tests/integration/test_native_live_ledger_v1_pg.py",
@@ -121,8 +126,17 @@ def postgres_paths(index):
     )
 
 
-def selected_for(mode, index, node):
+def _native_nodes(nodes):
+    _need(
+        type(nodes) is tuple
+        and all(type(node) is str for node in nodes)
+        and nodes in ((), (PG3_NATIVE_NODE,), PG3_NATIVE_NODES)
+    )
+
+
+def selected_for(mode, index, node, *, native_nodes=PG3_NATIVE_NODES):
     _mode(mode, index)
+    _native_nodes(native_nodes)
     _need(type(node) is str)
     path = node.split("::", 1)[0]
     _need(
@@ -134,7 +148,7 @@ def selected_for(mode, index, node):
     if mode == "full":
         return True
     if mode == "postgres":
-        return path in postgres_paths(index) and node != PG3_NATIVE_NODE
+        return path in postgres_paths(index) and node not in native_nodes
     return (
         path
         not in previous.POSTGRES_TEST_PATHS
@@ -170,7 +184,7 @@ def _record(mode, index, full, selected, observed, exitstatus):
     }
 
 
-def verify_collection(raw, *, mode, index, report):
+def verify_collection(raw, *, mode, index, report, native_nodes=PG3_NATIVE_NODES):
     _mode(mode, index)
     _need(type(raw) is bytes and 0 < len(raw) <= 32 * 1024 * 1024)
     record = read_evidence_json(raw)
@@ -184,7 +198,11 @@ def verify_collection(raw, *, mode, index, report):
         and all(type(node) is str for node in full)
         and len(full) == len(set(full))
     )
-    expected = [node for node in full if selected_for(mode, index, node)]
+    expected = [
+        node
+        for node in full
+        if selected_for(mode, index, node, native_nodes=native_nodes)
+    ]
     _need(
         bool(expected)
         and selected == expected

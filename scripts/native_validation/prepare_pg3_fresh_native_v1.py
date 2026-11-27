@@ -82,6 +82,17 @@ NODE = (
     "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py::"
     "test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks"
 )
+STOP_NODE = (
+    "tests/integration/test_retained0055_negative_stop_v1_pg.py::"
+    "test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
+)
+LANES = {
+    "migration": (NODE, "ctcc.retained_pg.fresh_acceptance_request.v1"),
+    "normal-stop": (
+        STOP_NODE,
+        "ctcc.retained_pg.fresh_stopped0055_negative_acceptance_request.v1",
+    ),
+}
 OUTPUTS = {"junit.xml": 32768, "fresh-custody.json": 8192, "identity.json": 8192}
 WORKER_PHASES = frozenset(
     (
@@ -126,6 +137,37 @@ FRESH_DIGESTS = {
     "system_identifier_sha256",
     "before_sha256",
     "after_sha256",
+}
+FRESH_STOP_FIELDS = {
+    "schema": "ctcc.retained_pg.fresh_stopped0055_negative_acceptance_result.v1",
+    "status": "FRESH_CANONICAL17_TO_STOPPED0055_NORMAL_NEGATIVE_STOP_VERIFIED",
+    "origin": "fresh_stopped0055_negative_stop_fixture",
+    "stopped_source_unchanged_verified": True,
+    "distinct_working_copy_verified": True,
+    "owned_server_fast_shutdown_verified": True,
+    "commit_attempts": 1,
+    "preserved_pg_inputs_read": 0,
+    "execution_authority": False,
+}
+NORMAL_STOP_FIELDS = {
+    "schema": "ctcc.retained0055.negative_stop_reassertion.v1",
+    "status": "COMMITTED_NEGATIVE_STOP_READBACK_VERIFIED",
+    "database_head": "0055",
+    "control_revision": 1,
+    "armed": False,
+    "emergency_stop": True,
+    "restart_latch_required": True,
+    "independent_readbacks": 2,
+    "old_rows_preserved_except_declared_control_delta": True,
+    "new_journal_rows": 1,
+    "schema_upgrade_authorized": False,
+    "full_schema0055_verified": False,
+    "human_arm_or_clear_authorization": False,
+    "exchange_flat": None,
+    "account_complete": False,
+    "execution_authority": False,
+    "verified_journal_uuid_utc": True,
+    "same_scope_reapplication_refused": True,
 }
 
 
@@ -457,7 +499,9 @@ def make_tls():
         (RESOURCES / name).chmod(0o600)
 
 
-def stage(archive, support, source):
+def stage(archive, support, source, *, lane="migration"):
+    need(type(lane) is str and lane in LANES)
+    _, schema = LANES[lane]
     need(os.geteuid() == 0)
     check_dir(WORK, 0)
     read(support / OCI_RECEIPT, 8192, OCI_SHA)
@@ -506,7 +550,7 @@ def stage(archive, support, source):
         RESOURCES / "fresh-request.private.json",
         canonical(
             {
-                "schema": "ctcc.retained_pg.fresh_acceptance_request.v1",
+                "schema": schema,
                 "resources": {key: str(path) for key, path in files.items()},
                 "source": source,
             }
@@ -514,7 +558,56 @@ def stage(archive, support, source):
     )
 
 
-def verify_result(files, source, run_id, attempt):
+def verify_fields(value, fields, variable):
+    need(type(value) is dict and value.keys() == fields.keys() | variable)
+    need(
+        all(
+            type(value[key]) is type(expected) and value[key] == expected
+            for key, expected in fields.items()
+        )
+    )
+
+
+def is_digest(value):
+    return type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def verify_fresh_migration(fresh):
+    verify_fields(fresh, FRESH_FIELDS, FRESH_DIGESTS)
+    need(all(is_digest(fresh[key]) for key in FRESH_DIGESTS))
+    need(fresh["before_sha256"] != fresh["after_sha256"])
+
+
+def verify_fresh_stop(fresh):
+    verify_fields(
+        fresh,
+        FRESH_STOP_FIELDS,
+        {"fresh_migration", "normal_stop", "stopped_fixture_inventory_sha256"},
+    )
+    need(is_digest(fresh["stopped_fixture_inventory_sha256"]))
+    verify_fresh_migration(fresh["fresh_migration"])
+    stop = fresh["normal_stop"]
+    verify_fields(
+        stop,
+        NORMAL_STOP_FIELDS,
+        {"operation_id", "before_snapshot_sha256", "after_snapshot_sha256"},
+    )
+    operation = stop["operation_id"]
+    need(
+        type(operation) is str
+        and re.fullmatch(
+            r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}",
+            operation,
+        )
+        is not None
+    )
+    before, after = stop["before_snapshot_sha256"], stop["after_snapshot_sha256"]
+    need(is_digest(before) and is_digest(after) and before != after)
+
+
+def verify_result(files, source, run_id, attempt, *, lane="migration"):
+    need(type(lane) is str and lane in LANES)
+    node, _ = LANES[lane]
     need(files.keys() == OUTPUTS.keys())
     need(all(0 < len(raw) <= OUTPUTS[name] for name, raw in files.items()))
     expected = {
@@ -525,7 +618,7 @@ def verify_result(files, source, run_id, attempt):
         "manifest_sha256": source["manifest"],
         "github_run_id": run_id,
         "github_run_attempt": attempt,
-        "nodeid": NODE,
+        "nodeid": node,
         "pytest_exitstatus": 0,
         "junit_sha256": sha(files["junit.xml"]),
         "fresh_custody_sha256": sha(files["fresh-custody.json"]),
@@ -538,20 +631,10 @@ def verify_result(files, source, run_id, attempt):
     need(
         type(fresh) is dict and files["fresh-custody.json"] == canonical(fresh) + b"\n"
     )
-    need(fresh.keys() == FRESH_FIELDS.keys() | FRESH_DIGESTS)
-    need(
-        all(
-            type(fresh[key]) is type(value) and fresh[key] == value
-            for key, value in FRESH_FIELDS.items()
-        )
-    )
-    need(
-        all(
-            type(fresh[key]) is str and re.fullmatch(r"[a-f0-9]{64}", fresh[key])
-            for key in FRESH_DIGESTS
-        )
-    )
-    need(fresh["before_sha256"] != fresh["after_sha256"])
+    if lane == "normal-stop":
+        verify_fresh_stop(fresh)
+    else:
+        verify_fresh_migration(fresh)
 
     junit = files["junit.xml"]
     need(b"<!" not in junit and b"\x00" not in junit)
@@ -579,7 +662,7 @@ def verify_result(files, source, run_id, attempt):
         )
     )
     case = suite[0]
-    module, function = NODE.split("::")
+    module, function = node.split("::")
     need(
         case.tag == "testcase"
         and len(case) == 0
@@ -597,17 +680,17 @@ def verify_result(files, source, run_id, attempt):
     )
 
 
-def collect(path, source, run_id, attempt):
+def collect(path, source, run_id, attempt, *, lane="migration"):
     need({item.name for item in path.iterdir()} == OUTPUTS.keys())
     files = {name: read(path / name, limit) for name, limit in OUTPUTS.items()}
-    verify_result(files, source, run_id, attempt)
+    verify_result(files, source, run_id, attempt, lane=lane)
     packet = {
         name: base64.b64encode(raw).decode("ascii") for name, raw in files.items()
     }
     print(canonical(packet).decode("ascii"))
 
 
-def publish(path, output, source, run_id, attempt):
+def publish(path, output, source, run_id, attempt, *, lane="migration"):
     check_dir(output, os.geteuid())
     need(not any(output.iterdir()))
     raw = read(path, 65536)
@@ -617,7 +700,7 @@ def publish(path, output, source, run_id, attempt):
     decoded = {
         name: base64.b64decode(value, validate=True) for name, value in packet.items()
     }
-    verify_result(decoded, source, run_id, attempt)
+    verify_result(decoded, source, run_id, attempt, lane=lane)
     for name, limit in OUTPUTS.items():
         target = output / name
         write(target, decoded[name])
@@ -656,6 +739,9 @@ def main():
         if name != "stage":
             command.add_argument("run_id")
             command.add_argument("attempt")
+        command.add_argument(
+            "lane", nargs="?", choices=tuple(LANES), default="migration"
+        )
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "fetch":
@@ -676,7 +762,7 @@ def main():
         )
     )
     if args.command == "stage":
-        stage(args.path, args.target, source)
+        stage(args.path, args.target, source, lane=args.lane)
         return
     need(
         all(
@@ -685,9 +771,11 @@ def main():
         )
     )
     if args.command == "collect":
-        collect(args.path, source, args.run_id, args.attempt)
+        collect(args.path, source, args.run_id, args.attempt, lane=args.lane)
     else:
-        publish(args.path, args.target, source, args.run_id, args.attempt)
+        publish(
+            args.path, args.target, source, args.run_id, args.attempt, lane=args.lane
+        )
 
 
 if __name__ == "__main__":

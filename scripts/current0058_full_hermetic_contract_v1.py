@@ -394,6 +394,10 @@ SUCCESSOR_CASES = (
         "test_actual0058_original_oco_predicate_compiles_and_missing_targets_never_resolve",
     ),
 )
+PG3_NATIVE_CASES = tuple(
+    (path.removesuffix(".py").replace("/", "."), name)
+    for path, _, name in (node.partition("::") for node in collection.PG3_NATIVE_NODES)
+)
 REQUIRED_CASES = (
     *base.REQUIRED_CASES,
     *live_cases.REQUIRED_CASES,
@@ -413,10 +417,7 @@ REQUIRED_CASES = (
     *STOPPED_SETUP_CASES,
     *LIVE_CONTROLLED_CLOSE_CASES,
     *RETAINED0017_OWNER_CASES,
-    (
-        "tests.integration.test_retained0017_owner_upgrade_0055_v1_pg",
-        "test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks",
-    ),
+    *PG3_NATIVE_CASES,
     *references17.CASES,
     *storage_diagnostic.CASES,
     *PAPER58_CASES,
@@ -539,19 +540,26 @@ def _require_loaded_app_sources(files):
             _need(digest(path.read_bytes()) == files.get(relative, {}).get("sha256"))
 
 
-def required_cases(mode, index):
+def required_cases(mode, index, *, native_nodes=collection.PG3_NATIVE_NODES):
     collection._mode(mode, index)
-    return (
-        REQUIRED_CASES
-        if mode == "full"
-        else ()
-        if mode == "shard"
-        else tuple(
-            case
-            for case in REQUIRED_CASES
-            if collection.selected_for(
-                mode, index, case[0].replace(".", "/") + ".py::" + case[1]
-            )
+    collection._native_nodes(native_nodes)
+    if mode == "shard":
+        return ()
+    cases = REQUIRED_CASES
+    if native_nodes != collection.PG3_NATIVE_NODES:
+        # The archived required roster grew with each separate native route.
+        absent = PG3_NATIVE_CASES[len(native_nodes) :]
+        cases = tuple(case for case in cases if case not in absent)
+    if mode == "full":
+        return cases
+    return tuple(
+        case
+        for case in cases
+        if collection.selected_for(
+            mode,
+            index,
+            case[0].replace(".", "/") + ".py::" + case[1],
+            native_nodes=native_nodes,
         )
     )
 
@@ -724,7 +732,16 @@ def measurement_environment(mode, index):
     )
 
 
-def verify_component(root, archive, *, commit, tree, manifest_sha256):
+def verify_component(
+    root,
+    archive,
+    *,
+    commit,
+    tree,
+    manifest_sha256,
+    native_nodes=collection.PG3_NATIVE_NODES,
+):
+    collection._native_nodes(native_nodes)
     verified = base._verify_component(
         sys.modules[__name__],
         root,
@@ -732,6 +749,7 @@ def verify_component(root, archive, *, commit, tree, manifest_sha256):
         commit=commit,
         tree=tree,
         manifest_sha256=manifest_sha256,
+        native_nodes=native_nodes,
     )
     # Measurement replay may import source-owned pure SQL SPEC modules late.
     # Check their actual host bytes as well; never adopt a different checkout.

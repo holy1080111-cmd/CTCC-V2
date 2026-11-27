@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import io
 import re
+import tarfile
 from pathlib import Path
 
+import pytest
 import yaml
+
+from scripts import hermetic_workflow_profile_v1 as topology
 
 WORKFLOW = (
     Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ctcc-v2-ci.yml"
@@ -81,6 +86,12 @@ def test_native_pg3_uses_exact_source_and_only_publishes_public_evidence():
     job = jobs["linux-postgres-native"]
     assert job["needs"] == ["source-profile"]
     assert job["if"] == "${{ needs.source-profile.outputs.native-pg3 == 'true' }}"
+    assert job["strategy"] == {
+        "fail-fast": False,
+        "matrix": {
+            "lane": "${{ fromJSON(needs.source-profile.outputs.native-pg3-lanes) }}"
+        },
+    }
     checkout, fetch, execute, publish = job["steps"]
     assert checkout["with"]["persist-credentials"] is False
     assert "python3 scripts/manifest.py --check" in fetch["run"]
@@ -88,7 +99,13 @@ def test_native_pg3_uses_exact_source_and_only_publishes_public_evidence():
     assert 'test "$commit" = "$GITHUB_SHA"' in execute["run"]
     assert "git show HEAD:MANIFEST.sha256" in execute["run"]
     assert '"$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"' in execute["run"]
-    assert publish["with"]["name"] == "ctcc-linux-native-pg3-${{ github.sha }}"
+    assert execute["env"] == {"CTCC_NATIVE_PG3_LANE": "${{ matrix.lane }}"}
+    assert "migration|normal-stop)" in execute["run"]
+    assert execute["run"].splitlines()[-1].strip() == '"$CTCC_NATIVE_PG3_LANE"'
+    assert publish["with"]["name"] == (
+        "ctcc-linux-native-pg3${{ matrix.lane == 'normal-stop' && '-stop' || '' }}"
+        "-${{ github.sha }}"
+    )
     temp = "${{ runner.temp }}/"
     assert publish["with"]["path"].splitlines() == [
         temp + "ctcc-source.tar",
@@ -97,6 +114,45 @@ def test_native_pg3_uses_exact_source_and_only_publishes_public_evidence():
         temp + "ctcc-native-validation/fresh-custody.json",
     ]
     assert publish["with"]["if-no-files-found"] == "error"
+
+
+def _native_lanes_from_members(members):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as stream:
+        for name, data in members.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            stream.addfile(member, io.BytesIO(data))
+    raw.seek(0)
+    with tarfile.open(fileobj=raw, mode="r:") as stream:
+        return topology._native_pg3_lanes(stream, 58, members)
+
+
+def test_archive_topology_requires_closed_stop_adoption():
+    migration = dict.fromkeys(topology.PG3_NATIVE_SOURCE_FILES, b"fixture\n")
+    stop = dict.fromkeys(topology.PG3_NATIVE_STOP_SOURCE_FILES, b"fixture\n")
+    workflow = {topology._WORKFLOW: WORKFLOW.read_bytes()}
+    selector = {
+        topology._SELECTOR: f"PG3_NATIVE_STOP_NODE = {topology.PG3_NATIVE_STOP_NODE!r}\n".encode()
+    }
+    assert _native_lanes_from_members({}) == []
+    assert _native_lanes_from_members(migration | stop | workflow) == ["migration"]
+    adopted = migration | stop | workflow | selector
+    assert _native_lanes_from_members(adopted) == ["migration", "normal-stop"]
+
+    missing_stop_resource = adopted.copy()
+    del missing_stop_resource["tests/retained_custody_fresh_stop_resource_v1.py"]
+    foreign_selector = adopted | {
+        topology._SELECTOR: b"PG3_NATIVE_STOP_NODE = 'foreign'\n"
+    }
+    malformed_workflow = adopted | {
+        topology._WORKFLOW: workflow[topology._WORKFLOW].replace(
+            b"  linux-postgres-native:", b"  unrelated-job:", 1
+        )
+    }
+    for incomplete in (missing_stop_resource, foreign_selector, malformed_workflow):
+        with pytest.raises(ValueError, match="hermetic_workflow_native_pg3_incomplete"):
+            _native_lanes_from_members(incomplete)
 
 
 def test_image_includes_core_blueprint_acceptance_inputs_explicitly() -> None:

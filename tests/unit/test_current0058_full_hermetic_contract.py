@@ -146,6 +146,52 @@ def test_source58_identity_cannot_be_relabelled_or_hidden_by_a_new_hash(change):
         contract.source_identity(identity, files, contract.canonical(files))
 
 
+@pytest.mark.parametrize("count", (0, 1, 2))
+def test_source58_native_routes_match_the_archived_roster(count):
+    collection = full.collection
+    native = collection.PG3_NATIVE_NODES
+    selected_native = native[:count]
+    ordinary = native[1].partition("::")[0] + "::test_other_stop_case"
+    nodes = [*native, ordinary]
+    docker = [*native[count:], ordinary]
+    raw = contract.canonical(
+        collection._record("postgres", 3, nodes, docker, docker, 0)
+    )
+    assert (
+        collection.verify_collection(
+            raw,
+            mode="postgres",
+            index=3,
+            report={"tests": len(docker)},
+            native_nodes=selected_native,
+        )["selected_nodeids"]
+        == docker
+    )
+    assert [
+        node
+        for node in nodes
+        if collection.selected_for("full", None, node, native_nodes=selected_native)
+    ] == nodes
+    required = full.required_cases("full", None, native_nodes=selected_native)
+    assert set(required) & set(full.PG3_NATIVE_CASES) == set(
+        full.PG3_NATIVE_CASES[:count]
+    )
+    assert not set(
+        full.required_cases("postgres", 3, native_nodes=selected_native)
+    ) & set(full.PG3_NATIVE_CASES)
+
+
+def test_source58_rejects_unrecognized_native_routes():
+    collection = full.collection
+    with pytest.raises(ValueError, match="current58_collection_invalid"):
+        collection.selected_for(
+            "postgres",
+            3,
+            collection.PG3_NATIVE_STOP_NODE,
+            native_nodes=(collection.PG3_NATIVE_STOP_NODE,),
+        )
+
+
 def test_source58_selection_executes_every_old_and_new_required_case_exactly_once():
     nodes = [
         module.replace(".", "/") + ".py::" + name
@@ -177,12 +223,18 @@ def test_source58_selection_executes_every_old_and_new_required_case_exactly_onc
             )["selected_nodeids"]
             == selected
         )
-    native = full.collection.PG3_NATIVE_NODE
-    assert native in nodes and native not in owned
-    assert full.collection.selected_for("full", None, native)
-    assert native.split("::")[0] in full.collection.postgres_paths(3)
-    assert len(owned) + 1 == len(nodes) == len(set(nodes))
-    assert {*owned, native} == set(nodes)
+    native = full.collection.PG3_NATIVE_NODES
+    assert native == (
+        full.collection.PG3_NATIVE_NODE,
+        full.collection.PG3_NATIVE_STOP_NODE,
+    )
+    assert set(native) <= set(nodes) and not set(native) & set(owned)
+    assert all(full.collection.selected_for("full", None, node) for node in native)
+    assert all(
+        node.split("::")[0] in full.collection.postgres_paths(3) for node in native
+    )
+    assert len(owned) + len(native) == len(nodes) == len(set(nodes))
+    assert {*owned, *native} == set(nodes)
     assert set(previous.CASES) <= set(full.REQUIRED_CASES)
     assert set(full.base.REQUIRED_CASES) < set(full.REQUIRED_CASES)
     assert len(full.live_cases.REQUIRED_CASES) == 28

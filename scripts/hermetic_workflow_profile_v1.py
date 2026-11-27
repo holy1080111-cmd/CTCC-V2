@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import io
 import json
@@ -20,6 +21,77 @@ PG3_NATIVE_SOURCE_FILES = frozenset(
         "scripts/native_validation/run_pg3_fresh_native_v1.py",
     }
 )
+PG3_NATIVE_MIGRATION_LANE = "migration"
+PG3_NATIVE_STOP_LANE = "normal-stop"
+PG3_NATIVE_STOP_NODE = (
+    "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+    "::test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
+)
+PG3_NATIVE_STOP_SOURCE_FILES = frozenset(
+    {
+        PG3_NATIVE_STOP_NODE.partition("::")[0],
+        "tests/retained_custody_fresh_stop_resource_v1.py",
+    }
+)
+_SELECTOR = "scripts/current0058_collection_v1.py"
+_WORKFLOW = ".github/workflows/ctcc-v2-ci.yml"
+_NATIVE_JOB = re.compile(rb"(?m)^  linux-postgres-native:[ \t]*\r?$")
+_LANE_MATRIX = re.compile(
+    rb"(?m)^        lane: \$\{\{ fromJSON\(needs\.source-profile\.outputs\.native-pg3-lanes\) \}\}[ \t]*\r?$"
+)
+
+
+def _read_source_member(stream, name):
+    member = stream.getmember(name)
+    if not member.isfile() or not 0 < member.size <= 1024 * 1024:
+        raise ValueError("hermetic_workflow_native_pg3_incomplete")
+    with stream.extractfile(member) as handle:
+        content = handle.read(member.size + 1)
+    if len(content) != member.size:
+        raise ValueError("hermetic_workflow_native_pg3_incomplete")
+    return content
+
+
+def _stop_declarations(stream, files):
+    if _SELECTOR not in files:
+        return []
+    selector = ast.parse(_read_source_member(stream, _SELECTOR))
+    return [
+        statement
+        for statement in selector.body
+        if isinstance(statement, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "PG3_NATIVE_STOP_NODE"
+            for target in statement.targets
+        )
+    ]
+
+
+def _native_pg3_lanes(stream, head, files):
+    native_files = PG3_NATIVE_SOURCE_FILES.intersection(files)
+    if native_files and (head != 58 or native_files != PG3_NATIVE_SOURCE_FILES):
+        raise ValueError("hermetic_workflow_native_pg3_incomplete")
+    lanes = [PG3_NATIVE_MIGRATION_LANE] if native_files else []
+    declarations = _stop_declarations(stream, files)
+    if not declarations:
+        return lanes
+    if (
+        not native_files
+        or len(declarations) != 1
+        or not isinstance(declarations[0].value, ast.Constant)
+        or declarations[0].value.value != PG3_NATIVE_STOP_NODE
+        or not PG3_NATIVE_STOP_SOURCE_FILES <= files.keys()
+        or _WORKFLOW not in files
+    ):
+        raise ValueError("hermetic_workflow_native_pg3_incomplete")
+    workflow = _read_source_member(stream, _WORKFLOW)
+    jobs = list(_NATIVE_JOB.finditer(workflow))
+    if len(jobs) != 1:
+        raise ValueError("hermetic_workflow_native_pg3_incomplete")
+    job_body = re.split(rb"(?m)^  \S", workflow[jobs[0].end() :], maxsplit=1)[0]
+    if len(_LANE_MATRIX.findall(job_body)) != 1:
+        raise ValueError("hermetic_workflow_native_pg3_incomplete")
+    return [*lanes, PG3_NATIVE_STOP_LANE]
 
 
 def profile(raw, *, commit, tree, archive_sha256):
@@ -41,9 +113,7 @@ def profile(raw, *, commit, tree, archive_sha256):
         if stream.pax_headers.get("comment") != commit or archive_tree(stream) != tree:
             raise ValueError("hermetic_workflow_exact_git_required")
         head, files = _archive_head(stream), archive_files(stream)
-    native_files = PG3_NATIVE_SOURCE_FILES.intersection(files)
-    if native_files and (head != 58 or native_files != PG3_NATIVE_SOURCE_FILES):
-        raise ValueError("hermetic_workflow_native_pg3_incomplete")
+        native_lanes = _native_pg3_lanes(stream, head, files)
     if head == 58:
         from scripts.current0058_hermetic_contract_v1 import migration_digest
 
@@ -60,7 +130,8 @@ def profile(raw, *, commit, tree, archive_sha256):
         else [0, 1, 2]
         if head == 57
         else [0, 1],
-        "postgres_native_pg3": bool(native_files),
+        "postgres_native_pg3": bool(native_lanes),
+        "postgres_native_pg3_lanes": native_lanes,
         "shard_indices": list(range(8)),
         "validation_admission": False,
     }

@@ -24,7 +24,16 @@ def specs_for(contract, commit):
     )
 
 
-def verify_union(profile, artifacts, *, commit, tree, manifest_sha256, native_pg3=None):
+def verify_union(
+    profile,
+    artifacts,
+    *,
+    commit,
+    tree,
+    manifest_sha256,
+    native_nodes=(),
+    verify_native=None,
+):
     contract = contract_for(profile)
     need = contract._need
     need(
@@ -36,17 +45,35 @@ def verify_union(profile, artifacts, *, commit, tree, manifest_sha256, native_pg
     need(artifacts.is_dir() and not artifacts.is_symlink())
     specs = specs_for(contract, commit)
     expected_names = {name for _, _, name in specs}
-    if native_pg3 is not None:
-        need(profile is HermeticProfileV1.CURRENT0058 and callable(native_pg3))
-        native_name = f"ctcc-linux-native-pg3-{commit}"
-        expected_names.add(native_name)
+    need(type(native_nodes) is tuple)
+    native_specs = ()
+    selection_options = {}
+    if profile is HermeticProfileV1.CURRENT0058:
+        supported = contract.collection.PG3_NATIVE_NODES
+        need(native_nodes in ((), supported[:1], supported))
+        selection_options = {"native_nodes": native_nodes}
+        native_specs = tuple(
+            zip(
+                native_nodes,
+                (
+                    f"ctcc-linux-native-pg3-{commit}",
+                    f"ctcc-linux-native-pg3-stop-{commit}",
+                )[: len(native_nodes)],
+                strict=True,
+            )
+        )
+    else:
+        need(not native_nodes)
+    need(callable(verify_native) if native_specs else verify_native is None)
+    expected_names.update(name for _, name in native_specs)
     children = list(artifacts.iterdir())
     need(
         {path.name for path in children} == expected_names
         and all(path.is_dir() and not path.is_symlink() for path in children)
     )
-    required = set(contract.REQUIRED_CASES)
-    need(bool(required) and len(required) == len(contract.REQUIRED_CASES))
+    required_cases = contract.required_cases("full", None, **selection_options)
+    required = set(required_cases)
+    need(bool(required) and len(required) == len(required_cases))
     full, common, selected_union, runs, components = None, None, set(), set(), []
     counts = {case: 0 for case in required}
     actual_profile = None
@@ -56,7 +83,12 @@ def verify_union(profile, artifacts, *, commit, tree, manifest_sha256, native_pg
         attachment = artifacts / name
         root, archive = attachment / "ctcc-validation", attachment / "ctcc-source.tar"
         verified = contract.verify_component(
-            root, archive, commit=commit, tree=tree, manifest_sha256=manifest_sha256
+            root,
+            archive,
+            commit=commit,
+            tree=tree,
+            manifest_sha256=manifest_sha256,
+            **selection_options,
         )
         need(
             type(verified) is dict
@@ -116,12 +148,12 @@ def verify_union(profile, artifacts, *, commit, tree, manifest_sha256, native_pg
         junit, selection_path = contract.component_report_paths(mode, index)
         report = shared.verify_pytest_report(
             root / junit,
-            required_cases=contract.required_cases(mode, index),
+            required_cases=contract.required_cases(mode, index, **selection_options),
             allow_unrelated_skips=mode != "postgres",
         )
         selection_raw = contract._read(root, selection_path)
         selection = contract.collection.verify_collection(
-            selection_raw, mode=mode, index=index, report=report
+            selection_raw, mode=mode, index=index, report=report, **selection_options
         )
         shared.verify_selected_junit_nodes(
             root / junit, selected, expected_sha256=report["sha256"]
@@ -168,32 +200,55 @@ def verify_union(profile, artifacts, *, commit, tree, manifest_sha256, native_pg
                 "component_validation": "PASS",
             }
         )
-    if native_pg3 is not None:
+    if native_specs:
         need(full is not None and common is not None and docker_pg3 is not None)
-        node, native_common, component = native_pg3(artifacts / native_name)
-        need(
-            node == contract.collection.PG3_NATIVE_NODE
-            and native_common == common
-            and node not in selected_union
-            and component["name"] == native_name
-        )
         postgres_paths = contract.collection.postgres_paths(3)
         pg3_roster = {
             nodeid for nodeid in full if nodeid.partition("::")[0] in postgres_paths
         }
         need(
-            node in pg3_roster
-            and set(docker_pg3) | {node} == pg3_roster
-            and len(docker_pg3) + 1 == len(pg3_roster)
+            set(docker_pg3) | set(native_nodes) == pg3_roster
+            and len(docker_pg3) + len(native_specs) == len(pg3_roster)
         )
-        path, _, name = node.partition("::")
-        case = path.removesuffix(".py").replace("/", "."), name
-        need(case in counts and counts[case] == 0)
-        counts[case] += 1
-        selected_union.add(node)
-        components.append(component)
+        fixture_ids, fixture_origins = set(), set()
+        for expected_node, native_name in native_specs:
+            node, native_common, component = verify_native(
+                artifacts / native_name, expected_node
+            )
+            need(
+                node == expected_node
+                and native_common == common
+                and node not in selected_union
+                and component["name"] == native_name
+                and component["selected_nodeid"] == node
+                and all(
+                    type(component[key]) is int and component[key] == wanted
+                    for key, wanted in (
+                        ("selected_cases", 1),
+                        ("passed_cases", 1),
+                        ("skipped_cases", 0),
+                    )
+                )
+            )
+            for key, seen in (
+                ("fixture_system_identifier_sha256", fixture_ids),
+                ("fixture_origin_sha256", fixture_origins),
+            ):
+                value = component[key]
+                need(
+                    type(value) is str
+                    and contract._SHA.fullmatch(value) is not None
+                    and value not in seen
+                )
+                seen.add(value)
+            path, _, name = node.partition("::")
+            case = path.removesuffix(".py").replace("/", "."), name
+            need(case in counts and counts[case] == 0)
+            counts[case] += 1
+            selected_union.add(node)
+            components.append(component)
         extra_summary["postgres_component_3_cases"] = len(pg3_roster)
-        extra_summary["native_postgres_component_count"] = 1
+        extra_summary["native_postgres_component_count"] = len(native_specs)
     need(
         full is not None
         and common is not None
