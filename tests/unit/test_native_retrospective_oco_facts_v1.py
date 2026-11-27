@@ -16,6 +16,7 @@ from tests.unit.test_native_ledger_contracts_v2 import (
     synthetic as synthetic,  # noqa: PLC0414 -- pytest fixture reexport.
 )
 from tests.unit.test_native_protective_exit_facts_v1 import protective_terminal
+from tests.unit.test_native_reconciliation_facts_v1 import data as original_pages
 from tests.unit.test_native_reconciliation_facts_v1 import (
     target as target,  # noqa: PLC0414 -- pytest fixture reexport.
 )
@@ -58,7 +59,10 @@ def _page(page, role, rows, *, query=None):
 def declared_retrospective_records(marked_target):
     # Borrow the declared terminal fixture's raw records only. The assessor
     # receives one newly framed batch and never sees an active OCO snapshot.
-    _, terminal = protective_terminal(marked_target)
+    original = original_pages(
+        marked_target, filled=True, exact_outgoing_query=True, dispatch_interval_ms=10
+    )
+    _, terminal = protective_terminal(marked_target, original=original)
     groups = {}
     for role, page in terminal:
         groups.setdefault(role, []).append(page)
@@ -167,6 +171,15 @@ def _mutate(records, roles, edit):
         else:
             result.append((role, page))
     return tuple(result)
+
+
+def test_retrospective_fixture_finishes_within_native_dispatch_budget(
+    marked_target, records
+):
+    # Pure unit templates have a longer intent lifetime than the PG fixture.
+    # This bound isolates the fixture's added dispatch time in either case.
+    duration = records[-1][1].eof_at - marked_target.request.origin.deadline
+    assert timedelta(0) < duration < timedelta(seconds=10)
 
 
 def test_retrospective_original_oco_uses_terminal_chain_and_keeps_prior_state_unknown(
