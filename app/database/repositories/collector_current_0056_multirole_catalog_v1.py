@@ -25,8 +25,16 @@ def verify_0056_pair(
             type(value) is not dict
             or set(value)
             != policy.CATALOG_KEYS
-            | ({"g12_0057"} if profile in (profiles.DB0057, profiles.DB0058) else set())
-            | ({"native_protective58"} if profile is profiles.DB0058 else set())
+            | (
+                {"g12_0057"}
+                if profile in (profiles.DB0057, profiles.DB0058, profiles.DB0059)
+                else set()
+            )
+            | (
+                {"native_protective58"}
+                if profile in (profiles.DB0058, profiles.DB0059)
+                else set()
+            )
             or value["schema"] != profiles.schema(profile, actual56.SCHEMA)
         ):
             current55._deny()
@@ -43,12 +51,12 @@ def verify_0056_pair(
         writer, **profiles.arguments(profile)
     )
     if (
-        profile in (profiles.DB0057, profiles.DB0058)
+        profile in (profiles.DB0057, profiles.DB0058, profiles.DB0059)
         and raw["g12_0057"] != writer["g12_0057"]
     ):
         current55._deny()
     if (
-        profile is profiles.DB0058
+        profile in (profiles.DB0058, profiles.DB0059)
         and raw["native_protective58"] != writer["native_protective58"]
     ):
         current55._deny()

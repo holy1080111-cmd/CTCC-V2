@@ -348,7 +348,11 @@ async def select_configured_demo_identity_v2(
             for purpose in (_RUNTIME_CONTROLLED, _RUNTIME_HISTORY, _RUNTIME_RECOVERY)
         ):
             head = await _observe_runtime_database_head_v2(factories)
-            if head in ("0056", "0057", "0058"):
+            _need(
+                head != "0059" or _source_use is _RUNTIME_RECOVERY,
+                "native_demo_successor_recovery_only",
+            )
+            if head in ("0056", "0057", "0058", "0059"):
                 database_profile = profiles.from_head(head)
                 _source_use = (
                     _RECOVERY_0056
@@ -596,7 +600,7 @@ async def _observe_runtime_database_head_v2(factories):
         _need(
             len(rows) == 1
             and type(rows[0]) is str
-            and rows[0] in ("0055", "0056", "0057", "0058")
+            and rows[0] in ("0055", "0056", "0057", "0058", "0059")
             and history._factory_pin(writer) == pin,
             "native_demo_runtime_database_profile_refused",
         )
@@ -661,7 +665,7 @@ def _profile_for_original_roles_0056(roles):
     _need(
         type(roles) is RestrictedNativeRoles0056WitnessV1
         and type(roles.observation) is old.RestrictedNativeRoles0056ObservationV1
-        and roles.observation.database_head in ("0056", "0057", "0058"),
+        and roles.observation.database_head in ("0056", "0057", "0058", "0059"),
         "native_demo_selector_database_profile_refused",
     )
     profile = profiles.from_head(roles.observation.database_head)
@@ -758,6 +762,10 @@ def _replay_configured_demo_recovery_identity_v2(selection, *, key):
             and type(roles) is RestrictedNativeRoles0056WitnessV1
             and _selection_database_profile_0056(selection)
             is _profile_for_original_roles_0056(roles)
+            and (
+                roles.observation.database_head != "0059"
+                or entry["purpose_0056"] is _RECOVERY_0056
+            )
             and roles.startup_admission is roles.execution_authority is False,
             "native_demo_runtime_selector_purpose_refused",
         )

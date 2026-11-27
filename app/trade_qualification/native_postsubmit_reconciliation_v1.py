@@ -3288,8 +3288,29 @@ def _recovery_committed_pages_v1(state, result):
             and pages == state["durable_observations"] == tuple(state["observations"])
         )
         return pages
+    historical = state.get("verified_retrospective_oco_flat_closure")
+    if (
+        historical is not None
+        and state.get("verified_retrospective_oco_recovery") is None
+    ):
+        from app.database.repositories import native_retrospective_oco_v59 as successor
+
+        _need(
+            type(historical) is successor.NativeRetrospectiveOCOFlatReadbackV59
+            and result.classification == successor.CLASSIFICATION
+            and result.risk_hold_retained is False
+            and result.outcome_id == historical.outcome_id
+            and result.receipt_sha256 == facts.sha(historical.assessment.receipt_json)
+            and not state["observations"]
+            and state.get("durable_observations") is None
+        )
+        # Historical readback proves the old journal, with only an initial
+        # account identity GET owned by this recovery attempt.
+        return ()
     retrospective = state.get("verified_retrospective_oco_recovery")
     if retrospective is not None:
+        from app.database.repositories import native_retrospective_oco_v59 as successor
+
         _need(
             type(retrospective) is tuple
             and len(retrospective) == 4
@@ -3297,10 +3318,23 @@ def _recovery_committed_pages_v1(state, result):
             and type(retrospective[1])
             is _retrospective_facts.NativeRetrospectiveOCOExitAssessmentV1
             and facts.sha(retrospective[1].receipt_json) == result.receipt_sha256
-            and result.risk_hold_retained is True
-            and result.classification
-            == "retrospective_original_oco_terminal_evidence_retained"
         )
+        closed = state.get("verified_retrospective_oco_flat_closure")
+        if closed is None:
+            _need(
+                result.risk_hold_retained is True
+                and result.classification
+                == "retrospective_original_oco_terminal_evidence_retained"
+            )
+        else:
+            _need(
+                type(closed) is successor.NativeRetrospectiveOCOFlatReadbackV59
+                and result.classification == successor.CLASSIFICATION
+                and result.risk_hold_retained is False
+                and result.outcome_id == closed.outcome_id
+                and retrospective[1:]
+                == (closed.assessment, closed.observations, closed.read_metadata)
+            )
         pages = retrospective[2]
         _need(
             pages
@@ -3394,6 +3428,8 @@ async def _dispose_completed_recovery_v1(service, caller, attempt, result):
         "_native_reconciliation_read_journals_v1"
     )
     fresh_gets = vars(record["client"]).get("_native_reconciliation_read_journals_v1")
+    if fresh_gets is None and pages == ():
+        fresh_gets = []
     _need(
         type(selector_gets) is list
         and len(selector_gets) == 1
@@ -4216,6 +4252,7 @@ def _replay_durable_target_for_stop_v1(source_generation, *, key):
 
 async def _run(state):
     from app.database.repositories import native_postsubmit_v1 as repository
+    from app.database.repositories import native_retrospective_oco_v59 as successor
     from app.trade_qualification import native_account_risk_assembly_v1 as account
 
     failure, stop = None, None
@@ -4227,6 +4264,21 @@ async def _run(state):
             state["target"] = await repository.read_native_target_v1(state["binding"])
             _source(state)
             if state["kind"] == "recovery":
+                if state["target"].current_state == "reconciled_flat":
+                    state["phase"] = "historical_retrospective_oco_sql_readback"
+                    closed = await successor.read_native_retrospective_oco_flat_v59(
+                        state["binding"]
+                    )
+                    if closed is not None:
+                        result = NativeReconciliationResultV1(
+                            state["target"].reservation_id,
+                            successor.CLASSIFICATION,
+                            closed.outcome_id,
+                            facts.sha(closed.assessment.receipt_json),
+                            False,
+                        )
+                        state["result"] = result
+                        return result
                 state["phase"] = "durable_original_protected_history"
                 protected_schema = _protective.protected_schema_selected_v1(
                     state["binding"]
@@ -4332,6 +4384,11 @@ async def _run(state):
                 result = await repository.record_native_retrospective_oco_data_v1(
                     state["binding"]
                 )
+                if successor.retrospective_schema_selected_v59(state["binding"]):
+                    state["phase"] = "retrospective_oco_sql_and_new_xid"
+                    result = await successor.finish_native_retrospective_oco_v59(
+                        state["binding"], result
+                    )
                 state["result"] = result
                 return result
             # Adverse/partial/future facts are evaluated only after complete

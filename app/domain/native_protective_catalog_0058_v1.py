@@ -1,13 +1,14 @@
-"""Actual DB0058 protective predicate/index/trigger metadata; DATA only.
+"""Physical protective predicate/index/trigger metadata; DATA only.
 
 Legacy55 catalog functions and their semantic own-close witness remain unchanged.
-Every captured head is physical58; this module creates no Arm or risk authority.
+The chosen profile must match the actual head in the captured catalog.
 """
 
 import hashlib
 
 from app.domain import collector_current_0055_catalog_v1 as inherited
 from app.domain import native_close_intent_catalog_v55 as index55
+from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_protective_hold_schema_v58 as schema
 from app.domain import native_protective_report_catalog_v58 as report_catalog
 from app.domain import native_protective_report_schema_v58 as report
@@ -46,6 +47,23 @@ def _deny():
     raise ValueError("native_protective58_actual_catalog_changed") from None
 
 
+def catalog_sql(profile):
+    if profile is profiles.DB0058:
+        return CATALOG_SQL
+    if profile is not profiles.DB0059:
+        _deny()
+    from app.domain import native_retrospective_oco_schema_v59 as successor
+
+    functions = FUNCTION_SQL.replace(
+        f"'{schema.FUNCTION}'", f"'{schema.FUNCTION}','{successor.FUNCTION}'"
+    )
+    indexes = INDEX_SQL.replace(
+        "'qualification_native_protective_flat_once_v58')",
+        f"'qualification_native_protective_flat_once_v58','{successor.INDEX_NAME}')",
+    )
+    return CATALOG_SQL.replace(FUNCTION_SQL, functions).replace(INDEX_SQL, indexes)
+
+
 def observe_submission58(rows, *, owner):
     if type(rows) is not list or len(rows) != 1:
         _deny()
@@ -80,8 +98,14 @@ def observe_submission58(rows, *, owner):
     return row["definition"]
 
 
-def observe_closure58(value, *, owner, configuration):
+def observe_closure58(value, *, owner, configuration, profile=profiles.DB0058):
     """Exact physical metadata only; source/closure authority is never a DATA field."""
+    if profile is profiles.DB0059:
+        from app.domain import native_retrospective_oco_schema_v59 as installed
+    elif profile is profiles.DB0058:
+        installed = schema
+    else:
+        _deny()
     if type(value) is not dict or set(value) != {"functions", "tables", "triggers"}:
         _deny()
     functions, tables, triggers = value["functions"], value["tables"], value["triggers"]
@@ -106,9 +130,9 @@ def observe_closure58(value, *, owner, configuration):
         or row["config"] != ["search_path=pg_catalog, pg_temp"]
         or row["acl_valid"] is not True
         or type(row["source"]) is not str
-        or row["source"] != schema.CURRENT_SQL.split("$$")[1]
+        or row["source"] != installed.CURRENT_SQL.split("$$")[1]
         or hashlib.sha256(row["source"].encode("utf-8")).hexdigest()
-        != schema.CURRENT_BODY_SHA256
+        != installed.CURRENT_BODY_SHA256
         or type(row["definition"]) is not str
         or not row["definition"]
     ):
@@ -285,32 +309,14 @@ def _index(row, *, owner, table_oid, name, version):
     return [name, row["definition"], row["predicate"]]
 
 
-def observe_catalog(value, *, owner, original_close):
-    if (
-        type(value) is not dict
-        or set(value) != {"head", "functions", "indexes"}
-        or value["head"] != ["0058"]
-        or type(owner) is not int
-        or not 0 < owner < 2**32
-    ):
-        _deny()
-    functions = value["functions"]
-    if (
-        type(functions) is not dict
-        or set(functions) != {"schema", "functions"}
-        or functions["schema"] != SCHEMA
-        or type(functions["functions"]) is not list
-        or len(functions["functions"]) != 1
-    ):
-        _deny()
-    row = functions["functions"][0]
+def _observe_predicate(row, *, owner, spec, acl):
     if (
         type(row) is not dict
         or set(row) != functions55.FUNCTION_KEYS
-        or row["name"] != schema.FUNCTION
+        or row["name"] != spec.FUNCTION
         or row["namespace"] != "public"
         or row["owner"] != owner
-        or row["arguments"] != schema.FUNCTION_IDENTITY
+        or row["arguments"] != spec.FUNCTION_IDENTITY
         or row["returns"] != "boolean"
         or row["language"] != "plpgsql"
         or row["security_definer"] is not False
@@ -324,17 +330,69 @@ def observe_catalog(value, *, owner, original_close):
         or row["defaults"] != 0
         or row["support_zero"] is not True
         or row["config"] != ["search_path=pg_catalog, pg_temp"]
-        or row["source"] != schema.PREDICATE_SQL.split("$ctcc$")[1]
+        or row["source"] != spec.PREDICATE_SQL.split("$ctcc$")[1]
         or hashlib.sha256(row["source"].encode()).hexdigest()
-        != schema.PREDICATE_BODY_SHA256
+        != spec.PREDICATE_BODY_SHA256
         or type(row["definition"]) is not str
         or not row["definition"]
         or row["acl_valid"] is not True
-        or row["acl"]
-        != [[0, owner, "EXECUTE", False], [owner, owner, "EXECUTE", False]]
+        or row["acl"] != acl
     ):
         _deny()
     _oid(row["oid"])
+
+
+def observe_catalog(
+    value, *, owner, original_close, profile=profiles.DB0058, writer=None
+):
+    if (
+        profile not in (profiles.DB0058, profiles.DB0059)
+        or type(value) is not dict
+        or set(value) != {"head", "functions", "indexes"}
+        or value["head"] != [profiles.head(profile)]
+        or type(owner) is not int
+        or not 0 < owner < 2**32
+    ):
+        _deny()
+    expected = {
+        "qualification_native_protected_hold_once_v58": schema.HOLD_VERSION,
+        "qualification_native_protective_flat_once_v58": schema.TERMINAL_VERSION,
+    }
+    specs = {schema.FUNCTION: (schema, 0)}
+    if profile is profiles.DB0059:
+        from app.domain import native_retrospective_oco_schema_v59 as successor
+
+        if type(writer) is not int or not 0 < writer < 2**32 or writer == owner:
+            _deny()
+        specs[successor.FUNCTION] = (successor, writer)
+        expected[successor.INDEX_NAME] = successor.TERMINAL_VERSION
+    functions = value["functions"]
+    if (
+        type(functions) is not dict
+        or set(functions) != {"schema", "functions"}
+        or functions["schema"] != SCHEMA
+        or type(functions["functions"]) is not list
+        or len(functions["functions"]) != len(specs)
+    ):
+        _deny()
+    found = {}
+    for row in functions["functions"]:
+        if (
+            type(row) is not dict
+            or row.get("name") not in specs
+            or row["name"] in found
+        ):
+            _deny()
+        spec, grantee = specs[row["name"]]
+        _observe_predicate(
+            row,
+            owner=owner,
+            spec=spec,
+            acl=sorted(
+                [[grantee, owner, "EXECUTE", False], [owner, owner, "EXECUTE", False]]
+            ),
+        )
+        found[row["name"]] = row["definition"]
     indexes = value["indexes"]
     if (
         type(indexes) is not dict
@@ -343,16 +401,10 @@ def observe_catalog(value, *, owner, original_close):
             indexes[k] != original_close[k] for k in ("tables", "columns", "triggers")
         )
         or type(indexes["indexes"]) is not list
-        or len(indexes["indexes"]) != 2
+        or len(indexes["indexes"]) != len(expected)
     ):
         _deny()
-    expected = {
-        "qualification_native_protected_hold_once_v58": schema.HOLD_VERSION,
-        "qualification_native_protective_flat_once_v58": schema.TERMINAL_VERSION,
-    }
-    if len({x["name"] for x in indexes["indexes"]}) != 2 or {
-        x["name"] for x in indexes["indexes"]
-    } != set(expected):
+    if {x["name"] for x in indexes["indexes"]} != set(expected):
         _deny()
     table_oid = _oid(original_close["tables"][0]["oid"])
     seen = set()
@@ -371,12 +423,13 @@ def observe_catalog(value, *, owner, original_close):
                 version=expected[index["name"]],
             )
         )
+    facts = {"predicate": found[schema.FUNCTION], "indexes": sorted(definitions)}
+    if profile is profiles.DB0059:
+        facts["retrospective_predicate"] = found[successor.FUNCTION]
     return {
         "predicate_body_sha256": schema.PREDICATE_BODY_SHA256,
-        "predicate_definition": row["definition"],
+        "predicate_definition": found[schema.FUNCTION],
         "indexes": sorted(definitions),
-        "definitions_sha256": hashlib.sha256(
-            canonical({"predicate": row["definition"], "indexes": sorted(definitions)})
-        ).hexdigest(),
+        "definitions_sha256": hashlib.sha256(canonical(facts)).hexdigest(),
         "execution_authority": False,
     }

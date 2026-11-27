@@ -83,7 +83,7 @@ async def observe_current0057_g12_writer_profile_v1(
     """
     try:
         head = profiles.head(profile)
-        _need(head in {"0057", "0058"})
+        _need(head in {"0057", "0058", "0059"})
         previous, delta = _plans(writer, custody, frame_reader)
         names = (writer, custody, frame_reader)
         _need(type(connection) is AsyncConnection and connection.in_transaction())
@@ -121,7 +121,11 @@ async def observe_current0057_g12_writer_profile_v1(
             )
             == (True, True)
         )
-        combined = previous + delta
+        combined = (
+            profiles.grant_plan(profile, names)
+            if profile is profiles.DB0059
+            else previous + delta
+        )
         expected = core._expected_acl(combined, roles, owner)
         targets = await core._target_oids(connection, expected, owner, granted=True)
         await core._access(connection, combined, roles, granted=True, targets=targets)
@@ -181,7 +185,7 @@ async def observe_current0057_g12_writer_profile_v1(
             "acl_shape_sha256": sha(
                 canonical({"database_head": head, "grant_plan": plan})
             ),
-            "grant_statements": 44,
+            "grant_statements": len(combined),
             "g12_grant_statements": 2,
             "inherited_native_definitions_verified": False,
             "startup_admission": False,

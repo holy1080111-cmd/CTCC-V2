@@ -501,7 +501,7 @@ def _database_profile_from_roles_v6(roles):
         type(roles) is not witness56.RestrictedNativeRoles0056WitnessV1
         or type(roles.observation)
         is not frame56.roles56.RestrictedNativeRoles0056ObservationV1
-        or roles.observation.database_head not in {"0056", "0057", "0058"}
+        or roles.observation.database_head not in {"0056", "0057", "0058", "0059"}
     ):
         _deny("controlled_account_original_database_profile_required")
     profile = database_profiles.from_head(roles.observation.database_head)

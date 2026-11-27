@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import text
 
 from app.database.repositories import native_postsubmit_v1 as journal
+from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_protective_hold_schema_v58 as schema
 from app.domain import native_submission_binding_schema_v58 as submission
 from app.domain.source_primitives import canonical, decode, sha
@@ -34,12 +35,18 @@ def protected_schema_selected_v1(binding):
     if profile is None:
         return False  # Existing independently checked physical55 adapter.
     head = profile[1].observation.database_head
-    journal.need(head in ("0056", "0057", "0058"))
-    return head == "0058"
+    journal.need(head in ("0056", "0057", "0058", "0059"))
+    return head in ("0058", "0059")
 
 
 async def _require_installed_schema(binding, session):
     """Exact installed predicate/trigger bodies; no source-only promotion."""
+    profile = profiles.DB0058
+    if binding is not None:
+        journal.need(protected_schema_selected_v1(binding))
+        profile = profiles.from_head(
+            journal._database_profile(binding)[1].observation.database_head
+        )
     rows = tuple(
         (
             await session.execute(
@@ -66,7 +73,7 @@ async def _require_installed_schema(binding, session):
         (
             "qualification_reservation_update",
             "",
-            schema.CURRENT_BODY_SHA256,
+            profiles.reservation_update_body(profile),
             False,
             ("search_path=pg_catalog, pg_temp",),
         ),

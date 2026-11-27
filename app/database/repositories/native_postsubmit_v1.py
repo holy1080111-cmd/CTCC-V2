@@ -480,6 +480,7 @@ async def _target_locked(binding, source, repository, session, scope_row, metada
                 "post_submit_native_zero_fok_flat_v1",
                 "post_submit_native_filled_flat_v1",
                 "post_submit_native_original_oco_flat_v58",
+                "post_submit_native_retrospective_oco_flat_v59",
             }
         )
         if transitions[3].reason_code == "post_submit_native_filled_flat_v1":
@@ -503,6 +504,24 @@ async def _target_locked(binding, source, repository, session, scope_row, metada
                 and type(evidence.get("outcome_id")) is str
                 and evidence.get("closure_body_sha256")
                 == protective.schema.CURRENT_BODY_SHA256
+            )
+        elif (
+            transitions[3].reason_code
+            == "post_submit_native_retrospective_oco_flat_v59"
+        ):
+            from app.database.repositories import (
+                native_retrospective_oco_v59 as retrospective,
+            )
+
+            await retrospective._require_installed_schema_v59(binding, session)
+            evidence = decode(transitions[3].evidence_json.encode(), 140000)
+            need(
+                evidence
+                == retrospective._transition_document(
+                    control.sha(evidence["outcome_id"]),
+                    control.sha(evidence["terminal_data_outcome_id"]),
+                    control.sha(evidence["assessment_sha256"]),
+                )
             )
     reserved, reserved_control, reserved_event = control_bound.replay_reserved_evidence(
         transitions[0].evidence_json, request
@@ -1310,6 +1329,7 @@ async def _retrospective_oco_rows_locked_v1(binding, parts):
             in {
                 protective.schema.HOLD_VERSION,
                 protective.schema.TERMINAL_VERSION,
+                "ctcc.native_retrospective_oco_flat_closure.v1",
                 "ctcc.native_controlled_close_intent.v1",
             }
             for row in rows

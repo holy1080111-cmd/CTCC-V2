@@ -1,27 +1,39 @@
-"""Actual public0058/TLS protective closure and restart journal mechanics.
+"""Actual isolated TLS protective closure and restart journal mechanics.
 
 Raw venue/qualification ingress is DECLARED SYNTHETIC. No native source owner,
 runtime Arm, API, order or real-account acceptance is created. Every actual
 public migration, role, source/issuer/intent/journal/closure trigger stays on.
 """
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.core.native_role_witness_0056_v1 import (
     observe_restricted_native_roles_0056_witness_v1,
 )
 from app.database.repositories import native_postsubmit_v1 as postsubmit
 from app.database.repositories import native_protective_hold_v1 as protected
+from app.demo_automation.native_server_selectors_v2 import (
+    ConfiguredNativeDemoFactoriesV2,
+)
 from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_protective_hold_schema_v58 as hold_schema
-from app.domain.source_primitives import decode, sha
+from app.domain.source_primitives import canonical, decode, sha
 from app.trade_qualification import native_postsubmit_reconciliation_v1 as native
 from app.trade_qualification import native_reconciliation_facts_v1 as facts
+from app.trade_qualification import native_retrospective_oco_facts_v1 as retrospective
 from tests.integration.native_public_protective_0058_fixture_v1 import (
     _sessions,
     declared_public_original_oco,
@@ -29,9 +41,13 @@ from tests.integration.native_public_protective_0058_fixture_v1 import (
     prepare_public_source,
     wait_until,
 )
+from tests.integration.test_gate3_fitted_candidate_custody_pg import (
+    _isolated_tls_database_config,
+)
 from tests.integration.test_native_demo_profile_0058_pg import (
     _actual58_demo_lab as _actual58_demo_lab,  # noqa: PLC0414 -- exact isolated fixture registration.
 )
+from tests.integration.test_native_protective_hold_schema_v58_pg import _upgrade
 from tests.unit import test_native_ledger_contracts_v2 as wire_fixture
 from tests.unit import test_native_reconciliation_facts_v1 as target_fixture
 from tests.unit.test_native_retrospective_oco_facts_v1 import (
@@ -40,6 +56,89 @@ from tests.unit.test_native_retrospective_oco_facts_v1 import (
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _upgrade59(connection):
+    """Install only the explicitly pinned successor after actual physical 0058."""
+    from scripts.current0059_migration_pin import successor_migration_config_v1
+
+    assert MigrationContext.configure(connection).get_current_heads() == ("0058",)
+    script = ScriptDirectory.from_config(successor_migration_config_v1(ROOT))
+    assert script.get_heads() == ["0059"]
+    context = MigrationContext.configure(
+        connection, opts={"fn": lambda heads, _: script._upgrade_revs("0059", heads)}
+    )
+    with Operations.context(context), context.begin_transaction():
+        context.run_migrations()
+    assert MigrationContext.configure(connection).get_current_heads() == ("0059",)
+
+
+@pytest.fixture
+async def _actual59_demo_lab():
+    """Disposable TLS PG only; its synthetic venue DATA grants no live authority."""
+    url, tls = _isolated_tls_database_config()
+    nonce = uuid4().hex[:12]
+    database = "ctcc_demo59_" + nonce
+    names = tuple("ctcc_demo59_" + label + "_" + nonce for label in ("w", "c", "f"))
+    admin = create_async_engine(
+        url, poolclass=NullPool, connect_args={"ssl": tls}, hide_parameters=True
+    )
+    owner, engines, created_roles, created = None, [], [], False
+    try:
+        async with admin.connect() as connection:
+            await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await connection.exec_driver_sql(f'CREATE DATABASE "{database}"')
+            created = True
+        owner = create_async_engine(
+            url.set(database=database),
+            poolclass=NullPool,
+            connect_args={"ssl": tls},
+            hide_parameters=True,
+        )
+        async with owner.begin() as connection:
+            await connection.run_sync(_upgrade)
+            await connection.run_sync(_upgrade59)
+            for name in names:
+                await connection.exec_driver_sql(
+                    f'CREATE ROLE "{name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
+                )
+                created_roles.append(name)
+                await connection.exec_driver_sql(
+                    f'GRANT CONNECT ON DATABASE "{database}" TO "{name}"'
+                )
+            for grant in profiles.grant_plan(profiles.DB0059, names):
+                await connection.exec_driver_sql(grant.sql())
+        for name in names:
+            engines.append(
+                create_async_engine(
+                    url.set(database=database, username=name),
+                    poolclass=NullPool,
+                    connect_args={"ssl": tls},
+                    hide_parameters=True,
+                )
+            )
+        factories = tuple(
+            async_sessionmaker(engine, autoflush=False, expire_on_commit=False)
+            for engine in engines
+        )
+        selected = ConfiguredNativeDemoFactoriesV2(*factories, *engines[1:])
+        yield owner, selected, names
+    finally:
+        for engine in engines:
+            await engine.dispose()
+        if owner is not None:
+            await owner.dispose()
+        try:
+            async with admin.connect() as connection:
+                await connection.execution_options(isolation_level="AUTOCOMMIT")
+                if created:
+                    await connection.exec_driver_sql(
+                        f'DROP DATABASE "{database}" WITH (FORCE)'
+                    )
+                for name in created_roles:
+                    await connection.exec_driver_sql(f'DROP ROLE IF EXISTS "{name}"')
+        finally:
+            await admin.dispose()
 
 
 @pytest.fixture
@@ -417,3 +516,268 @@ async def test_actual0058_public_changed_or_incomplete_oco_remains_durably_held(
     assert await journal.readback_held() != rejected.write_xid
     await journal.journal_data_readback("uncertain")
     assert await _guards(owner) == before
+
+
+@asynccontextmanager
+async def _marked_retrospective59(
+    monkeypatch, owner, selected, template, *, mutate=False
+):
+    """Only synthetic venue ingress; all DB0059 locks, triggers and roles are real."""
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0059
+    )
+    assert roles.observation.database_head == "0059"
+    _, item, recorded, issued, source_plan, _ = await prepare_public_source(
+        monkeypatch, owner, selected, template
+    )
+    journal, _ = await prepare_public_reservation(
+        selected,
+        item,
+        recorded,
+        issued,
+        source_plan,
+        template,
+        protected_request_sha256=sha(b"declared retrospective59 protected entry"),
+    )
+    observations = declared_retrospective_records(journal.target)
+    if mutate:
+        changed = []
+        for role, page in observations:
+            if role == "retrospective_algo_by_client":
+                rows = facts.rows(page)
+                assert len(rows) == 1
+                rows[0]["ordIdList"] = ["10002", "10003"]
+                page = replace(page, raw_body=canonical({"code": "0", "data": rows}))
+            changed.append((role, page))
+        observations = tuple(changed)
+    await wait_until(observations[-1][1].eof_at)
+    binding = object()
+    source = native.NativeReconciliationSourceContextV1(
+        None,
+        item.scope,
+        selected.writer_factory,
+        source_plan["origin"],
+        sha(b"declared fresh retrospective59 credential session"),
+        object(),
+        None,
+    )
+    state = {
+        "kind": "recovery",
+        "reservation_id": journal.target.reservation_id,
+        "observations": list(observations),
+    }
+
+    def fixture_source(actual):
+        assert actual is binding
+        return state, source
+
+    def fixture_profile(actual):
+        assert actual is binding
+        return selected, roles
+
+    async def fixture_scan(actual, raw):
+        assert actual is binding and type(raw) is bytes and raw
+
+    with monkeypatch.context() as fixture:
+        fixture.setattr(postsubmit, "_source", fixture_source)
+        fixture.setattr(postsubmit, "_database_profile", fixture_profile)
+        fixture.setattr(postsubmit, "_scan", fixture_scan)
+        try:
+            async with postsubmit._transaction(binding) as parts:
+                target = await postsubmit._target_locked(
+                    binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+                )
+                assert (target.current_state, target.current_state_revision) == (
+                    "uncertain",
+                    3,
+                )
+                state["target"] = replace(target, facts=journal.target)
+            assert await protected.read_owned_protected_history_v1(binding) is None
+            assert (
+                await postsubmit.read_native_recovery_close_history_v1(binding) is None
+            )
+            state["recovery_protected_entry_purpose"] = (
+                protected._read_recovery_protected_entry_purpose_v1(binding)
+            )
+            await postsubmit.record_native_initial_v1(binding)
+            await postsubmit.retain_native_readback_v1(binding)
+            yield binding, state, journal, roles
+        finally:
+            postsubmit._RECOVERY_HISTORY_BUFFERS_V1.pop(binding, None)
+
+
+async def test_actual0059_retrospective_oco_sql_release_and_replay(
+    monkeypatch, _actual59_demo_lab, _template
+):
+    """A valid declared exit is DATA until the genuine DB0059 terminal commit."""
+    from app.database.repositories import native_retrospective_oco_v59 as release
+    from app.domain import native_retrospective_oco_schema_v59 as schema59
+
+    owner, selected, _ = _actual59_demo_lab
+    guards_before = await _guards(owner)
+    async with _marked_retrospective59(monkeypatch, owner, selected, _template) as (
+        binding,
+        state,
+        journal,
+        roles,
+    ):
+        result = await postsubmit.record_native_retrospective_oco_data_v1(binding)
+        assert result.risk_hold_retained is True
+        assert result.execution_authority is result.order_retry_authority is False
+        original_assessment = state["verified_retrospective_oco_recovery"][1]
+        assert release.retrospective_schema_selected_v59(binding) is True
+        async with selected.writer_factory() as session, session.begin():
+            assert (
+                await session.scalar(
+                    text(
+                        "SELECT public."
+                        "qualification_native_retrospective_oco_flat_data_v59(:rid,:at)"
+                    ),
+                    {"rid": journal.target.reservation_id, "at": datetime.now(UTC)},
+                )
+                is False
+            )
+            assert (
+                await session.scalar(
+                    text(
+                        "SELECT state FROM public.qualification_reservations "
+                        "WHERE reservation_id=:rid"
+                    ),
+                    {"rid": journal.target.reservation_id},
+                )
+                == "uncertain"
+            )
+        settled = await release.finish_native_retrospective_oco_v59(binding, result)
+        assert settled.classification == retrospective.CLASSIFICATION
+        assert settled.risk_hold_retained is False
+        assert settled.execution_authority is settled.order_retry_authority is False
+        closed = state["verified_retrospective_oco_flat_closure"]
+        assert closed.outcome_id == settled.outcome_id
+        assert closed.terminal_data_outcome_id == result.outcome_id
+        assert closed.assessment.receipt_json == original_assessment.receipt_json
+        async with selected.writer_factory() as session, session.begin():
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT sequence,outcome_id,previous_sha256,"
+                        "capture_json::jsonb->>'version' AS version,xmin::text "
+                        "FROM public.qualification_submission_outcomes "
+                        "WHERE reservation_id=:rid ORDER BY sequence"
+                    ),
+                    {"rid": journal.target.reservation_id},
+                )
+            ).all()
+            status = (
+                await session.execute(
+                    text(
+                        "SELECT state,state_revision FROM "
+                        "public.qualification_reservations "
+                        "WHERE reservation_id=:rid"
+                    ),
+                    {"rid": journal.target.reservation_id},
+                )
+            ).one()
+            transition = (
+                await session.execute(
+                    text(
+                        "SELECT reason_code,evidence_json::jsonb AS evidence,"
+                        "xmin::text FROM public.qualification_reservation_transitions "
+                        "WHERE reservation_id=:rid AND state_revision=4"
+                    ),
+                    {"rid": journal.target.reservation_id},
+                )
+            ).one()
+            reader_xid = await session.scalar(text("SELECT pg_current_xact_id()::text"))
+        data, closure = rows[-2:]
+        assert (data.version, closure.version) == (
+            "ctcc.native_retrospective_oco_terminal_journal_data.v1",
+            schema59.TERMINAL_VERSION,
+        )
+        assert data.sequence + 1 == closure.sequence
+        assert closure.previous_sha256 == data.outcome_id == result.outcome_id
+        assert closure.outcome_id == settled.outcome_id
+        assert closure.xmin == transition.xmin
+        assert closure.xmin != str(int(reader_xid) % (2**32))
+        assert tuple(status) == ("reconciled_flat", 4)
+        assert transition.reason_code == schema59.TRANSITION_REASON
+        assert transition.evidence["outcome_id"] == closure.outcome_id
+        assert transition.evidence["terminal_data_outcome_id"] == data.outcome_id
+        assert not any(
+            row.version
+            in (
+                hold_schema.HOLD_VERSION,
+                hold_schema.TERMINAL_VERSION,
+                "ctcc.native_controlled_close_intent.v1",
+            )
+            for row in rows
+        )
+        assert closed.read_metadata[8] != reader_xid
+        assert await _guards(owner) == guards_before
+        assert (
+            await observe_restricted_native_roles_0056_witness_v1(
+                selected, source=ROOT, profile=profiles.DB0059
+            )
+        ) == roles
+
+
+async def test_actual0059_changed_retrospective_child_never_releases_risk(
+    monkeypatch, _actual59_demo_lab, _template
+):
+    """Changed synthetic raw child evidence cannot produce terminal SQL DATA."""
+    from app.trade_qualification.native_reconciliation_facts_v1 import (
+        NativeReconciliationFactsError,
+    )
+
+    owner, selected, _ = _actual59_demo_lab
+    guards_before = await _guards(owner)
+    async with _marked_retrospective59(
+        monkeypatch, owner, selected, _template, mutate=True
+    ) as (binding, state, journal, _roles):
+        with pytest.raises(NativeReconciliationFactsError):
+            await postsubmit.record_native_retrospective_oco_data_v1(binding)
+        assert "verified_retrospective_oco_recovery" not in state
+        async with selected.writer_factory() as session, session.begin():
+            assert (
+                await session.scalar(
+                    text(
+                        "SELECT public."
+                        "qualification_native_retrospective_oco_flat_data_v59(:rid,:at)"
+                    ),
+                    {"rid": journal.target.reservation_id, "at": datetime.now(UTC)},
+                )
+                is False
+            )
+            status = (
+                await session.execute(
+                    text(
+                        "SELECT state,state_revision FROM "
+                        "public.qualification_reservations "
+                        "WHERE reservation_id=:rid"
+                    ),
+                    {"rid": journal.target.reservation_id},
+                )
+            ).one()
+            assert tuple(status) == ("uncertain", 3)
+            assert (
+                await session.scalar(
+                    text(
+                        "SELECT count(*) FROM "
+                        "public.qualification_reservation_transitions "
+                        "WHERE reservation_id=:rid AND state_revision=4"
+                    ),
+                    {"rid": journal.target.reservation_id},
+                )
+                == 0
+            )
+            assert (
+                await session.scalar(
+                    text(
+                        "SELECT count(*) FROM public.qualification_submission_outcomes "
+                        "WHERE reservation_id=:rid AND capture_json::jsonb->>'version'="
+                        "'ctcc.native_retrospective_oco_flat_closure.v1'"
+                    ),
+                    {"rid": journal.target.reservation_id},
+                )
+                == 0
+            )
+        assert await _guards(owner) == guards_before

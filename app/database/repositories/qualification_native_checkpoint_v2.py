@@ -53,18 +53,12 @@ def _profile_for_original_roles_v1(roles):
     ):
         _deny("ledger56_checkpoint_original_roles_required")
     observed = roles.observation
-    profile = (
-        profiles.DB0056
-        if observed.database_head == "0056"
-        else profiles.DB0057
-        if observed.database_head == "0057"
-        else profiles.DB0058
-        if observed.database_head == "0058"
-        else None
-    )
+    try:
+        profile = profiles.from_head(observed.database_head)
+    except ValueError:
+        _deny("ledger56_checkpoint_original_roles_required")
     if (
-        profile is None
-        or roles.schema
+        roles.schema
         != profiles.schema(
             profile, "ctcc.native_only.restricted0056_runtime_witness.v1"
         )
