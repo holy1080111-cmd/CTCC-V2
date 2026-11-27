@@ -382,7 +382,10 @@ async def observe_restricted_native_roles_0056_v1(
                     session, names[1], **profiles.arguments(profile)
                 )
                 custody_sha = await raw_custody._catalog(
-                    session, report_only_0060=profile is profiles.DB0060
+                    session,
+                    **(
+                        {"report_only_0060": True} if profile is profiles.DB0060 else {}
+                    ),
                 )
                 _need(_is_digest(custody_sha))
             writer_after = await _recheck_granted_writer(

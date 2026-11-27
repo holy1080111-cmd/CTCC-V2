@@ -1,7 +1,9 @@
 """Actual isolated PostgreSQL 0059 closure and 0060 DATA-only reporting."""
 
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from traceback import walk_tb
 
 import pytest
 from alembic.migration import MigrationContext
@@ -36,6 +38,27 @@ from tests.integration.test_native_original_oco_public_0058_pg import (
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@contextmanager
+def _sanitized_local_failure():
+    """Retain source locations through redacted production refusals in this TLS lab."""
+    try:
+        yield
+    except Exception as error:  # noqa: BLE001 -- copy only staged source locations.
+        locations = []
+        seen = set()
+        while error is not None and id(error) not in seen and len(seen) < 8:
+            seen.add(id(error))
+            for frame, line in walk_tb(error.__traceback__):
+                path = Path(frame.f_code.co_filename)
+                if path.is_relative_to(ROOT):
+                    locations.append(f"{path.relative_to(ROOT).as_posix()}:{line}")
+            error = error.__cause__ or error.__context__
+        pytest.fail(
+            "isolated report refusal through " + " ".join(locations[-16:]),
+            pytrace=False,
+        )
 
 
 def _upgrade60(connection):
@@ -131,9 +154,10 @@ async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
         for name in names[1:]:
             assert await connection.scalar(access, {"login": name}) is False
 
-    roles = await observe_restricted_role_identity_0056_v2(
-        selected, source=ROOT, profile=profile
-    )
+    with _sanitized_local_failure():
+        roles = await observe_restricted_role_identity_0056_v2(
+            selected, source=ROOT, profile=profile
+        )
     assert roles.execution_authority is roles.startup_admission is False
     root = tmp_path / "private-report-outbox"
     root.mkdir(mode=0o700)
@@ -160,7 +184,8 @@ async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
         assert projected.database_head == "0060"
         return spool, projected
 
-    first = await cycle()
+    with _sanitized_local_failure():
+        first = await cycle()
     rows, final, saved = await _evidence_snapshot(selected, settled.reservation_id)
     assert rows[:-2] == old_rows and final == old_final
     forensic, ready = rows[-2:]
