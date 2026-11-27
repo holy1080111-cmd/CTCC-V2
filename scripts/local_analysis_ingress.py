@@ -6,6 +6,7 @@ import asyncio
 import http.client
 import os
 import re
+import signal
 import socket
 import sys
 
@@ -47,6 +48,8 @@ async def _relay(
 
 async def _serve() -> None:
     connections = 0
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
 
     async def handle(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -61,11 +64,17 @@ async def _serve() -> None:
         finally:
             connections -= 1
 
-    server = await asyncio.start_server(
-        handle, host="0.0.0.0", port=8000, family=socket.AF_INET, backlog=32
-    )
-    async with server:
-        await server.serve_forever()
+    if os.name == "posix":
+        loop.add_signal_handler(signal.SIGTERM, stop.set)
+    try:
+        server = await asyncio.start_server(
+            handle, host="0.0.0.0", port=8000, family=socket.AF_INET, backlog=32
+        )
+        async with server:
+            await stop.wait()
+    finally:
+        if os.name == "posix":
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 def _check_backend() -> bool:
