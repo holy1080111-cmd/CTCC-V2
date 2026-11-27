@@ -9,50 +9,20 @@ reported; no restricted/runtime owner or credential proof is inferred.
 from uuid import uuid4
 
 import pytest
-from alembic.config import Config
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
-from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from scripts import canonical0055_catalog_reference_v1 as reference
-from scripts import current_contract_source_scopes_v1 as scopes
 from scripts import native_owner_heap_am_v1 as storage
+from scripts.paper58_container_provision_database_v1 import (
+    upgrade_fresh_canonical55_v1 as _upgrade_canonical55,
+)
 from tests.integration.test_gate3_fitted_candidate_custody_pg import (
     _isolated_tls_database_config,
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
-
-
-def _upgrade_canonical55(connection):
-    import app.database.models  # noqa: F401 - same registration as migrations/env.py
-    from app.database.base import Base
-
-    scope = scopes.database0055_source_scope(reference.ROOT)
-    config = Config(str(reference.ROOT / "alembic.ini"))
-    config.set_main_option("path_separator", "os")
-    config.set_main_option("script_location", str(reference.ROOT / "migrations"))
-    graph = ScriptDirectory.from_config(config)
-    assert graph.get_heads() == [scope.actual_source_head] == ["0058"]
-    assert not MigrationContext.configure(connection).get_current_heads()
-    migration = MigrationContext.configure(
-        connection,
-        opts={
-            "fn": lambda heads, _: graph._upgrade_revs("0055", heads),
-            "target_metadata": Base.metadata,
-            "compare_type": True,
-        },
-    )
-    with Operations.context(migration), migration.begin_transaction():
-        migration.run_migrations()
-    assert MigrationContext.configure(connection).get_current_heads() == ("0055",)
-    assert (
-        scopes.verify_database_scope(connection, reference.ROOT, scope)["database_head"]
-        == "0055"
-    )
 
 
 @pytest.fixture

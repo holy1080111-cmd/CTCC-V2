@@ -23,7 +23,7 @@ from scripts import manifest
 
 _SOURCE = Path(__file__).resolve().parents[1]
 _TEMPLATE = _SOURCE / "config/compose.local-analysis.template.yaml"
-_SECRET_NAMES = ("postgres_password", "database_url", "api_token")
+_SECRET_NAMES = ("postgres_password", "api_token")
 _MEMBERS = frozenset(
     (*_SECRET_NAMES, "compose.env", "compose.yaml", "installation.json")
 )
@@ -200,10 +200,8 @@ def prepare(*, host_port: int = 8100) -> dict[str, object]:
     install_id = root.name[-32:]
     password = secrets.token_hex(32).encode("ascii")
     token = secrets.token_urlsafe(48).encode("ascii")
-    database_url = b"postgresql+asyncpg://ctcc:" + password + b"@postgres:5432/ctcc"
     secret_bytes = {
         "postgres_password": password,
-        "database_url": database_url,
         "api_token": token,
     }
     secret_hashes = {
@@ -222,7 +220,7 @@ def prepare(*, host_port: int = 8100) -> dict[str, object]:
     )
     compose_sha = _new_file(root / "compose.yaml", compose, secret=False)
     metadata = {
-        "schema": "ctcc.local_analysis.installation.v1",
+        "schema": "ctcc.local_analysis.installation.v2",
         "installation_id": install_id,
         "host_port": host_port,
         "source_root": _SOURCE.as_posix(),
@@ -268,7 +266,7 @@ def verify(root: Path) -> dict[str, object]:
             "exchange_credentials_present",
             "trading_enabled",
         }
-        and metadata["schema"] == "ctcc.local_analysis.installation.v1"
+        and metadata["schema"] == "ctcc.local_analysis.installation.v2"
         and metadata["exchange_credentials_present"] is False
         and metadata["trading_enabled"] is False
         and metadata["installation_id"] == root.name[-32:]
@@ -298,11 +296,8 @@ def verify(root: Path) -> dict[str, object]:
             for name in _SECRET_NAMES
         )
         and re.fullmatch(rb"[0-9a-f]{64}", secrets_raw["postgres_password"]) is not None
-        and len(secrets_raw["api_token"]) >= 48
-        and secrets_raw["database_url"]
-        == b"postgresql+asyncpg://ctcc:"
-        + secrets_raw["postgres_password"]
-        + b"@postgres:5432/ctcc"
+        and re.fullmatch(rb"[A-Za-z0-9_-]{48,128}", secrets_raw["api_token"])
+        is not None
     )
     expected_compose = _render(
         template,
@@ -318,11 +313,15 @@ def verify(root: Path) -> dict[str, object]:
         and _read_regular(root / "compose.yaml", 32_768) == expected_compose
     )
     return {
-        "schema": "ctcc.local_analysis.installation_check.v1",
+        "schema": "ctcc.local_analysis.installation_check.v2",
         "status": "CONFIGURATION_VERIFIED_STARTUP_UNACCEPTED",
         "installation_root": str(root),
         "installation_id": metadata["installation_id"],
         "project_name": "ctcc-analysis-" + metadata["installation_id"],
+        "source_commit": commit,
+        "source_tree": tree,
+        "source_manifest_sha256": manifest_sha,
+        "host_port": metadata["host_port"],
         "compose_file": str(root / "compose.yaml"),
         "dashboard_url": f"http://127.0.0.1:{metadata['host_port']}/dashboard",
         "readiness_url": f"http://127.0.0.1:{metadata['host_port']}/readiness",
@@ -337,14 +336,27 @@ def main(argv: list[str] | None = None) -> int:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--prepare", action="store_true")
     action.add_argument("--check", type=Path)
+    action.add_argument("--provision-fresh", type=Path, metavar="INSTALLATION")
     parser.add_argument("--host-port", type=int, default=8100)
     try:
         args = parser.parse_args(argv)
-        result = (
-            prepare(host_port=args.host_port)
-            if args.prepare
-            else verify(args.check.absolute())
-        )
+        if args.prepare:
+            result = prepare(host_port=args.host_port)
+        elif args.check is not None:
+            result = verify(args.check.absolute())
+        else:
+            root = args.provision_fresh.absolute()
+            verified = verify(root)
+            from scripts.provision_paper58_docker_v1 import (
+                Paper58DockerProvisionRefused,
+                provision_fresh,
+            )
+
+            try:
+                result = provision_fresh(root, verified)
+            except Paper58DockerProvisionRefused as error:
+                print(json.dumps({"status": "REFUSED", "code": str(error)}))
+                return 1
     except Exception:  # noqa: BLE001 -- fixed refusal, no private values or paths
         print('{"status":"REFUSED","code":"local_analysis_installation_refused"}')
         return 1

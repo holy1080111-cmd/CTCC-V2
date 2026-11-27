@@ -1,72 +1,103 @@
 # Local analysis installation
 
-The generated Compose starts the owned Paper application after validating the
-read-only image source, the private Paper profile, and the configured DB0058
-cluster. Preparation and configuration checks do not open the database, run
-migrations, or start the API. They report
-`CONFIGURATION_VERIFIED_STARTUP_UNACCEPTED`.
-
-The intended installation runs the CTCC dashboard, offline analysis and
-persistent Paper ledger on this PC without OKX, Demo or Live execution. Its
-generated Compose file retains the dedicated loopback relay, internal API/PG/
-Redis network and separate persistent volumes. It never reads the host `.env`
-or an OKX key. The API command now uses the same closed container entry point
-as the canonical Docker image; it never automatically upgrades the database.
+This installation is designed for the CTCC dashboard, offline analysis, and
+persistent manual Paper on this PC. It uses a dedicated DB0058 cluster and
+keeps Demo, Live, and automatic Paper execution disabled. Docker runtime
+acceptance remains pending.
 
 Use the [Windows offline viewer](offline_snapshot_only_windows.md) for snapshot
 analysis without Docker or Paper state.
 
-## Prepare and verify
+## Prepare and check
 
-From a clean CTCC Git checkout with Python 3.12 available:
+Use Windows with Python 3.12 and a clean checkout of the exact CTCC source you
+intend to run. Prepare a new private installation directory.
 
 ```powershell
 py -3.12 -B -m scripts.prepare_local_analysis_installation --prepare
 ```
 
-The command verifies `MANIFEST.sha256` and the exact Git commit and tree, then creates a new owner-only installation directory under `%LOCALAPPDATA%`. It prints the installation path and dashboard address, but no token or password. Keep that directory: it contains the local database password, API token, rendered Compose file, an empty `compose.env`, and their verification record. Preparation does not start Docker. The image build labels carry the exact Git commit and tree.
+The installer verifies the Git commit, tree, and `MANIFEST.sha256`. It creates
+an owner-only directory under `%LOCALAPPDATA%` containing the API token,
+PostgreSQL maintenance password, rendered Compose file, empty `compose.env`,
+and installation record. Record the returned `installation_root` and
+`project_name`. Preparation and checking report
+`CONFIGURATION_VERIFIED_STARTUP_UNACCEPTED` without starting Docker or
+connecting to PostgreSQL.
 
-Before each start, check the same directory again:
+Set the following variables from the preparation result and check the same
+directory. Use this check again before each normal start.
 
 ```powershell
-py -3.12 -B -m scripts.prepare_local_analysis_installation --check "<installation directory>"
-docker compose --env-file "<installation directory>\compose.env" --project-directory "<installation directory>" -p "ctcc-analysis-<installation ID>" -f "<installation directory>\compose.yaml" config --quiet
+$Install = '<installation_root>'
+$Project = '<project_name>'
+py -3.12 -B -m scripts.prepare_local_analysis_installation --check "$Install"
+docker compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" config --quiet
 ```
 
-Both checks must pass. The first check refuses changed files, extra files, a changed source manifest, and an incorrect private directory. The Compose file contains paths to secrets, not their values.
+Both checks must pass. The installer verifies the private directory, exact
+file set, generated Compose, and matching source checkout. Keep its token and
+password files private.
+
+## Provision once
+
+Start local Docker Desktop in Linux-container mode on an amd64 engine. Run
+first-time provisioning explicitly for the new prepared directory.
+
+```powershell
+py -3.12 -B -m scripts.prepare_local_analysis_installation --provision-fresh "$Install"
+```
+
+The command rechecks the installation and exact source, builds the application
+image, and uses the pinned PostgreSQL image. The build and image pull can fetch
+public dependencies. Provisioning allocates three fresh external volumes for
+this installation.
+
+- `<project_name>-postgres-data` holds the dedicated PostgreSQL data.
+- `<project_name>-postgres-tls` holds the PostgreSQL TLS files and client
+  authentication rules.
+- `<project_name>-paper-profile` holds the verified Paper profile and private
+  API and database connection files.
+
+The setup workers create the private TLS CA and a PostgreSQL certificate for
+the internal hostname `postgres`. They generate the owner and restricted
+actor passwords inside the provisioning containers and use SCRAM
+authentication. The dedicated database follows the verified canonical DB0055
+catalog through revision `0058`. Provisioning checks the complete catalog and
+exact Paper privileges, then writes the bound profile. It shuts down the
+bootstrap PostgreSQL process, independently verifies clean data-directory
+control state, and publishes the final `pg_hba.conf`. Cleanup removes the
+exited temporary containers and the provisioning network.
+
+Wait for `PAPER58_PROVISIONED_STARTUP_UNACCEPTED`. This receipt covers the
+provisioned database and verified clean stop. The next step verifies startup
+against that database. If provisioning is refused or interrupted, retain the
+installation directory, receipt or refusal output, and any volumes it
+created. A cleanup failure can occur after a valid database has been created
+and the workers have exited. Keep the installation pending for a separate
+maintenance review. Fresh provisioning requires an unused installation.
 
 ## Start and use
 
-The generated project references three external volumes named
-`ctcc-analysis-<installation ID>-postgres-data`, `-postgres-tls`, and
-`-paper-profile`. PostgreSQL starts directly on the existing data directory.
-First-time provisioning of the dedicated cluster, exact DB0058 catalog and
-restricted Paper actor is a separate maintenance operation. Creating empty
-volumes or rebuilding the image leaves startup refused. The container
-provisioning workflow still requires acceptance on Docker.
+After first-time provisioning succeeds, start the checked project.
 
-The TLS volume contains `server.pem` and `server.key` for the dedicated
-PostgreSQL listener. The certificate must cover the internal `postgres` DNS
-name. Give the private key to the PostgreSQL container's user with mode `0600`.
-The dedicated data volume must accept the allocated owner and actor logins
-over TLS on the private network. The generated bootstrap password is used for
-the PostgreSQL health check.
+```powershell
+docker compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" up -d --wait --no-build
+```
 
-The Paper profile volume is mounted read-only. It contains
-`paper-profile.json`, `api_token`, `paper_owner_database_url`,
-`paper_actor_database_url`, and `pg-ca.pem`, owned by the image's `ctcc`
-user. Protect the directory with mode `0700` or `0500` and the files with
-mode `0600` or `0400`. Use profile schema
-`ctcc.paper58.owned_linux_container_profile.v1`. It records the source manifest
-hash, public port, the three secret-file hashes, the CA hash, and the measured
-cluster system hash and database, owner and actor OIDs. The API binds only the
-Unix socket. The separate ingress publishes the verified local port.
+PostgreSQL starts directly from the provisioned data volume. The API verifies
+the read-only profile, the image source, and the server, database, and role
+identities before recovering Paper. The API listens on a Unix socket. Its
+internal network with PostgreSQL and Redis has no external egress. A separate
+relay forwards requests from the published loopback port to the API socket.
 
-After successful startup and readiness, open the dashboard address printed
-during preparation. The default is `http://127.0.0.1:8100/dashboard`; readiness
-is `http://127.0.0.1:8100/readiness`. The dashboard uses the private
-`api_token` supplied in the Paper profile. Keep it out of chat, screenshots,
-and reports. The local API uses it in the `X-CTCC-Token` header.
+Open the dashboard address printed during preparation after `/readiness`
+reports `ready` for database head `0058`. The default addresses are
+`http://127.0.0.1:8100/dashboard` and
+`http://127.0.0.1:8100/readiness`. The dashboard uses the `api_token` file in
+your private Windows installation directory. Use the same token as the
+`X-CTCC-Token` header for local API requests. Keep it out of chat,
+screenshots, and reports.
 
 Manual Paper activity uses the same API token and persists through PostgreSQL across restarts. Automatic Paper ticks and execution stay off. To analyze historical data, select an exported MarketSnapshot JSON file. CTCC recomputes the analysis at its recorded capture time. To cancel or close, first read the local Paper ledger. Select the pending order or open position, enter an explicit close price when applicable, and confirm the action with the local token. The page uses only the local server. Readiness and the dashboard do not establish trading or market-data completeness.
 
@@ -120,18 +151,25 @@ These exports carry no trading eligibility or historical availability claim.
 
 ## Stop, preserve, recover
 
+Use the same installation directory and project name.
+
 ```powershell
-docker compose --env-file "<installation directory>\compose.env" --project-directory "<installation directory>" -p "ctcc-analysis-<installation ID>" -f "<installation directory>\compose.yaml" down
+docker compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" down
 ```
 
-Do not add `-v`: PostgreSQL and Redis use installation-specific named volumes that retain local state. Do not delete the private installation directory while these volumes are in use. Re-running `--prepare` creates a different installation and does not overwrite one. Re-running `--check` verifies an existing installation without changing it.
+Use this command without `-v` to retain the project volumes. Keep the private
+installation directory along with the external PostgreSQL data, TLS, and
+Paper profile volumes. These resources belong to the exact installation that
+created them. The next normal start uses `--check` and `up -d --wait --no-build` with the
+same directory and source. First-time provisioning applies only to a fresh
+installation.
 
 Keep the exact old source checkout when trying a newer CTCC commit. Stop the
-old project and retain its private installation directory and named volumes.
-Back up both stopped volumes and verify the backup independently before
-changing source. A new source is prepared with new volumes. If it fails, the
-old source, installation directory and volumes can be restarted together.
-The installer does not migrate saved Paper state across source versions.
+old project and verify backups of its stopped volumes and private installation
+directory independently before changing source. A new source uses a new
+installation with its own volumes. For rollback, start the old source,
+directory, and volumes together. Moving existing Paper state to another
+source version requires a separate reviewed migration.
 
 ## Save and review the Paper ledger offline
 
@@ -161,5 +199,3 @@ from the Paper view, and recomputes the existing durable Paper state
 checksum. The export captures the local API view at the time of the two
 reads. Keep the original Paper database and recovery journal for service
 restart and full database recovery.
-
-This is a local analysis profile. It does not implement the separate DB0056 native trading deployment, grant privileges, Arm trading, or send orders. Building the pinned image may fetch locked build dependencies; the API and storage services use the internal network during operation. Actual Docker startup, volume persistence, and Windows bind-mount access need runtime acceptance on the target machine.

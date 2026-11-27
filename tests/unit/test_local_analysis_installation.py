@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 import yaml
@@ -36,10 +38,16 @@ def test_rendered_compose_is_local_analysis_only(monkeypatch, tmp_path: Path) ->
     result = installer.prepare(host_port=18100)
 
     assert result["status"] == "CONFIGURATION_VERIFIED_STARTUP_UNACCEPTED"
+    assert result["schema"] == "ctcc.local_analysis.installation_check.v2"
+    assert result["source_commit"] == "b" * 40
+    assert result["source_tree"] == "c" * 40
+    assert result["source_manifest_sha256"] == "a" * 64
+    assert result["host_port"] == 18100
     assert result["project_name"] == "ctcc-analysis-" + "1" * 32
     assert result["docker_started"] is False
     assert result["trading_enabled"] is False
     assert {path.name for path in root.iterdir()} == installer._MEMBERS
+    assert not (root / "database_url").exists()
     compose_raw = (root / "compose.yaml").read_bytes()
     compose = yaml.safe_load(compose_raw)
     assert compose["name"] == "ctcc-analysis-" + "1" * 32
@@ -129,8 +137,15 @@ def test_rendered_compose_is_local_analysis_only(monkeypatch, tmp_path: Path) ->
         "ssl_cert_file=/run/ctcc-postgres-tls/server.pem",
         "-c",
         "ssl_key_file=/run/ctcc-postgres-tls/server.key",
+        "-c",
+        "hba_file=/run/ctcc-postgres-tls/pg_hba.conf",
+        "-c",
+        "password_encryption=scram-sha-256",
+        "-c",
+        "unix_socket_directories=",
     ]
     assert postgres["secrets"] == ["analysis_postgres_password"]
+    assert "PGSSLMODE=require" in postgres["healthcheck"]["test"][1]
     assert postgres["volumes"] == [
         "postgres_data:/var/lib/postgresql/data",
         "postgres_tls:/run/ctcc-postgres-tls:ro",
@@ -153,6 +168,45 @@ def test_rendered_compose_is_local_analysis_only(monkeypatch, tmp_path: Path) ->
     assert settings.api_token_is_safe
     assert not settings.okx_demo_enabled and not settings.okx_live_enabled
     assert installer.verify(root) == result
+
+
+def test_provision_requires_explicit_operation_and_verified_installation(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    from scripts.provision_paper58_docker_v1 import Paper58DockerProvisionRefused
+
+    root = tmp_path / ("ctcc-analysis-" + "6" * 32)
+    _fixture_install(monkeypatch, root)
+    calls = []
+    report = {"status": "PROVISIONED_FIXTURE", "execution_authority": False}
+
+    def provision_fresh(installation, verified):
+        calls.append((installation, verified))
+        return report
+
+    broker = ModuleType("scripts.provision_paper58_docker_v1")
+    broker.provision_fresh = provision_fresh
+    broker.Paper58DockerProvisionRefused = Paper58DockerProvisionRefused
+    monkeypatch.setitem(sys.modules, broker.__name__, broker)
+
+    assert installer.main(["--prepare", "--host-port", "18103"]) == 0
+    verified = json.loads(capsys.readouterr().out)
+    assert installer.main(["--check", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out) == verified
+    assert calls == []
+
+    assert installer.main(["--provision-fresh", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out) == report
+    assert calls == [(root, verified)]
+
+    with (root / "compose.yaml").open("ab") as handle:
+        handle.write(b"\n")
+    assert installer.main(["--provision-fresh", str(root)]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "REFUSED",
+        "code": "local_analysis_installation_refused",
+    }
+    assert calls == [(root, verified)]
 
 
 def test_recheck_refuses_secret_or_compose_tamper(monkeypatch, tmp_path: Path) -> None:
@@ -191,6 +245,7 @@ def test_metadata_contains_hashes_and_no_secrets(monkeypatch, tmp_path: Path) ->
     _fixture_install(monkeypatch, root)
     installer.prepare()
     metadata = json.loads((root / "installation.json").read_bytes())
+    assert metadata["schema"] == "ctcc.local_analysis.installation.v2"
     assert metadata["source_manifest_sha256"] == "a" * 64
     assert metadata["source_commit"] == "b" * 40
     assert metadata["source_tree"] == "c" * 40

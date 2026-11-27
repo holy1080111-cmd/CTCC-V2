@@ -5,88 +5,18 @@ No schema/role/runtime permission is inferred for a later restricted actor.
 """
 
 import pytest
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
-from alembic.script import ScriptDirectory
-from sqlalchemy import text
 
-from scripts import native_owner_heap_am_v1 as storage
 from scripts import paper58_catalog_reference_v1 as reference
+from scripts.paper58_container_provision_database_v1 import (
+    observe_fresh_native55_predecessor_v1 as _native55_predecessor,
+)
+from scripts.paper58_container_provision_database_v1 import (
+    upgrade_fresh_original55_to58_v1 as _upgrade_original55_to58,
+)
 from tests.integration import test_canonical0055_catalog_reference_v1_pg as original55
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 _canonical_fresh55 = original55._canonical_fresh55
-
-
-def _upgrade_original55_to58(connection):
-    import app.database.models  # noqa: F401 -- genuine migration naming context
-    from app.database.base import Base
-
-    root = reference.source.ROOT
-    graph = ScriptDirectory(str(root / "migrations"))
-    assert graph.get_heads() == ["0058"]
-    assert MigrationContext.configure(connection).get_current_heads() == ("0055",)
-    context = MigrationContext.configure(
-        connection,
-        opts={
-            "fn": lambda heads, _: graph._upgrade_revs("0058", heads),
-            "target_metadata": Base.metadata,
-            "compare_type": True,
-        },
-    )
-    # No migration helper, query result, role flag, row or source guard is
-    # replaced. Original actual catalog-dependent preconditions remain on.
-    with Operations.context(context), context.begin_transaction():
-        context.run_migrations()
-    assert MigrationContext.configure(connection).get_current_heads() == ("0058",)
-
-
-async def _native55_predecessor(owner):
-    from app.domain import collector_current_0055_catalog_v1 as native55
-
-    async with owner.connect() as connection, connection.begin():
-        for query in (
-            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY",
-            "SET LOCAL search_path TO pg_catalog, public, pg_temp",
-            "SET LOCAL TIME ZONE 'UTC'",
-            "SET LOCAL synchronous_commit='on'",
-            "SET LOCAL lock_timeout='1000ms'",
-            "SET LOCAL statement_timeout='30000ms'",
-        ):
-            await connection.exec_driver_sql(query)
-        await storage.lock_native_owner_marker_v1(connection)
-        for query in reference.raw_safety_queries_v1():
-            assert await connection.scalar(text(query)) is True
-        names = tuple(
-            (
-                await connection.execute(
-                    text(
-                        "SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c "
-                        "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-                        "WHERE n.nspname='public' AND c.relkind='r' "
-                        'ORDER BY c.relname COLLATE pg_catalog."C"'
-                    )
-                )
-            ).scalars()
-        )
-        assert 48 < len(names) <= 105
-        assert all(
-            type(name) is str and reference._NAME.fullmatch(name) for name in names
-        )
-        await connection.exec_driver_sql(
-            "LOCK TABLE "
-            + ",".join('public."' + name + '"' for name in names)
-            + " IN ACCESS SHARE MODE NOWAIT"
-        )
-        await storage.require_native_owner_storage_v1(connection)
-        for query in reference.raw_safety_queries_v1():
-            assert await connection.scalar(text(query)) is True
-        raw = await connection.scalar(text(native55.OWNER_CATALOG_SQL))
-        assert raw == await connection.scalar(text(native55.OWNER_CATALOG_SQL))
-        observed = native55.verify_actual_owner_catalog(raw)
-        assert observed["native_definitions_sha256"] == native55._required_baseline()
-        assert observed["native_baseline_admission"] is True
-        return raw, observed
 
 
 @pytest.mark.parametrize("label", ("a", "b"))
