@@ -201,55 +201,46 @@ async def test_actual0017_direct_confirmed_apply_refuses_with_valid_readonly_rou
         )
 
 
-async def test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks(
-    _canonical_upgrade17_lab,
-):
-    owner, pins, _prepared, arguments, _audit, _private = _canonical_upgrade17_lab
-    result = await subject.upgrade_preserved_owner_0017_to_0055_v1(
-        pins, confirmation=subject.CONFIRMATION, **arguments
+async def test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks():
+    import sys
+
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+    from tests.retained_custody_fresh_resource_v1 import (
+        assert_fresh_acceptance_data_v1,
+        requested_fresh_resource_v1,
     )
-    assert result["status"] == "COMMITTED_STOPPED_0055_READBACK_VERIFIED"
-    assert (
-        result["rehearsal_rolled_back_verified"] is True
-        and result["independent_readbacks"] == 2
+
+    assert sys.platform == "linux" and os.geteuid() == 0, (
+        "The fixed-purpose fresh maintenance supervisor requires an isolated root Linux worker"
     )
-    assert result["control_revision"] == 0 and result["execution_authority"] is False
-    assert result["exchange_flat"] is None and result["account_complete"] is False
-    async with owner.connect() as connection:
-        assert (
-            await connection.scalar(
-                text("SELECT version_num FROM public.alembic_version")
-            )
-            == "0055"
+    try:
+        request_file, request = requested_fresh_resource_v1()
+    except (OSError, ValueError):
+        pytest.fail(
+            "A verified private fresh custody resource request is required via "
+            "CTCC_NATIVE_MAINTENANCE_FRESH_REQUEST",
+            pytrace=False,
         )
-        added = sorted(
-            subject._target_tables()
-            - set(subject.baseline.source17_contract_v1()["columns"])
-        )
-        namespaces = tuple(
-            (
-                await connection.execute(
-                    text(
-                        "SELECT n.nspname::pg_catalog.text,pg_catalog.count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='r' AND c.relname=ANY(CAST(:names AS pg_catalog.text[])) GROUP BY n.nspname ORDER BY n.nspname"
-                    ),
-                    {"names": added},
-                )
-            ).all()
-        )
-        assert namespaces == (("public", len(added)),)
-        assert tuple(
-            (
-                await connection.execute(
-                    text(
-                        "SELECT n.nspname::pg_catalog.text FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE p.proname='demo_automation_control_revision_guard'"
-                    )
-                )
-            ).scalars()
-        ) == ("public",)
-    with pytest.raises(subject.Retained0017UpgradeRefused):
-        await subject.upgrade_preserved_owner_0017_to_0055_v1(
-            pins, confirmation=subject.CONFIRMATION, **arguments
-        )
+
+    manifest = (subject.ROOT / "MANIFEST.sha256").read_bytes()
+    assert subject.baseline.sha(manifest) == request["source"]["manifest"], (
+        "The fresh custody request must match the running test source manifest"
+    )
+    test_file = Path(__file__).resolve()
+    relative = test_file.relative_to(subject.ROOT).as_posix()
+    entry = f"{subject.baseline.sha(test_file.read_bytes())}  {relative}".encode(
+        "ascii"
+    )
+    assert manifest.splitlines().count(entry) == 1, (
+        "The source manifest must bind this exact integration test"
+    )
+
+    # The stock supervisor reaches _after in rehearsal, final, and both
+    # independent reads. It verifies the exact public layout and functions
+    # against the pinned DB0055 catalog with the controlled owner identity.
+    result = custody.run_fresh_canonical17_acceptance_supervisor_v1(request_file)
+    assert_fresh_acceptance_data_v1(result)
+    assert result["before_sha256"] != result["after_sha256"]
 
 
 @pytest.mark.parametrize("phase", (1, 2))
