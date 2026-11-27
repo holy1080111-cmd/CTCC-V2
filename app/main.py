@@ -79,16 +79,16 @@ async def lifespan(instance: FastAPI):
             instance.state.native_manual_demo_recovery_confirmed = False
             instance.state.native_manual_demo_database_head = None
             try:
-                # Workers own independent DATA/HTTP resources. A partial worker
-                # start must be stopped too; no reporting callback can Arm.
-                for worker in reversed(reporting_workers):
-                    with suppress(Exception, CancelledError):
-                        await worker.stop()
-            finally:
                 try:
                     await safe_demo_automation.stop()
                 finally:
                     await engine.dispose()
+            finally:
+                # Workers own independent DATA/HTTP resources. A partial worker
+                # start must be stopped too, after core cleanup has been attempted.
+                for worker in reversed(reporting_workers):
+                    with suppress(Exception, CancelledError):
+                        await worker.stop()
         return
     if settings.ctcc_native_only_lifespan_v1:
         instance.state.native_only_recovery_confirmed = False

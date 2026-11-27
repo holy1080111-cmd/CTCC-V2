@@ -29,7 +29,7 @@ from app.domain.native_live_intent_v1 import live_account_lock_key_v1
 from app.domain.native_live_legacy_safety_v1 import (
     require_legacy_live_negative_fence_v1,
 )
-from app.domain.source_primitives import canonical, sha
+from app.domain.source_primitives import canonical, decode, sha
 from app.okx_live import trusted_source_bridge_v1 as source
 
 _SOURCE_KEY_V1 = object()
@@ -81,6 +81,7 @@ class LiveOperatorControlRequestV1:
     lease_until: datetime
     caps: tuple[Decimal, Decimal, Decimal, Decimal]
     approval_sha256: str | None
+    pre_disarm_control: LiveOperatorControlReadbackV1 | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -265,6 +266,38 @@ def _row_json(row):
     )
 
 
+def _require_exact_disarmed_stop_row(row, request):
+    predecessor = request.pre_disarm_control
+    _need(
+        type(predecessor) is LiveOperatorControlReadbackV1
+        and sha(predecessor.row_json) == predecessor.row_sha256
+    )
+    before = decode(predecessor.row_json, maximum=16384)
+    _need(type(before) is dict and canonical(before) == predecessor.row_json)
+    previous_updated_at = datetime.fromisoformat(before["updated_at"])
+    _need(
+        before["armed"] is True
+        and before["emergency_stop"] is False
+        and before["arm_id"] is not None
+        and before["arm_id"] == request.arm_id
+        and before["arm_expires_at"] is not None
+        and type(before["revision"]) is int
+        and request.expected_revision == before["revision"] + 1
+        and previous_updated_at.tzinfo is UTC
+        and type(row["updated_at"]) is datetime
+        and row["updated_at"].tzinfo is UTC
+        and row["updated_at"] >= previous_updated_at
+    )
+    expected = before | {
+        "revision": request.expected_revision,
+        "armed": False,
+        "arm_id": None,
+        "arm_expires_at": None,
+        "updated_at": row["updated_at"].isoformat(),
+    }
+    _need(_row_json(row) == canonical(expected))
+
+
 def _change(row, request, *, now, writer_oid):
     """Exact full-row CAS computation; no defaults for missing source fields."""
     _need(
@@ -272,6 +305,7 @@ def _change(row, request, *, now, writer_oid):
         and now.tzinfo is UTC
         and type(request) is LiveOperatorControlRequestV1
         and request.action in ("prepare", "clear_stop", "arm", "refresh", "stop")
+        and (request.pre_disarm_control is None or request.action == "stop")
     )
     if row is None:
         _need(request.action == "prepare" and request.expected_revision is None)
@@ -307,6 +341,8 @@ def _change(row, request, *, now, writer_oid):
     )
     changed = dict(row)
     if request.action == "stop":
+        if request.pre_disarm_control is not None:
+            _require_exact_disarmed_stop_row(row, request)
         changed.update(
             armed=False, arm_id=None, arm_expires_at=None, emergency_stop=True
         )

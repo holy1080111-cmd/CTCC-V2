@@ -164,6 +164,23 @@ created them. The next normal start uses `--check` and `up -d --wait --no-build`
 same directory and source. First-time provisioning applies only to a fresh
 installation.
 
+If Docker Paper stopped unexpectedly and reports `container_paper_socket_refused`
+on restart, run the same project's `down` command first. Wait for it to finish,
+and keep the project stopped throughout recovery.
+From the exact checkout that prepared this installation, run the following.
+
+```powershell
+py -3.12 -B -m scripts.prepare_local_analysis_installation --recover-socket "$Install"
+```
+
+This command checks that the project and socket volume are detached, verifies
+the stale Unix socket through a read-only mount, and removes just the transient
+socket volume. The PostgreSQL, TLS, Paper profile, and Redis volumes stay in
+place. After `STALE_SOCKET_VOLUME_REMOVED`, use the normal `--check` and
+`up -d --wait --no-build` commands, then check `/readiness`. If recovery
+reports a refusal or an uncertain readback, preserve the installation and
+remaining volumes for review.
+
 Keep the exact old source checkout when trying a newer CTCC commit. Stop the
 old project and verify backups of its stopped volumes and private installation
 directory independently before changing source. A new source uses a new

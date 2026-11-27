@@ -354,6 +354,11 @@ def _consume_owned_live_operator_request_v1(owner, *, key):
         request.source_owner is state["source_owner"]
         and request.policy_sha256 == state["policy_sha256"]
         and request.process_sha256 == state["process_sha256"]
+        and (
+            request.pre_disarm_control is None
+            or request.action == "stop"
+            and request.pre_disarm_control is state["control_readback"]
+        )
     )
     if request.action in ("clear_stop", "arm", "refresh"):
         _need(
@@ -361,6 +366,45 @@ def _consume_owned_live_operator_request_v1(owner, *, key):
             and state["approval_sha256"] == request.approval_sha256
         )
     return request
+
+
+def _stop_disarm_successor(session, state):
+    handle = state.get("physical_handle")
+    if handle is None:
+        return None
+    owner = state["qualified_owner"]
+    record = _QUALIFIED.get(owner)
+    _need(
+        type(owner) is OwnedLiveQualificationV1
+        and type(record) is dict
+        and record["session"] is session
+        and record["spent"] is True
+        and state["active"] is False
+    )
+    facts = record["facts"]
+    _need(
+        type(facts) is LiveQualifiedExecutionFactsV1
+        and facts.intent_data is state["entry_native_intent"]
+    )
+    revision = physical._owned_live_stop_disarm_revision_v1(
+        handle, owner, facts, key=physical._OPERATOR_STOP_SUCCESSOR_KEY_V1
+    )
+    if revision is None:
+        return None
+    readback = state["entry_native_readback"]
+    predecessor = state["control_readback"]
+    previous = _decode_control(predecessor)
+    _need(
+        type(readback) is dict
+        and readback["reservation_id"] == facts.reservation_id
+        and readback["state"] == "reserved"
+        and canonical(readback) == facts.intent_readback
+        and previous == state["control"]
+        and previous["revision"] == facts.intent_data.expected_control_revision
+        and previous["arm_id"] == facts.arm_id == state["arm_id"]
+        and revision == previous["revision"] + 1
+    )
+    return revision, predecessor
 
 
 async def _control(session, action):
@@ -374,6 +418,12 @@ async def _control(session, action):
         else None
     )
     previous = state.get("control")
+    expected_revision = None if previous is None else previous["revision"]
+    pre_disarm_control = None
+    if action == "stop":
+        successor = _stop_disarm_successor(session, state)
+        if successor is not None:
+            expected_revision, pre_disarm_control = successor
     if view is None:
         view = state["identity"]
     request = controls.LiveOperatorControlRequestV1(
@@ -386,12 +436,13 @@ async def _control(session, action):
         view["source_revision_sha256"],
         state["policy_sha256"],
         state["process_sha256"],
-        None if previous is None else previous["revision"],
+        expected_revision,
         state.get("arm_id"),
         state.get("deadline"),
         state["lease_until"],
         state["caps"],
         state.get("approval_sha256"),
+        pre_disarm_control=pre_disarm_control,
     )
     token = object.__new__(_ControlRequest)
     _CONTROL_REQUESTS[token] = session, request

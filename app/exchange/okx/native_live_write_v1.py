@@ -56,6 +56,7 @@ from app.trade_qualification.native_continuation_guard_v1 import (
 )
 
 _QUALIFICATION_SOURCE_KEY_V1 = object()
+_OPERATOR_STOP_SUCCESSOR_KEY_V1 = object()
 _CREDENTIAL_SOURCE_KEY_V1 = object()
 _INTENT_KEY = object()
 _GATE_KEY = object()
@@ -1299,11 +1300,35 @@ async def _settle_negative_control(facts, record, *, stop):
 
 def _replay_owned_live_disarm_successor_v1(handle, *, key):
     """Only a genuine settled same-task response can prove the one-step disarm."""
-    from app.domain import native_live_ledger_schema_v1 as schema
     from app.okx_live import owned_close_v1 as close
 
     _need(key is close._PHYSICAL_SUCCESSOR_KEY_V1)
+    return _settled_disarm_successor(_record(handle))
+
+
+def _owned_live_stop_disarm_revision_v1(handle, owner, facts, *, key):
+    """Read the exact disarm revision for negative cleanup by the original owner."""
+    _need(key is _OPERATOR_STOP_SUCCESSOR_KEY_V1)
     record = _record(handle)
+    _need(
+        record["owner"] is owner
+        and record["facts"] is facts
+        and record.get("consumed") is True
+    )
+    if record.get("settled_disarm_successor") is None:
+        return None
+    _need(
+        record["phase"] == "spent"
+        and record.get("response_checked") is True
+        and record["attempted"] is True
+        and record["accepted"] == len(record["wire"]) > 0
+    )
+    return _settled_disarm_successor(record)["after_revision"]
+
+
+def _settled_disarm_successor(record):
+    from app.domain import native_live_ledger_schema_v1 as schema
+
     _need(not record["session"].in_transaction())
     _need(
         record.get("negative_control_pending") is False

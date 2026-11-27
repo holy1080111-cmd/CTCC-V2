@@ -276,6 +276,9 @@ async def test_same_worker_retains_source_and_http_only_signals_once(monkeypatch
         "runtime_closed",
     ]
     assert worker.job["challenge"] is None
+    terminal = worker.snapshot()
+    assert worker.stop(worker.job["operation_id"]) == terminal
+    assert "synchronous_revoke" not in core.events
 
 
 @pytest.mark.asyncio
@@ -312,6 +315,47 @@ async def test_stop_during_source_open_revokes_before_challenge_or_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_stop_and_shutdown_await_runtime_exit_after_source_is_closed(monkeypatch):
+    core = FakeCore()
+    _install(monkeypatch, core)
+    worker = subject.LiveToolWorker()
+    await worker.initialize()
+    runtime_exiting = asyncio.Event()
+    release_runtime = asyncio.Event()
+
+    @asynccontextmanager
+    async def runtime_context():
+        async with core.runtime_context() as owner:
+            yield owner
+            assert core.events[-1] == "source_stopped"
+            runtime_exiting.set()
+            await release_runtime.wait()
+
+    def refuse_closed_session(_session):
+        raise AssertionError("only active source sessions can be revoked")
+
+    core.runtime.configured_live_runtime_v1 = runtime_context
+    worker.start(_request())
+    await asyncio.sleep(0)
+    worker.approve(_approval(worker))
+    await asyncio.wait_for(runtime_exiting.wait(), timeout=2)
+    core.qualification.revoke_live_operator_session_v1 = refuse_closed_session
+    try:
+        stopped = worker.stop(worker.job["operation_id"])
+        assert stopped["job"]["status"] == "STOP_REQUESTED"
+        assert stopped["job"]["result"] is None
+        shutdown = asyncio.create_task(worker.shutdown())
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+    finally:
+        release_runtime.set()
+    await asyncio.wait_for(shutdown, timeout=2)
+    assert core.events[-1] == "runtime_closed"
+    assert worker.job["status"] == "RECONCILED_FLAT"
+    assert worker.job["result"] == _data()
+
+
+@pytest.mark.asyncio
 async def test_late_context_failure_keeps_committed_journal_and_denies_success(
     monkeypatch,
 ):
@@ -327,6 +371,8 @@ async def test_late_context_failure_keeps_committed_journal_and_denies_success(
     assert worker.job["status"] == "UNCERTAIN" and worker.job["result"] is None
     assert "DO_NOT_EXPOSE" not in json.dumps(worker.snapshot())
     assert (await worker.journal())["items"] == [_data()]
+    terminal = worker.snapshot()
+    assert worker.stop(worker.job["operation_id"]) == terminal
 
 
 @pytest.mark.asyncio

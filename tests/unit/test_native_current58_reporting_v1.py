@@ -242,7 +242,18 @@ async def test_current58_failed_audit_blocks_pending_until_clean_empty_tail(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", [None, "startup", "old_head", "worker"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "startup",
+        "old_head",
+        "worker",
+        "automation_stop",
+        "dispose",
+        "notion_stop",
+    ],
+)
 async def test_actual_manual_lifespan_starts_workers_only_after_verified58_and_cleans_partial_start(
     monkeypatch, fault
 ):
@@ -268,13 +279,20 @@ async def test_actual_manual_lifespan_starts_workers_only_after_verified58_and_c
 
         async def stop(self):
             assert instance.state.native_manual_demo_recovery_confirmed is False
+            assert instance.state.native_manual_demo_database_head is None
             events.append(self.name + "_stop")
+            if fault == "notion_stop" and self.name == "notion":
+                raise ValueError("synthetic reporting stop failure")
 
     async def stop():
         events.append("automation_stop")
+        if fault == "automation_stop":
+            raise ValueError("synthetic automation stop failure")
 
     async def dispose():
         events.append("dispose")
+        if fault == "dispose":
+            raise ValueError("synthetic engine dispose failure")
 
     monkeypatch.setattr(manual, "start_manual_demo_0056_v1", startup)
     monkeypatch.setattr(main, "submission_outbox_runtime", Worker("submission"))
@@ -286,34 +304,25 @@ async def test_actual_manual_lifespan_starts_workers_only_after_verified58_and_c
         async with main.lifespan(instance):
             events.append("yield")
 
-    if fault is None:
+    if fault in (None, "notion_stop"):
         await run()
+    else:
+        with pytest.raises((ValueError, RuntimeError)):
+            await run()
+
+    if fault == "startup":
+        assert events == ["startup", "dispose"]
+    elif fault == "old_head":
+        assert events == ["startup", "automation_stop", "dispose"]
+    else:
         assert events == [
             "startup",
             "submission_start",
             "notion_start",
-            "yield",
-            "notion_stop",
-            "submission_stop",
+            *([] if fault == "worker" else ["yield"]),
             "automation_stop",
             "dispose",
+            "notion_stop",
+            "submission_stop",
         ]
-    else:
-        with pytest.raises((ValueError, RuntimeError)):
-            await run()
-        assert "yield" not in events
-        if fault == "startup":
-            assert events == ["startup", "dispose"]
-        elif fault == "old_head":
-            assert events == ["startup", "automation_stop", "dispose"]
-        else:
-            assert events == [
-                "startup",
-                "submission_start",
-                "notion_start",
-                "notion_stop",
-                "submission_stop",
-                "automation_stop",
-                "dispose",
-            ]
     assert instance.state.native_manual_demo_recovery_confirmed is False

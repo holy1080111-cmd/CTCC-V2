@@ -344,21 +344,27 @@ class LiveToolWorker:
                 ) as session,
             ):
                 self.session = session
-                if self.stop_requested:
-                    qualification.revoke_live_operator_session_v1(session)
-                    raise _StoppedBeforeArm
-                self.job["challenge"] = _challenge(session.challenge_data)
-                self.job["status"] = "AWAITING_HUMAN_ARM"
-                (
-                    qualified,
-                    physical,
-                ) = await qualification.run_owned_live_operator_once_v1(session)
-                receipt = await lifecycle.reconcile_owned_live_postsubmit_v1(
-                    qualified, physical
-                )
-                pending = _lifecycle_data(
-                    lifecycle.live_lifecycle_public_projection_v1(receipt)
-                )
+                try:
+                    if self.stop_requested:
+                        qualification.revoke_live_operator_session_v1(session)
+                        raise _StoppedBeforeArm
+                    self.job["challenge"] = _challenge(session.challenge_data)
+                    self.job["status"] = "AWAITING_HUMAN_ARM"
+                    (
+                        qualified,
+                        physical,
+                    ) = await qualification.run_owned_live_operator_once_v1(session)
+                    receipt = await lifecycle.reconcile_owned_live_postsubmit_v1(
+                        qualified, physical
+                    )
+                    pending = _lifecycle_data(
+                        lifecycle.live_lifecycle_public_projection_v1(receipt)
+                    )
+                finally:
+                    # Context exit owns the durable Stop. Once it starts, the
+                    # HTTP worker has no live session to revoke or approve.
+                    self.session = None
+                    self.job["challenge"] = None
             # Publish success only AFTER the genuine source context has
             # durably stopped/disarmed and all runtime resources have closed.
             self.job["result"] = pending
@@ -387,9 +393,6 @@ class LiveToolWorker:
                 if known is not None
                 else "qualification_or_reconciliation_unconfirmed"
             )
-        finally:
-            self.session = None
-            self.job["challenge"] = None
 
     def approve(self, request):
         _need(type(request) is ApprovalRequest and self.job is not None)
@@ -397,6 +400,8 @@ class LiveToolWorker:
         _need(
             self.job["operation_id"] == request.operation_id
             and self.job["status"] == "AWAITING_HUMAN_ARM"
+            and self.session is not None
+            and self.job["challenge"] is not None
         )
         _need(self.job["challenge"]["challenge_id"] == request.challenge_id)
         _, qualification, _ = _modules()
@@ -464,6 +469,8 @@ class LiveToolWorker:
 
     def stop(self, operation_id):
         _need(self.job is not None and self.job["operation_id"] == operation_id)
+        if self.task is None or self.task.done():
+            return self.snapshot()
         self.ready = False
         self.stop_requested = True
         if self.session is not None:
@@ -475,16 +482,19 @@ class LiveToolWorker:
         return self.snapshot()
 
     async def shutdown(self):
-        if self.job is not None and self.task is not None and not self.task.done():
-            self.stop(self.job["operation_id"])
+        task = self.task
+        if self.job is not None and task is not None and not task.done():
             # Core network/SQL calls have their own bounded timeouts. Never
             # erase the worker, intent or risk hold just to close the UI.
             try:
-                await self.task
-            except asyncio.CancelledError:
-                # The core context has completed its finally block. Its durable
-                # outcome stays unknown until explicit read-only reconciliation.
-                self.ready = False
+                self.stop(self.job["operation_id"])
+            finally:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    # The core context has completed its finally block. Its
+                    # durable outcome stays unknown until reconciliation.
+                    self.ready = False
 
 
 def _build_app(worker=None):

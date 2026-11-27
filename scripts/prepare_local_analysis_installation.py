@@ -337,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     action.add_argument("--prepare", action="store_true")
     action.add_argument("--check", type=Path)
     action.add_argument("--provision-fresh", type=Path, metavar="INSTALLATION")
+    action.add_argument("--recover-socket", type=Path, metavar="INSTALLATION")
     parser.add_argument("--host-port", type=int, default=8100)
     try:
         args = parser.parse_args(argv)
@@ -345,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.check is not None:
             result = verify(args.check.absolute())
         else:
-            root = args.provision_fresh.absolute()
+            root = (args.provision_fresh or args.recover_socket).absolute()
             verified = verify(root)
             from scripts.provision_paper58_docker_v1 import (
                 Paper58DockerProvisionRefused,
@@ -353,7 +354,14 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             try:
-                result = provision_fresh(root, verified)
+                if args.recover_socket is not None:
+                    from scripts.recover_paper58_docker_socket_v1 import (
+                        recover_stale_socket,
+                    )
+
+                    result = recover_stale_socket(root, verified)
+                else:
+                    result = provision_fresh(root, verified)
             except Paper58DockerProvisionRefused as error:
                 print(json.dumps({"status": "REFUSED", "code": str(error)}))
                 return 1
