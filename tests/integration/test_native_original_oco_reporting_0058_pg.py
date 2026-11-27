@@ -348,34 +348,74 @@ async def _configured_reporting_child(selected, spool, tmp_path):
         "CTCC_CURRENT58_REPORTING_SPOOL_SHA256": spool.spool_id,
         "CTCC_CURRENT58_REPORTING_REPORT_ID": spool.report_id,
     }
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-B",
-        "-m",
-        "tests.integration.native_current58_reporting_child_v1",
-        cwd=str(private),
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        async with asyncio.timeout(240):
-            stdout, stderr = await process.communicate()
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-    assert len(stdout) <= 8192
-    result = json.loads(stdout.strip())
-    assert process.returncode == 0 and result["status"] == "PASS", result
-    assert stderr == b""
-    assert result["database_head"] == "0058"
-    assert result["source_manifest_sha256"] == expected
-    assert result["report_spool_sha256"] == spool.spool_id
-    assert result["projection_and_local_pair_readback"] is True
-    assert result["notion_source_distinct_committed_readbacks"] == 2
-    assert result["notion_writes"] == result["order_writes"] == 0
-    assert result["execution_authority"] is False
+
+    async def run_child(phase):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-B",
+            "-m",
+            "tests.integration.native_current58_reporting_child_v1",
+            cwd=str(private),
+            env={**env, "CTCC_CURRENT58_REPORTING_PHASE": phase},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(240):
+                stdout, stderr = await process.communicate()
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        assert len(stdout) <= 8192
+        result = json.loads(stdout.strip())
+        assert process.returncode == 0 and result["status"] == "PASS", result
+        if phase == "restart":
+            assert stderr.splitlines() in (
+                [],
+                [
+                    b"submission_outbox_pending code=submission_outbox_projection_audit_in_progress"
+                ],
+            )
+        else:
+            assert stderr == b""
+        assert result["phase"] == phase
+        assert result["existing_projection_audited"] is (phase == "restart")
+        assert result["database_head"] == "0058"
+        assert result["source_manifest_sha256"] == expected
+        assert result["report_spool_sha256"] == spool.spool_id
+        assert result["independent_role_tls_engines"] == 3
+        assert result["projection_and_local_pair_readback"] is True
+        assert result["notion_source_distinct_committed_readbacks"] == 2
+        assert result["postgres_socket_routes_only"] is True
+        assert result["notion_writes"] == result["order_writes"] == 0
+        assert result["execution_authority"] is False
+        return process.pid, result
+
+    def local_pair_identity():
+        paths = (
+            root / f"{spool.report_id}.json",
+            root / f"{spool.report_id}.state" / "00000001.json",
+        )
+        return tuple(
+            (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+            for item in (path.stat(follow_symlinks=False) for path in paths)
+        )
+
+    first_pid, first = await run_child("project")
+    original_pair = local_pair_identity()
+    second_pid, second = await run_child("restart")
+    assert second_pid != first_pid
+    assert local_pair_identity() == original_pair
+    for name in (
+        "database_role_identity_sha256",
+        "database_server_incarnation_sha256",
+        "envelope_sha256",
+        "queued_journal_head_sha256",
+        "notion_projection_proof_sha256",
+    ):
+        assert re.fullmatch(r"[a-f0-9]{64}", first[name])
+        assert second[name] == first[name]
 
 
 async def _diagnose_original_report_predicate(owner, values):
