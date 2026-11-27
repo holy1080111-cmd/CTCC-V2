@@ -131,3 +131,14 @@ disposable resource request. Its result requires the native image, vendor
 environment, mount and network namespaces, and a real disposable PostgreSQL
 child. The regular hermetic PostgreSQL components continue to run the catalog
 and migration integration cases.
+
+The normal PG3 negative Stop case has a separate native fixture request,
+`ctcc.retained_pg.fresh_stopped0055_negative_acceptance_request.v1`. The
+supervisor creates a new DB0017 and holds the working data directory through
+actual migration and clean DB0055 shutdown. It seals the stopped inventory
+from that held directory, starts a distinct copy, and checks the revision-zero
+rows, catalogs and stored settings through two read-only sessions. The
+same-run fixture may then reassert Stop once. Its receipt requires a single
+new UUID audit row, verified UTC time, two independent post-commit readbacks,
+clean shutdown and an unchanged stopped source. The retained DB0055 route
+continues to require its established predecessor and independent eligibility.

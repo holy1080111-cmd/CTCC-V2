@@ -13,6 +13,7 @@ import io
 import sys
 from contextlib import redirect_stdout
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from uuid import uuid4
@@ -46,6 +47,8 @@ _INSERT_SQL = text("""INSERT INTO public.audit_logs
  'retained0055_negative_stop_reassert_v1','demo_automation_state','1',
  CAST(:before_json AS pg_catalog.jsonb),CAST(:after_json AS pg_catalog.jsonb),NULL,CURRENT_TIMESTAMP)
  RETURNING id::pg_catalog.text""")
+_FRESH_JOURNAL_READBACK_SQL = text("""SELECT id::pg_catalog.text,action,occurred_at
+ FROM public.audit_logs WHERE id=CAST(:operation_id AS pg_catalog.uuid) LIMIT 2""")
 
 
 class NegativeStopRefused(ValueError):
@@ -531,12 +534,53 @@ async def _write_once(engine, pins, archive_file, before, *, _custody=None):
         raise NegativeStopRefused("retained0055_negative_stop_refused") from None
 
 
+async def _verify_fresh_journal_uuid_utc(connection, operation):
+    identifier, action, occurred_at = (
+        await connection.execute(
+            _FRESH_JOURNAL_READBACK_SQL, {"operation_id": str(operation)}
+        )
+    ).one()
+    _need(identifier == str(operation) and action == ACTION)
+    _need(type(occurred_at) is datetime and occurred_at.utcoffset() == timedelta(0))
+
+
+def _verify_fresh_reapplication_refused(custody, lease, engine, pins, value):
+    # This proves the live capability is spent without opening another session.
+    custody._guard()
+    _need(
+        custody._record(lease) is value
+        and value.phase is custody._Phase.READBACK_ONLY
+        and value.commit_attempts == 1
+        and value.engine is engine
+        and value.pins is pins
+    )
+    try:
+        custody._require_stopped55_negative_v1(lease, engine, pins)
+    except custody.RetainedBootstrapRefused as error:
+        _need(type(error) is custody.RetainedBootstrapRefused)
+    else:
+        _need(False)
+
+
 async def _run_owned_stopped55_negative_v1(
-    lease, engine, pins, archive_file, *, expected_after_sha256
+    lease,
+    engine,
+    pins,
+    archive_file,
+    *,
+    expected_after_sha256,
+    verify_fresh_fixture_journal: bool = False,
 ):
     from scripts import retained_pg_bootstrap_custody_v1 as custody
 
-    custody._require_stopped55_negative_v1(lease, engine, pins)
+    _need(type(verify_fresh_fixture_journal) is bool)
+    value = custody._require_stopped55_negative_v1(lease, engine, pins)
+    expected_origin = (
+        custody._Origin.FRESH_STOPPED55_NEGATIVE
+        if verify_fresh_fixture_journal
+        else custody._Origin.STOPPED55_NEGATIVE
+    )
+    _need(value.origin is expected_origin)
     _need(owner.original._digest(pins.reviewed_snapshot_sha256))
     before, before_sha = await _stopped55_snapshot_v1(
         engine,
@@ -549,7 +593,7 @@ async def _run_owned_stopped55_negative_v1(
         engine, pins, archive_file, before, _custody=lease
     )
     try:
-        for _ in range(2):
+        for readback in range(2):
             _source(pins, archive_file)
             async with engine.connect() as connection:
                 transaction = await _begin(connection, pins, _Phase.READ)
@@ -560,12 +604,16 @@ async def _run_owned_stopped55_negative_v1(
                     await _verify_delta(
                         connection, before, actual, expected_control, operation, journal
                     )
+                    if verify_fresh_fixture_journal and readback == 1:
+                        await _verify_fresh_journal_uuid_utc(connection, operation)
                 finally:
                     await transaction.rollback()
+        if verify_fresh_fixture_journal:
+            _verify_fresh_reapplication_refused(custody, lease, engine, pins, value)
     except BaseException:  # noqa: BLE001 -- no future write after acknowledged commit.
         custody._mark_owned_unknown_v1(lease)
         raise NegativeStopReadbackRequired(operation) from None
-    return {
+    result = {
         "schema": SCHEMA,
         "status": "COMMITTED_NEGATIVE_STOP_READBACK_VERIFIED",
         "operation_id": str(operation),
@@ -586,6 +634,10 @@ async def _run_owned_stopped55_negative_v1(
         "account_complete": False,
         "execution_authority": False,
     }
+    if verify_fresh_fixture_journal:
+        result["verified_journal_uuid_utc"] = True
+        result["same_scope_reapplication_refused"] = True
+    return result
 
 
 async def reassert_retained_owner_0055_stop_v1(

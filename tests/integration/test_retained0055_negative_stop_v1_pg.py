@@ -1,12 +1,7 @@
-"""Required real-source negative-stop cases; pending genuine copy lineage.
-
-No actual-source or custody guard is stubbed. These tests may execute only once
-the shared real clone fixture supplies the reviewed source-owned lineage; the
-current pending boundary is a refusal, never an approved skip or SQL success.
-"""
+"""Normal native Stop on a fresh fixture and retained-lineage fault coverage."""
 
 from dataclasses import asdict, replace
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
@@ -54,39 +49,45 @@ async def _negative_stop55_lab(_canonical_upgrade17_lab):
     )
 
 
-async def test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal(
-    _negative_stop55_lab,
-):
-    engine, pins, options = _negative_stop55_lab
-    before = await subject._read(engine, pins)
-    old = subject._control(before["control"], revision=0)
-    result = await subject.reassert_retained_owner_0055_stop_v1(
-        pins, confirmation=subject.CONFIRMATION, **options
+async def test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal():
+    import os
+    import sys
+
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+    from tests.retained_custody_fresh_stop_resource_v1 import (
+        REQUEST_ENVIRONMENT,
+        assert_fresh_stop_acceptance_data_v1,
+        requested_fresh_stop_resource_v1,
     )
-    assert result["control_revision"] == 1 and result["independent_readbacks"] == 2
-    assert result["execution_authority"] is False and result["exchange_flat"] is None
-    after = await subject._read(engine, pins)
-    actual = subject._control(after["control"], revision=1)
-    assert actual["lock_reasons"] == old["lock_reasons"] + [subject.guard.REASON]
-    assert after["sequence_state"] == before["sequence_state"]
-    async with engine.connect() as connection:
-        row = (
-            await connection.execute(
-                text(
-                    "SELECT id,action,occurred_at FROM public.audit_logs WHERE id=:id"
-                ),
-                {"id": UUID(result["operation_id"])},
-            )
-        ).one()
-        assert (
-            str(row[0]) == result["operation_id"]
-            and row[1] == subject.ACTION
-            and row[2].utcoffset().total_seconds() == 0
+
+    assert sys.platform == "linux" and os.geteuid() == 0, (
+        "The fixed-purpose fresh negative Stop supervisor requires an isolated root Linux worker"
+    )
+    try:
+        request_file, request = requested_fresh_stop_resource_v1()
+    except (OSError, ValueError):
+        pytest.fail(
+            f"A verified private fresh negative Stop request is required via {REQUEST_ENVIRONMENT}",
+            pytrace=False,
         )
-    with pytest.raises(subject.NegativeStopRefused):
-        await subject.reassert_retained_owner_0055_stop_v1(
-            pins, confirmation=subject.CONFIRMATION, **options
-        )
+
+    manifest = (custody.ROOT / "MANIFEST.sha256").read_bytes()
+    assert custody._sha(manifest) == request["source"]["manifest"], (
+        "The fresh negative Stop request must match the running test source manifest"
+    )
+    test_file = (
+        custody.ROOT / "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+    )
+    relative = test_file.relative_to(custody.ROOT).as_posix()
+    entry = f"{custody._sha(test_file.read_bytes())}  {relative}".encode("ascii")
+    assert manifest.splitlines().count(entry) == 1, (
+        "The source manifest must bind this exact integration test"
+    )
+
+    result = custody.run_fresh_stopped0055_negative_acceptance_supervisor_v1(
+        request_file
+    )
+    assert_fresh_stop_acceptance_data_v1(result)
 
 
 async def test_actual0055_negative_stop_failure_after_real_journal_insert_rolls_everything_back(

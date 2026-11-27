@@ -1,6 +1,7 @@
 """Inert negative-stop contracts; no source55/lineage/SQL acceptance."""
 
 import copy
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -92,6 +93,66 @@ async def test_negative_stop_copy_receipt_cannot_substitute_for_live_custody():
     receipt = {"phase": "ready", "commit_attempts": 0, "verified": True}
     with pytest.raises(custody.RetainedBootstrapRefused):
         await subject._write_once(Engine(), _pins(), object(), {}, _custody=receipt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("varied_field", (None, "uuid", "action", "timezone"))
+async def test_fresh_stop_journal_readback_requires_same_uuid_action_and_utc(
+    varied_field,
+):
+    operation = UUID("804265ce-5d7d-40eb-b38a-fb1787224efa")
+    values = {
+        "uuid": str(operation),
+        "action": subject.ACTION,
+        "timezone": datetime(2026, 11, 27, tzinfo=UTC),
+    }
+    changes = {
+        "uuid": "95fd1f92-0e1c-48f2-a7d0-ce8e47c12a8b",
+        "action": "unknown",
+        "timezone": datetime(2026, 11, 27, tzinfo=timezone(timedelta(hours=1))),
+    }
+    if varied_field is not None:
+        values[varied_field] = changes[varied_field]
+
+    class Connection:
+        async def execute(self, sql, values_received):
+            assert sql is subject._FRESH_JOURNAL_READBACK_SQL
+            assert values_received == {"operation_id": str(operation)}
+            return SimpleNamespace(one=lambda: tuple(values.values()))
+
+    if varied_field is None:
+        await subject._verify_fresh_journal_uuid_utc(Connection(), operation)
+    else:
+        with pytest.raises(subject.NegativeStopRefused):
+            await subject._verify_fresh_journal_uuid_utc(Connection(), operation)
+
+
+def test_fresh_same_scope_proof_needs_actual_terminal_refusal():
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+
+    lease, engine, pins = object(), object(), _pins()
+    live = SimpleNamespace(
+        phase=custody._Phase.READBACK_ONLY, commit_attempts=1, engine=engine, pins=pins
+    )
+    calls = []
+
+    def deny(*args):
+        calls.append(args)
+        raise custody.RetainedBootstrapRefused("declared_spent_lease")
+
+    exact = SimpleNamespace(
+        _guard=lambda: None,
+        _record=lambda owner: live if owner is lease else None,
+        _Phase=custody._Phase,
+        RetainedBootstrapRefused=custody.RetainedBootstrapRefused,
+        _require_stopped55_negative_v1=deny,
+    )
+    subject._verify_fresh_reapplication_refused(exact, lease, engine, pins, live)
+    assert calls == [(lease, engine, pins)]
+
+    exact._require_stopped55_negative_v1 = lambda *_: live
+    with pytest.raises(subject.NegativeStopRefused):
+        subject._verify_fresh_reapplication_refused(exact, lease, engine, pins, live)
 
 
 def _catalog():

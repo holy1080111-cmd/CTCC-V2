@@ -116,6 +116,16 @@ _OWNED_TERMINAL_ERRORS = (
     RetainedBootstrapReadbackRequired,
 )
 _FRESH_SUCCESS_STATUS = "FRESH_CANONICAL17_COLD_TO_STOPPED0055_VERIFIED"
+_FRESH_REQUEST_SCHEMA = "ctcc.retained_pg.fresh_acceptance_request.v1"
+_FRESH_STOP_REQUEST_SCHEMA = (
+    "ctcc.retained_pg.fresh_stopped0055_negative_acceptance_request.v1"
+)
+_FRESH_STOP_RESULT_SCHEMA = (
+    "ctcc.retained_pg.fresh_stopped0055_negative_acceptance_result.v1"
+)
+_FRESH_STOP_SUCCESS_STATUS = (
+    "FRESH_CANONICAL17_TO_STOPPED0055_NORMAL_NEGATIVE_STOP_VERIFIED"
+)
 _PRESERVED_PLAN_STATUS = "PRESERVED_COLD_0017_READ_ONLY_ELIGIBILITY_VERIFIED"
 _PRESERVED_UPGRADE_STATUS = "PRESERVED_COLD_0017_TO_STOPPED0055_VERIFIED"
 _STOPPED55_READONLY_STATUS = "READ_ONLY_STOPPED_COPY_NEGATIVE_ELIGIBILITY_DATA"
@@ -241,6 +251,7 @@ class _Origin(Enum):
     FRESH_FIXTURE = "fresh_canonical17_cold_fixture"
     STOPPED55_READER = "preserved_stopped0055_reader"
     STOPPED55_NEGATIVE = "preserved_stopped0055_negative_stop"
+    FRESH_STOPPED55_NEGATIVE = "fresh_stopped0055_negative_stop_fixture"
 
 
 class _Phase(Enum):
@@ -370,7 +381,19 @@ class _FreshColdRecord:
     working_namespaces: dict | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _StoppedFresh55:
+    directory: Path
+    directory_identity: tuple
+    inventory_path: Path
+    inventory_sha256: str
+    inventory: tuple
+    source_after_sha256: str
+    namespaces: dict
+
+
 _FRESH_COLD_RECORDS: dict[int, _FreshColdRecord] = {}
+_FRESH_STOPPED55: dict[int, _StoppedFresh55] = {}
 _COMPLETED_DATA: dict[int, dict] = {}
 
 
@@ -1588,7 +1611,7 @@ def _journal(record, phase):
         "owner_oid": record.owner_oid,
         "execution_authority": False,
     }
-    if record.origin is _Origin.STOPPED55_NEGATIVE:
+    if record.origin in (_Origin.STOPPED55_NEGATIVE, _Origin.FRESH_STOPPED55_NEGATIVE):
         value["reviewed_snapshot_sha256"] = record.pins.reviewed_snapshot_sha256
     _write_private(
         record.private_runtime
@@ -1735,7 +1758,7 @@ def _require_stopped55_negative_v1(owner, engine, pins):
     _guard()
     value = _record(owner)
     _need(
-        value.origin is _Origin.STOPPED55_NEGATIVE
+        value.origin in (_Origin.STOPPED55_NEGATIVE, _Origin.FRESH_STOPPED55_NEGATIVE)
         and value.phase is _Phase.READY
         and value.engine is engine
         and value.pins is pins
@@ -1762,7 +1785,7 @@ def _advance_stopped55_negative_v1(owner, phase):
         _Phase.COMMIT_ATTEMPTED: _Phase.READBACK_ONLY,
     }
     _need(
-        value.origin is _Origin.STOPPED55_NEGATIVE
+        value.origin in (_Origin.STOPPED55_NEGATIVE, _Origin.FRESH_STOPPED55_NEGATIVE)
         and type(phase) is _Phase
         and expected.get(value.phase) is phase
     )
@@ -1929,6 +1952,9 @@ def _install_owner_guard_v1():
             "_require_stopped55_negative_v1",
             "_advance_stopped55_negative_v1",
             "_owned_route_v1",
+            "_seal_fresh_stopped55_v1",
+            "_execute_fresh_stop_acceptance_v1",
+            "_execute_stopped55_v1",
         ),
         dependencies=(
             owner_api,
@@ -2492,7 +2518,7 @@ def begin_owned_preserved_pg_bootstrap_v1(files, pins):
     )
 
 
-def _snapshot_fresh_cold_v1(root_fd, *, nonce, system_identifier):
+def _snapshot_cold_entries_v1(root_fd):
     entries, total = [], 0
 
     def walk(descriptor, prefix, depth):
@@ -2556,6 +2582,11 @@ def _snapshot_fresh_cold_v1(root_fd, *, nonce, system_identifier):
                 _need(total <= 2**31)
 
     walk(root_fd, "", 0)
+    return entries, total
+
+
+def _snapshot_fresh_cold_v1(root_fd, *, nonce, system_identifier):
+    entries, total = _snapshot_cold_entries_v1(root_fd)
     raw = _canonical(
         {
             "schema": "ctcc.retained_pg.fresh_canonical17_cold.v1",
@@ -3251,10 +3282,14 @@ def _stopped55_negative_eligibility_v1(request):
     return raw, seen["snapshot_sha256"]
 
 
-def _read_fresh_request(path):
-    value = json.loads(_private_bytes(path, 65536))
+def _read_fresh_request(path, *, expected_schema=_FRESH_REQUEST_SCHEMA):
+    _need(expected_schema in (_FRESH_REQUEST_SCHEMA, _FRESH_STOP_REQUEST_SCHEMA))
+    raw = _private_bytes(path, 65536)
+    value = json.loads(raw)
     _need(type(value) is dict and set(value) == {"schema", "resources", "source"})
-    _need(value["schema"] == "ctcc.retained_pg.fresh_acceptance_request.v1")
+    _need(value["schema"] == expected_schema)
+    if expected_schema == _FRESH_STOP_REQUEST_SCHEMA:
+        _need(raw == _canonical(value))
     resources = value["resources"]
     _need(
         type(resources) is dict
@@ -3385,7 +3420,10 @@ def _run_fixed_supervisor_v1(request, files, source, origin):
     """
     _linux()
     _need(type(origin) is _Origin)
-    has_cold_input = origin is not _Origin.FRESH_FIXTURE
+    has_cold_input = origin not in (
+        _Origin.FRESH_FIXTURE,
+        _Origin.FRESH_STOPPED55_NEGATIVE,
+    )
     negative_stop = origin is _Origin.STOPPED55_NEGATIVE
     _need(
         type(files)
@@ -3512,6 +3550,7 @@ def _run_fixed_supervisor_v1(request, files, source, origin):
     entry = {
         _Origin.PRESERVED: "_supervisor_main_v1",
         _Origin.FRESH_FIXTURE: "_supervisor_fresh_main_v1",
+        _Origin.FRESH_STOPPED55_NEGATIVE: "_supervisor_fresh_stop_main_v1",
         _Origin.STOPPED55_READER: "_supervisor_stopped55_main_v1",
         _Origin.STOPPED55_NEGATIVE: "_supervisor_stopped55_negative_main_v1",
     }[origin]
@@ -3531,10 +3570,13 @@ def _run_fixed_supervisor_v1(request, files, source, origin):
     # contents never become Python source, shell text, argv or an environment.
     if negative_stop:
         _reserve_stopped55_negative_launch_v1(request, snapshot)
+    timeout = BOOTSTRAP_SECONDS + OWNER_SECONDS + CLEANUP_SECONDS
+    if origin is _Origin.FRESH_STOPPED55_NEGATIVE:
+        timeout *= 2
     outcome = _run_image(
         ["/run/venv/bin/python", "-I", "-B", "-c", program],
         common,
-        BOOTSTRAP_SECONDS + OWNER_SECONDS + CLEANUP_SECONDS,
+        timeout,
     )
     try:
         _write_private(outer / "supervisor.stdout.private", outcome.stdout)
@@ -3558,6 +3600,7 @@ def _run_fixed_supervisor_v1(request, files, source, origin):
         if origin is _Origin.PRESERVED
         else {
             _Origin.FRESH_FIXTURE: _FRESH_SUCCESS_STATUS,
+            _Origin.FRESH_STOPPED55_NEGATIVE: _FRESH_STOP_SUCCESS_STATUS,
             _Origin.STOPPED55_READER: _STOPPED55_READONLY_STATUS,
             _Origin.STOPPED55_NEGATIVE: _STOPPED55_NEGATIVE_STATUS,
         }[origin]
@@ -3579,6 +3622,18 @@ def run_fresh_canonical17_acceptance_supervisor_v1(request_file):
     _need(type(request_file) is type(Path()))
     request, resources, source = _read_fresh_request(request_file)
     return _run_fixed_supervisor_v1(request, resources, source, _Origin.FRESH_FIXTURE)
+
+
+def run_fresh_stopped0055_negative_acceptance_supervisor_v1(request_file):
+    """Run the normal Stop test on a source-owned, new disposable predecessor."""
+    _linux()
+    _need(type(request_file) is type(Path()))
+    request, resources, source = _read_fresh_request(
+        request_file, expected_schema=_FRESH_STOP_REQUEST_SCHEMA
+    )
+    return _run_fixed_supervisor_v1(
+        request, resources, source, _Origin.FRESH_STOPPED55_NEGATIVE
+    )
 
 
 def run_stopped0055_readonly_supervisor_v1(request_file):
@@ -3675,10 +3730,79 @@ async def _execute_owned_request_v1(request, files):
     }
 
 
-async def _execute_fresh_acceptance_v1(resources, source):
+def _seal_fresh_stopped55_v1(record, fd, result, source):
+    """Seal the directory held across this worker's actual fresh shutdown."""
+    _guard()
+    rootfs = record.private_runtime / "pg-rootfs"
+    _need(
+        record.origin is _Origin.FRESH_FIXTURE
+        and record.phase is _Phase.CLOSED
+        and record.commit_attempts == 1
+        and record.server.returncode == 0
+        and record.namespaces == _namespaces()
+        and record.working_identity == _directory_identity(os.fstat(fd))
+        and record.working_identity
+        == _directory_identity((rootfs / "run/data").lstat())
+        and record.source_archive_sha256 == source["archive"]
+        and result["migration_performed"] is True
+        and type(result["control_revision"]) is int
+        and result["control_revision"] == 0
+        and _HEX.fullmatch(result["after_sha256"]) is not None
+    )
+    control = _run_image(
+        ["/usr/local/bin/pg_controldata", "/run/data"],
+        {
+            "preexec_fn": lambda: _child_preexec(rootfs, record.process_id),
+            "env": _fixed_environment(),
+            "close_fds": True,
+            "stdin": subprocess.DEVNULL,
+        },
+        5,
+    )
+    _need(_control_state(control) == record.system_identifier_sha256)
+    entries, total = _snapshot_cold_entries_v1(fd)
+    document = {
+        "schema": "ctcc.retained_pg.fresh_stopped0055_inventory.v1",
+        "source": source,
+        "fresh_operation_id": record.operation_id,
+        "system_identifier_sha256": record.system_identifier_sha256,
+        "upgrade_after_sha256": result["after_sha256"],
+        "native_clean_control_sha256": _sha(control.stdout),
+        "entries": entries,
+        "regular_bytes": total,
+    }
+    raw = _canonical(document)
+    _need(0 < len(raw) <= 16 * 1024 * 1024)
+    inventory = _cold_tree_entries_v1(
+        document, origin_sha256=_sha(b"ctcc-fresh-stopped0055-v1\0" + raw)
+    )
+    _verify_cold_tree(fd, inventory)
+    filesystem = record.private_runtime / "runtime/data"
+    _need(record.working_identity == _directory_identity(filesystem.lstat()))
+    directory = record.private_runtime / "stopped55-source"
+    directory.mkdir(mode=0o700)
+    _readonly_bind(f"/proc/self/fd/{fd}", directory)
+    _need(record.working_identity == _directory_identity(directory.lstat()))
+    inventory_path = record.private_runtime / "fresh-stopped55-inventory.private.json"
+    _write_private(inventory_path, raw)
+    return _StoppedFresh55(
+        directory,
+        record.working_identity,
+        inventory_path,
+        _sha(raw),
+        inventory,
+        result["after_sha256"],
+        dict(record.namespaces),
+    )
+
+
+async def _exercise_fresh_upgrade_v1(resources, source, *, seal_stopped):
     from scripts import retained0017_owner_upgrade_0055_v1 as owner_api
 
+    _need(type(seal_stopped) is bool)
     committed = False
+    held = None
+    stopped = None
     try:
         async with _create_owned_fresh_canonical17_cold_v1(resources, source) as fresh:
             async with _begin_owned_fresh_fixture_pg_v1(fresh) as (owned, pins):
@@ -3686,22 +3810,83 @@ async def _execute_fresh_acceptance_v1(resources, source):
                     owned, pins, source_archive_file=Path(resources.source_archive_file)
                 )
                 committed = True
+                if seal_stopped:
+                    record = _record(owned)
+                    _need(record.phase is _Phase.READBACK_ONLY)
+                    held = os.dup(record.working_fd)
             completed = _completed_owned_data_v1(
                 owned, _Origin.FRESH_FIXTURE, committed=True
             )
+        if seal_stopped:
+            _need(type(held) is int)
+            stopped = _seal_fresh_stopped55_v1(record, held, result, source)
     except BaseException as error:
         _raise_owned_terminal_v1(error, committed=committed)
         raise
-    return {
+    finally:
+        if held is not None:
+            os.close(held)
+    acceptance = {
         **result,
         **completed,
         "schema": "ctcc.retained_pg.fresh_acceptance_result.v1",
         "status": _FRESH_SUCCESS_STATUS,
         "preserved_pg_inputs_read": 0,
     }
+    return acceptance, stopped, pins
 
 
-async def _execute_stopped55_v1(request, files, *, negative_stop):
+async def _execute_fresh_acceptance_v1(resources, source):
+    result, _, _ = await _exercise_fresh_upgrade_v1(
+        resources, source, seal_stopped=False
+    )
+    return result
+
+
+async def _execute_fresh_stop_acceptance_v1(resources, source):
+    _need(type(resources) is FreshCanonical17ResourcesV1)
+    migration, stopped, migration_pins = await _exercise_fresh_upgrade_v1(
+        resources, source, seal_stopped=True
+    )
+    _need(type(stopped) is _StoppedFresh55 and not _FRESH_STOPPED55)
+    route = asdict(_source_pin_object(migration_pins).route)
+    route["database_head"] = "0055"
+    request = {
+        "route": route,
+        "source": source,
+        "maintenance_settings_sha256": migration_pins.maintenance_settings_sha256,
+    }
+    files = RetainedBootstrapFilesV1(
+        **asdict(resources),
+        cold_directory=str(stopped.directory),
+        cold_manifest_file=str(stopped.inventory_path),
+    )
+    _FRESH_STOPPED55[id(stopped)] = stopped
+    try:
+        stop = await _execute_stopped55_v1(
+            request, files, negative_stop=True, fresh_stopped=stopped
+        )
+    finally:
+        _FRESH_STOPPED55.pop(id(stopped), None)
+    return {
+        "schema": _FRESH_STOP_RESULT_SCHEMA,
+        "status": _FRESH_STOP_SUCCESS_STATUS,
+        "origin": _Origin.FRESH_STOPPED55_NEGATIVE.value,
+        "fresh_migration": migration,
+        "normal_stop": stop["normal_stop"],
+        "stopped_fixture_inventory_sha256": stopped.inventory_sha256,
+        "stopped_source_unchanged_verified": stop["stopped_source_unchanged_verified"],
+        "distinct_working_copy_verified": stop["distinct_working_copy_verified"],
+        "owned_server_fast_shutdown_verified": stop[
+            "owned_server_fast_shutdown_verified"
+        ],
+        "commit_attempts": stop["commit_attempts"],
+        "preserved_pg_inputs_read": 0,
+        "execution_authority": False,
+    }
+
+
+async def _execute_stopped55_v1(request, files, *, negative_stop, fresh_stopped=None):
     from sqlalchemy.engine import URL
     from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy.pool import NullPool
@@ -3710,9 +3895,30 @@ async def _execute_stopped55_v1(request, files, *, negative_stop):
     from scripts import retained0055_negative_stop_reassert_v1 as negative
 
     route = negative.canonical.OwnerRoutePinsV1(**request["route"])
-    source, previous = request["source"], request["predecessor"]
+    source = request["source"]
+    if fresh_stopped is not None:
+        _need(
+            negative_stop is True
+            and type(fresh_stopped) is _StoppedFresh55
+            and _FRESH_STOPPED55.pop(id(fresh_stopped), None) is fresh_stopped
+            and fresh_stopped.namespaces == _namespaces()
+            and files.cold_directory == str(fresh_stopped.directory)
+            and files.cold_manifest_file == str(fresh_stopped.inventory_path)
+            and route.database_head == "0055"
+            and (route.database, route.owner, route.owner_oid)
+            == ("ctcc_fixture_db", "ctcc_fixture_owner", 10)
+        )
+        _guard()
+        inventory_sha256 = fresh_stopped.inventory_sha256
+        expected_after_sha256 = fresh_stopped.source_after_sha256
+        expected_identity = fresh_stopped.directory_identity[:2]
+        parsed = fresh_stopped.inventory
+    else:
+        previous = request["predecessor"]
+        inventory_sha256 = previous["physical_inventory_sha256"]
+        expected_after_sha256 = previous["after_sha256"]
     snapshot = None
-    if negative_stop:
+    if negative_stop and fresh_stopped is None:
         _need(
             request["eligibility"]["file"]
             == "/run/resources/negative-stop-eligibility.json"
@@ -3729,24 +3935,54 @@ async def _execute_stopped55_v1(request, files, *, negative_stop):
     raw = _private_bytes(
         Path(files.cold_manifest_file),
         16 * 1024 * 1024,
-        expected=previous["physical_inventory_sha256"],
+        expected=inventory_sha256,
     )
-    stopped, parsed = _stopped55_manifest_v1(raw, request)
+    if fresh_stopped is None:
+        stopped, parsed = _stopped55_manifest_v1(raw, request)
+        expected_identity = tuple(stopped["stopped_directory_identity"])
+    else:
+        sealed = json.loads(raw)
+        _need(
+            sealed["source"] == source
+            and sealed["system_identifier_sha256"]
+            == route.cluster_system_identifier_sha256
+            and sealed["upgrade_after_sha256"] == expected_after_sha256
+        )
     cold = Path(files.cold_directory)
     _need(
-        cold == Path("/run/resources/cold")
+        cold
+        == (
+            Path("/run/resources/cold")
+            if fresh_stopped is None
+            else fresh_stopped.directory
+        )
         and os.statvfs(cold).f_flag & os.ST_RDONLY != 0
     )
     parent = Path(files.private_output_parent)
     _private_parent(parent)
-    _install_owner_guard_v1()
+    if fresh_stopped is None:
+        _install_owner_guard_v1()
+    else:
+        # The first native supervisor already installed the measured guards.
+        # Burn this fresh physical scope before starting its second server.
+        _write_private(
+            parent / ("fresh-stopped55-stop-" + inventory_sha256 + ".json"),
+            _canonical(
+                {
+                    "schema": "ctcc.retained_pg.fresh_stopped0055_stop_launch.v1",
+                    "fresh_stopped_inventory_sha256": inventory_sha256,
+                    "source": source,
+                    "execution_authority": False,
+                }
+            ),
+        )
     _guard()
     cold_fd = os.open(cold, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     working_fd = server = engine = lease = None
     committed = False
     try:
         cold_identity = _directory_identity(os.fstat(cold_fd))
-        _need(tuple(stopped["stopped_directory_identity"]) == cold_identity[:2])
+        _need(expected_identity == cold_identity[:2])
         _verify_cold_tree(cold_fd, parsed)
         tls = _tls_inputs(files)
         _need(_sha(tls[0]) == route.ca_sha256)
@@ -3812,13 +4048,32 @@ async def _execute_stopped55_v1(request, files, *, negative_stop):
         if negative_stop:
             # Mint only here, on the fixed confirmed child, never from the
             # negative eligibility report or the reusable reader route.
+            if fresh_stopped is not None:
+                eligibility = await negative._plan_stopped_copy_v1(
+                    engine, pins, archive, expected_after_sha256=expected_after_sha256
+                )
+                _need(
+                    eligibility["control_revision"] == 0
+                    and eligibility["independent_readbacks"] == 2
+                    and eligibility["mutation_performed"] is False
+                    and eligibility["source_upgrade_after_sha256"]
+                    == expected_after_sha256
+                    and _HEX.fullmatch(eligibility["snapshot_sha256"]) is not None
+                )
+                pins = replace(
+                    pins, reviewed_snapshot_sha256=eligibility["snapshot_sha256"]
+                )
             async with engine.connect() as connection:
                 lock_profile = await _read_maintenance_lock_profile_v1(connection)
             lease = object.__new__(OwnedRetainedBootstrapV1)
             record = _LiveRecord(
                 owner=lease,
                 pins=pins,
-                origin=_Origin.STOPPED55_NEGATIVE,
+                origin=(
+                    _Origin.STOPPED55_NEGATIVE
+                    if fresh_stopped is None
+                    else _Origin.FRESH_STOPPED55_NEGATIVE
+                ),
                 preserved_apply_confirmed=False,
                 phase=_Phase.READY,
                 process_id=os.getpid(),
@@ -3848,12 +4103,11 @@ async def _execute_stopped55_v1(request, files, *, negative_stop):
             _journal(record, _Phase.READY)
             _RECORDS[id(lease)] = record
             _bind_engine_v1(lease, engine)
+            options = {"expected_after_sha256": expected_after_sha256}
+            if fresh_stopped is not None:
+                options["verify_fresh_fixture_journal"] = True
             result = await negative._run_owned_stopped55_negative_v1(
-                lease,
-                engine,
-                pins,
-                archive,
-                expected_after_sha256=previous["after_sha256"],
+                lease, engine, pins, archive, **options
             )
             committed = True
             final = _record(lease)
@@ -3862,10 +4116,11 @@ async def _execute_stopped55_v1(request, files, *, negative_stop):
                 and final.commit_attempts == 1
                 and final.journal_step == 4
             )
-            result["negative_eligibility_sha256"] = request["eligibility"]["sha256"]
+            if fresh_stopped is None:
+                result["negative_eligibility_sha256"] = request["eligibility"]["sha256"]
         else:
             result = await negative._plan_stopped_copy_v1(
-                engine, pins, archive, expected_after_sha256=previous["after_sha256"]
+                engine, pins, archive, expected_after_sha256=expected_after_sha256
             )
         _guard()
         _need(
@@ -3877,9 +4132,17 @@ async def _execute_stopped55_v1(request, files, *, negative_stop):
         _need(stopped_status == "FAST_SHUTDOWN_0")
         _need(_control_state(_run_image(control, common, 5)) == system)
         _verify_cold_tree(cold_fd, parsed)
+        if fresh_stopped is not None:
+            return {
+                "normal_stop": result,
+                "stopped_source_unchanged_verified": True,
+                "distinct_working_copy_verified": True,
+                "owned_server_fast_shutdown_verified": True,
+                "commit_attempts": int(committed),
+            }
         return {
             **result,
-            "stopped_inventory_sha256": previous["physical_inventory_sha256"],
+            "stopped_inventory_sha256": inventory_sha256,
             "native_predecessor_acceptance_sha256": previous[
                 "native_acceptance_sha256"
             ],
@@ -3966,18 +4229,30 @@ def _supervisor_stopped55_main_v1(*, negative_stop=False):
         return 2
 
 
-def _supervisor_fresh_main_v1():
+def _supervisor_fresh_stop_main_v1():
+    return _supervisor_fresh_main_v1(fresh_stop=True)
+
+
+def _supervisor_fresh_main_v1(*, fresh_stop=False):
     try:
         _linux()
+        _need(type(fresh_stop) is bool)
         _need(Path(__file__).resolve().parents[1] == Path("/run/resources/source"))
-        request, resources, source = _read_fresh_request(Path("/run/request.json"))
+        schema = _FRESH_STOP_REQUEST_SCHEMA if fresh_stop else _FRESH_REQUEST_SCHEMA
+        _, resources, source = _read_fresh_request(
+            Path("/run/request.json"), expected_schema=schema
+        )
         _need(_current_executable_sha() == PYTHON_ELF_SHA256)
         _require_runtime_provider(resources, logical=True)
         _verify_image(Path(resources.pg_rootfs), Path(resources.pg_inventory_file))
         _verify_source(resources, source)
         _require_runtime_metadata_v1()
-        _need(request["schema"] == "ctcc.retained_pg.fresh_acceptance_request.v1")
-        outcome = asyncio.run(_execute_fresh_acceptance_v1(resources, source))
+        operation = (
+            _execute_fresh_stop_acceptance_v1
+            if fresh_stop
+            else _execute_fresh_acceptance_v1
+        )
+        outcome = asyncio.run(operation(resources, source))
         print(_canonical(outcome).decode("ascii"))
         return 0
     except BaseException as failure:  # noqa: BLE001 -- fixed DATA refusal; complete diagnostics remain private.
