@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import weakref
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import URLError
@@ -31,7 +32,8 @@ from scripts import windows_tool_0058_v1 as package
 
 READINESS_PATH = "/_ctcc/desktop-ready/v1"
 READINESS_SCHEMA = "ctcc.windows_tool.desktop_readiness.v1"
-STARTUP_SCHEMA = "ctcc.windows_tool.desktop_startup.v1"
+STARTUP_SCHEMA = "ctcc.windows_tool.desktop_startup.v2"
+STOP_TIMEOUT_SECONDS = 30
 _BRIDGE = "import runpy,sys;root,module=sys.argv[1:3];sys.path.insert(0,root);sys.argv=[module,*sys.argv[3:]];runpy.run_module(module,run_name='__main__')"
 _ENV_NAMES = frozenset(
     (
@@ -352,6 +354,7 @@ def launch(plan):
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        close_fds=True,
         cwd=plan.root,
         env=environment,
         creationflags=subprocess.CREATE_NO_WINDOW,
@@ -369,9 +372,9 @@ def launch(plan):
                 "profile_sha256": plan.profile_sha256,
             }
         )
-        process.stdin.write(message)
+        frame = message + b"\n"
+        _need(process.stdin.write(frame) == len(frame))
         process.stdin.flush()
-        process.stdin.close()
         deadline = time.monotonic() + 55
         while time.monotonic() < deadline:
             _need(process.poll() is None)
@@ -402,14 +405,22 @@ def launch(plan):
             time.sleep(0.2)
         _need(False)
     finally:
-        if not ready_child and process.poll() is None:
-            # Only this newly created child is terminated. No existing process,
-            # service, DB, journal or protection is selected or changed.
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                _need(False)
+        if not ready_child:
+            if process.stdin is not None:
+                with suppress(OSError):
+                    process.stdin.close()
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    # Force is reserved for an exact child that never verified
+                    # readiness. A verified desktop session only receives EOF.
+                    if process.poll() is None:
+                        process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        _need(False)
 
 
 def _session(owner):
@@ -419,6 +430,7 @@ def _session(owner):
 
 def reopen_owned_desktop_v1(owner):
     process, plan, nonce, creation = _session(owner)
+    _need(process.stdin is not None and not process.stdin.closed)
     _need(_plan(plan.profile) == plan)
     _owned_process_image(process, plan, creation)
     _need(_ready(plan, nonce, process.pid))
@@ -433,15 +445,24 @@ def reopen_owned_desktop_v1(owner):
     )
 
 
-def stop_owned_desktop_v1(owner):
+def stop_owned_desktop_v1(owner, *, wait=True):
+    """Close the original private pipe once, and verify this child's exit."""
     process, _, _, _ = _session(owner)
-    # Popen retains the original native process handle. No PID lookup, process
-    # tree enumeration, token, HTTP authority, cancel or exchange write exists.
-    if process.poll() is None:
-        process.terminate()
-        process.wait(timeout=5)
-    _need(process.poll() is not None)
+    _need(process.stdin is not None)
+    if not process.stdin.closed:
+        process.stdin.close()
+    if wait:
+        try:
+            status = process.wait(timeout=STOP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            _need(False)
+    else:
+        status = process.poll()
+        if status is None:
+            return False
+    _need(type(status) is int and status == 0 and process.poll() == status)
     _SESSIONS.pop(owner)
+    return True
 
 
 def _message(text):
@@ -484,13 +505,17 @@ def main():
     try:
         from scripts.desktop_windows_supervisor_v1 import supervise_owned_desktop_v1
 
-        supervise_owned_desktop_v1(owner)
-        return 0
-    except Exception:  # noqa: BLE001 -- a UI failure must not conceal or stop a genuinely ready child.
-        _message(
-            "本機工具已啟動，但管理視窗未能完成核對。\n"
-            "請保留已開啟的工具頁面與交易紀錄；這不會自動停止或重送交易。"
-        )
+        return 0 if supervise_owned_desktop_v1(owner) is True else 1
+    except Exception:  # noqa: BLE001 -- keep native UI and process errors private.
+        try:
+            stop_owned_desktop_v1(owner)
+        except Exception:  # noqa: BLE001 -- an unknown exit is never confirmed.
+            _message(
+                "本機工具已啟動，但管理視窗出錯，且無法確認工具已正常停止。\n"
+                "請保留交易紀錄，並重新核對尚未完成的操作。"
+            )
+        else:
+            _message("本機工具已啟動，但管理視窗未能完成核對。工具已正常停止。")
         return 1
 
 

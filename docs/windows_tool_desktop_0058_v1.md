@@ -21,8 +21,8 @@ Paper 的設定精靈會產生 `paper-profile.json`。請開啟已設定的「CT
 
 啟動後會保留「CTCC 工具」小視窗。關閉瀏覽器分頁不會停止本機工具；
 可按「重新開啟頁面」回到同一次啟動。結束使用時，按「停止本機工具」並確認。
-這只會停止本機程式，不會平倉、取消交易所保護單或清除交易紀錄。
-若停止時仍有未完成操作，下次啟動必須重新核對結果。關閉管理視窗也會先詢問。
+管理視窗會等候本機服務完成關閉。若結果未確定，依現有程序重新核對交易狀態。
+交易紀錄、持倉及交易所保護單依原有對帳流程管理。關閉管理視窗也會先詢問。
 
 建立新的 Demo 設定時，可以選擇連結這台電腦已核對的 Notion 設定，預設略過。
 需提供既有目的地設定檔、該檔已核對的 SHA256，以及私人權杖檔的路徑；
@@ -75,9 +75,11 @@ The native supervisor retains an opaque same-process session for that original
 child. Reopening rereads the matching profile/package and repeats native
 handle/image, listener PID, nonce and readiness checks. A later launcher still
 refuses a port collision. Stopping requires an explicit native confirmation
-and terminates only the held child process handle. It adds no HTTP shutdown,
-Arm, order, position-close or protection-cancel authority. A forced stop may
-leave a pending operation requiring the existing durable recovery procedure.
+and closes the same private pipe that carried the startup frame. The owned
+server drains its connections and runs its shutdown procedure. Demo and Live
+must acknowledge ASGI lifespan shutdown before the child can exit successfully.
+If the child is still stopping when the supervisor's wait expires, the operator
+sees an unconfirmed result and the original child can continue its shutdown.
 The supervisor explicitly shows its own window and checks visibility after
 the inherited first-show state; a hidden CLI parent cannot silently hide the
 operator controls. This changes no system-wide visibility or security setting.

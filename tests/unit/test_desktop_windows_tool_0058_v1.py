@@ -41,7 +41,9 @@ def test_readiness_nonce_is_a_bounded_separate_stdin_message():
         "profile_sha256": "c" * 64,
     }
     raw = desktop.package.canonical(document)
-    assert launcher._desktop_startup(io.BytesIO(raw)) == document
+    stream = io.BytesIO(raw + b"\n" + b"x")
+    assert launcher._desktop_startup(stream) == document
+    assert stream.read() == b"x"
     assert len(raw) <= 256
 
 
@@ -49,21 +51,28 @@ def test_readiness_nonce_is_a_bounded_separate_stdin_message():
     "raw",
     [
         b"",
-        b"x" * 257,
-        b"{}",
-        b'{"nonce":"credential_must_not_escape"}',
-        desktop.package.canonical(
-            {"schema": desktop.STARTUP_SCHEMA, "nonce": "A" * 64}
-        ),
+        b"x" * 257 + b"\n",
+        b"{}\n",
+        b'{"nonce":"credential_must_not_escape"}\n',
+        desktop.package.canonical({"schema": desktop.STARTUP_SCHEMA, "nonce": "A" * 64})
+        + b"\n",
         desktop.package.canonical(
             {
                 "schema": desktop.STARTUP_SCHEMA,
                 "nonce": "1" * 64,
                 "api_token": "must_not_escape",
             }
-        ),
+        )
+        + b"\n",
         desktop.package.canonical({"schema": desktop.STARTUP_SCHEMA, "nonce": "1" * 64})
-        + b" ",
+        + b" \n",
+        desktop.package.canonical(
+            {
+                "schema": desktop.STARTUP_SCHEMA,
+                "nonce": "1" * 64,
+                "profile_sha256": "c" * 64,
+            }
+        ),
     ],
 )
 def test_bad_nonce_never_enters_a_launcher_application(raw):
@@ -242,14 +251,17 @@ class ChildInput:
     def __init__(self):
         self.parts = []
         self.closed = False
+        self.close_calls = 0
 
     def write(self, part):
         self.parts.append(part)
+        return len(part)
 
     def flush(self):
         pass
 
     def close(self):
+        self.close_calls += 1
         self.closed = True
 
 
@@ -258,17 +270,26 @@ class Child:
 
     def __init__(self):
         self.stdin = ChildInput()
+        self.returncode = None
         self.terminated = False
+        self.exits_on_eof = True
+        self.waits = []
 
     def poll(self):
-        return 0 if self.terminated else None
+        return self.returncode
 
     def terminate(self):
+        assert self.stdin.closed
         self.terminated = True
+        self.returncode = 1
 
     def wait(self, timeout):
-        assert timeout == 5
-        return 0
+        self.waits.append(timeout)
+        if self.returncode is None:
+            if not self.stdin.closed or not self.exits_on_eof:
+                raise desktop.subprocess.TimeoutExpired("synthetic child", timeout)
+            self.returncode = 0
+        return self.returncode
 
 
 def process_fixture(tmp_path, monkeypatch, *, browser=True):
@@ -314,14 +335,16 @@ def test_owned_hidden_child_has_no_secret_or_nonce_in_arguments_environment_logs
     assert options["env"]["__PYVENV_LAUNCHER__"] == str(value.interpreter)
     assert "1" * 64 not in str((command, options, browsers))
     assert options["stdout"] is options["stderr"] is desktop.subprocess.DEVNULL
+    assert options["stdin"] is desktop.subprocess.PIPE and options["close_fds"] is True
     assert options["creationflags"] == 0x08000000
     assert "--desktop-readiness-stdin" in command and "--profile" in command
-    assert json.loads(b"".join(process.stdin.parts)) == {
+    expected_startup = {
         "schema": desktop.STARTUP_SCHEMA,
         "nonce": "1" * 64,
         "profile_sha256": "c" * 64,
     }
-    assert process.stdin.closed and not process.terminated
+    assert process.stdin.parts == [desktop.package.canonical(expected_startup) + b"\n"]
+    assert not process.stdin.closed and not process.terminated
     assert browsers == ["http://127.0.0.1:18282/dashboard"]
 
 
@@ -359,16 +382,20 @@ def test_selected_private_profile_drift_refuses_before_process_start(
     assert not observed and not browsers
 
 
+@pytest.mark.parametrize("exits_on_eof", [True, False])
 def test_failed_new_child_is_stopped_without_touching_an_existing_process(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, exits_on_eof
 ):
     value, process, _, browsers = process_fixture(tmp_path, monkeypatch)
+    process.exits_on_eof = exits_on_eof
     monkeypatch.setattr(desktop, "_ready", lambda *_: False)
     samples = iter((0, 56))
     monkeypatch.setattr(desktop.time, "monotonic", lambda: next(samples))
     with pytest.raises(ValueError):
         desktop.launch(value)
-    assert process.terminated and not browsers
+    assert process.stdin.close_calls == 1 and not browsers
+    assert process.terminated is not exits_on_eof
+    assert process.waits == ([5] if exits_on_eof else [5, 5])
 
 
 def test_browser_failure_keeps_verified_ready_child_and_reports_only_local_url(
@@ -378,7 +405,9 @@ def test_browser_failure_keeps_verified_ready_child_and_reports_only_local_url(
     with pytest.raises(desktop.BrowserNotOpened) as error:
         desktop.launch(value)
     assert (
-        error.value.url == "http://127.0.0.1:18282/dashboard" and not process.terminated
+        error.value.url == "http://127.0.0.1:18282/dashboard"
+        and not process.stdin.closed
+        and not process.terminated
     )
 
 
@@ -487,7 +516,8 @@ def test_direct_base_image_drift_refuses_before_stdin_or_browser(tmp_path, monke
     monkeypatch.setattr(desktop, "_owned_process_image", reject)
     with pytest.raises(ValueError):
         desktop.launch(value)
-    assert process.terminated and process.stdin.parts == [] and browsers == []
+    assert process.stdin.close_calls == 1 and process.waits == [5]
+    assert not process.terminated and process.stdin.parts == [] and browsers == []
 
 
 def test_supervisor_reopens_only_original_still_owned_verified_child(
@@ -531,11 +561,50 @@ def test_native_supervisor_stop_requires_explicit_confirmation(
     value, process, _, _ = process_fixture(tmp_path, monkeypatch)
     owner = desktop.launch(value)
     monkeypatch.setattr(supervisor, "_confirm_stop", lambda _: confirmed)
-    assert supervisor._command(owner, 101, 123) is confirmed
-    assert process.terminated is confirmed
+    assert supervisor._command(owner, 101, 123) is False
+    assert process.stdin.closed is confirmed
+    assert not process.terminated and process.waits == []
     if confirmed:
+        monkeypatch.setattr(
+            supervisor, "_confirm_stop", lambda _: pytest.fail("repeated confirmation")
+        )
+        assert supervisor._command(owner, 101, 123) is False
+        assert process.stdin.close_calls == 1
+        with pytest.raises(ValueError):
+            supervisor._command(owner, 100, 123)
+        process.returncode = 0
+        assert supervisor._command(owner, 101, 123) is True
         with pytest.raises(ValueError):
             desktop.stop_owned_desktop_v1(owner)
+
+
+def test_stop_timeout_retains_one_owned_pending_eof_without_forcing_exit(
+    tmp_path, monkeypatch
+):
+    value, process, _, browsers = process_fixture(tmp_path, monkeypatch)
+    process.exits_on_eof = False
+    owner = desktop.launch(value)
+    with pytest.raises(ValueError, match="ctcc_desktop_launch_refused"):
+        desktop.stop_owned_desktop_v1(owner)
+    assert process.waits == [desktop.STOP_TIMEOUT_SECONDS]
+    assert process.stdin.close_calls == 1 and not process.terminated
+    with pytest.raises(ValueError):
+        desktop.reopen_owned_desktop_v1(owner)
+    assert len(browsers) == 1 and desktop._session(owner)[0] is process
+    assert desktop.stop_owned_desktop_v1(owner, wait=False) is False
+    process.returncode = 0
+    assert desktop.stop_owned_desktop_v1(owner, wait=False) is True
+    assert process.stdin.close_calls == 1
+
+
+def test_stop_refuses_nonzero_child_exit_even_after_eof(tmp_path, monkeypatch):
+    value, process, _, _ = process_fixture(tmp_path, monkeypatch)
+    owner = desktop.launch(value)
+    assert desktop.stop_owned_desktop_v1(owner, wait=False) is False
+    process.returncode = 4
+    with pytest.raises(ValueError, match="ctcc_desktop_launch_refused"):
+        desktop.stop_owned_desktop_v1(owner)
+    assert process.stdin.close_calls == 1 and not process.terminated
 
 
 def test_main_supervises_only_returned_owned_child(tmp_path, monkeypatch):
@@ -544,7 +613,11 @@ def test_main_supervises_only_returned_owned_child(tmp_path, monkeypatch):
     value, process, _, _ = process_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(desktop, "_select_profile", lambda: value.profile)
     owners = []
-    monkeypatch.setattr(supervisor, "supervise_owned_desktop_v1", owners.append)
+    monkeypatch.setattr(
+        supervisor,
+        "supervise_owned_desktop_v1",
+        lambda owner: owners.append(owner) or True,
+    )
     assert desktop.main() == 0
     assert len(owners) == 1 and desktop._session(owners[0])[0] is process
 
@@ -564,6 +637,9 @@ def test_supervisor_failure_never_claims_ready_child_was_not_started(
     monkeypatch.setattr(supervisor, "supervise_owned_desktop_v1", fail)
     monkeypatch.setattr(desktop, "_message", messages.append)
     assert desktop.main() == 1 and process.terminated is False
+    assert process.stdin.close_calls == 1 and process.waits == [
+        desktop.STOP_TIMEOUT_SECONDS
+    ]
     assert "本機工具已啟動" in str(messages) and "private_must_not_escape" not in str(
         messages
     )

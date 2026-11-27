@@ -4,11 +4,13 @@ import io
 import json
 import os
 import subprocess
+import threading
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import uvicorn
 
 from app.config import settings as configuration
 from app.config import windows_tool_profile_0058_v1 as profile
@@ -17,6 +19,63 @@ from scripts import manifest
 from scripts import windows_tool_0058_v1 as tool
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize("failure", [None, "unexpected_pipe_data", "lifespan"])
+def test_desktop_owner_pipe_drives_actual_uvicorn_shutdown(failure):
+    events = []
+
+    async def application(scope, receive, send):
+        assert scope["type"] == "lifespan"
+        assert await receive() == {"type": "lifespan.startup"}
+        events.append("startup")
+        await send({"type": "lifespan.startup.complete"})
+        assert await receive() == {"type": "lifespan.shutdown"}
+        events.append("shutdown")
+        await send(
+            {"type": "lifespan.shutdown.failed", "message": "synthetic cleanup failure"}
+            if failure == "lifespan"
+            else {"type": "lifespan.shutdown.complete"}
+        )
+
+    server = uvicorn.Server(
+        uvicorn.Config(
+            application,
+            host="127.0.0.1",
+            port=0,
+            lifespan="on",
+            log_config=None,
+            log_level="critical",
+        )
+    )
+    control_fd, write_fd = os.pipe()
+    owner_wait = threading.Event()
+
+    def owner():
+        try:
+            for _ in range(100):
+                if server.started:
+                    events.append("owner_stop")
+                    if failure == "unexpected_pipe_data":
+                        os.write(write_fd, b"x")
+                    return
+                owner_wait.wait(0.05)
+        finally:
+            os.close(write_fd)
+
+    parent = threading.Thread(target=owner)
+    parent.start()
+    try:
+        if failure is None:
+            launcher._serve_desktop(server, control_fd, require_lifespan=True)
+        else:
+            with pytest.raises(ValueError):
+                launcher._serve_desktop(server, control_fd, require_lifespan=True)
+    finally:
+        parent.join(timeout=6)
+        os.close(control_fd)
+    assert not parent.is_alive()
+    assert events == ["startup", "owner_stop", "shutdown"]
 
 
 @pytest.fixture

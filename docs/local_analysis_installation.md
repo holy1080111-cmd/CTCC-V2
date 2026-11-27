@@ -2,16 +2,33 @@
 
 This installation is designed for the CTCC dashboard, offline analysis, and
 persistent manual Paper on this PC. It uses a dedicated DB0058 cluster and
-keeps Demo, Live, and automatic Paper execution disabled. Docker runtime
-acceptance remains pending.
+keeps Demo, Live, and automatic Paper execution disabled.
 
 Use the [Windows offline viewer](offline_snapshot_only_windows.md) for snapshot
 analysis without Docker or Paper state.
 
 ## Prepare and check
 
-Use Windows with Python 3.12 and a clean checkout of the exact CTCC source you
-intend to run. Prepare a new private installation directory.
+Use Windows with Python 3.12. Create a separate, detached Git worktree at the
+reviewed deployment commit. Choose a permanent absolute path outside your
+development checkout and use it for this installation.
+
+```powershell
+$Repository = 'C:\path\to\CTCC-V2'
+$DeploymentCommit = '<reviewed full Git commit SHA>'
+$DeploymentSource = 'C:\CTCC-Paper-' + $DeploymentCommit.Substring(0, 8)
+git -C "$Repository" worktree add --detach "$DeploymentSource" "$DeploymentCommit"
+if ($LASTEXITCODE -ne 0) { throw 'CTCC deployment checkout failed' }
+Set-Location -LiteralPath "$DeploymentSource" -ErrorAction Stop
+```
+
+Keep this worktree clean and at its original path. The installer records the
+resolved checkout path and exact commit. Run all installer commands from
+that same checkout, including after opening a new PowerShell session. For an
+existing installation, use the deployment checkout recorded when it was
+prepared.
+
+Prepare a new private installation directory from the deployment worktree.
 
 ```powershell
 py -3.12 -B -m scripts.prepare_local_analysis_installation --prepare
@@ -25,14 +42,16 @@ and installation record. Record the returned `installation_root` and
 `CONFIGURATION_VERIFIED_STARTUP_UNACCEPTED` without starting Docker or
 connecting to PostgreSQL.
 
-Set the following variables from the preparation result and check the same
-directory. Use this check again before each normal start.
+Set the installation and project values from the preparation result. In each
+PowerShell session, use these values and the same local Docker Desktop
+endpoint. Run both checks before each normal start.
 
 ```powershell
 $Install = '<installation_root>'
 $Project = '<project_name>'
+$DockerEngine = 'npipe:////./pipe/dockerDesktopLinuxEngine'
 py -3.12 -B -m scripts.prepare_local_analysis_installation --check "$Install"
-docker compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" config --quiet
+docker --host "$DockerEngine" compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" config --quiet
 ```
 
 Both checks must pass. The installer verifies the private directory, exact
@@ -82,7 +101,7 @@ maintenance review. Fresh provisioning requires an unused installation.
 After first-time provisioning succeeds, start the checked project.
 
 ```powershell
-docker compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" up -d --wait --no-build
+docker --host "$DockerEngine" compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" up -d --wait --no-build
 ```
 
 PostgreSQL starts directly from the provisioned data volume. The API verifies
@@ -90,6 +109,12 @@ the read-only profile, the image source, and the server, database, and role
 identities before recovering Paper. The API listens on a Unix socket. Its
 internal network with PostgreSQL and Redis has no external egress. A separate
 relay forwards requests from the published loopback port to the API socket.
+
+The provisioned PostgreSQL server certificate is valid for 365 days and the
+CA certificate for 397 days. Paper verifies the server certificate chain
+and hostname when it connects. Expired or mismatched TLS material blocks
+Paper startup and keeps readiness from passing. Preserve the existing
+installation and volumes if this occurs. Docker TLS renewal remains pending.
 
 Open the dashboard address printed during preparation after `/readiness`
 reports `ready` for database head `0058`. The default addresses are
@@ -154,7 +179,7 @@ These exports carry no trading eligibility or historical availability claim.
 Use the same installation directory and project name.
 
 ```powershell
-docker compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" down
+docker --host "$DockerEngine" compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" down
 ```
 
 Use this command without `-v` to retain the project volumes. Keep the private
@@ -181,12 +206,9 @@ place. After `STALE_SOCKET_VOLUME_REMOVED`, use the normal `--check` and
 reports a refusal or an uncertain readback, preserve the installation and
 remaining volumes for review.
 
-Keep the exact old source checkout when trying a newer CTCC commit. Stop the
-old project and verify backups of its stopped volumes and private installation
-directory independently before changing source. A new source uses a new
-installation with its own volumes. For rollback, start the old source,
-directory, and volumes together. Moving existing Paper state to another
-source version requires a separate reviewed migration.
+Keep the original deployment checkout, private installation directory, and
+volumes together for rollback. Use a separate deployment checkout and
+installation for a newer commit.
 
 ## Save and review the Paper ledger offline
 

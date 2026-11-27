@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import stat
 import sys
+import threading
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
@@ -16,8 +18,9 @@ def _desktop_startup(stream):
     """A bounded readiness nonce is DATA, never the API token or an Arm."""
     from scripts.desktop_windows_tool_0058_v1 import STARTUP_SCHEMA
 
-    raw = stream.read(257)
-    package.need(type(raw) is bytes and 0 < len(raw) <= 256)
+    line = stream.readline(258)
+    package.need(type(line) is bytes and 1 < len(line) <= 257 and line.endswith(b"\n"))
+    raw = line[:-1]
     value = package.json.loads(raw)
     package.need(
         type(value) is dict and set(value) == {"schema", "nonce", "profile_sha256"}
@@ -32,6 +35,36 @@ def _desktop_startup(stream):
         and re.fullmatch(r"[a-f0-9]{64}", value["profile_sha256"]) is not None
     )
     return value
+
+
+def _serve_desktop(server, control_fd, *, require_lifespan):
+    """The single retained stdin handle can only ask this server to stop."""
+    owner_closed = threading.Event()
+
+    def watch_owner():
+        try:
+            closed = os.read(control_fd, 1) == b""
+        except OSError:
+            closed = False
+        if closed:
+            owner_closed.set()
+        server.should_exit = True
+
+    # An unbuffered descriptor avoids a stdin buffer lock during interpreter
+    # shutdown if the server fails before the parent closes its pipe.
+    threading.Thread(target=watch_owner, daemon=True).start()
+    server.run()
+    package.need(
+        owner_closed.is_set() and server.started is True and server.force_exit is False
+    )
+    if require_lifespan:
+        lifespan = server.lifespan
+        package.need(
+            lifespan.startup_failed is False
+            and lifespan.shutdown_failed is False
+            and lifespan.error_occurred is False
+            and lifespan.shutdown_event.is_set()
+        )
 
 
 class _DesktopReadiness:
@@ -245,9 +278,13 @@ def main(arguments=None):
     args = parser.parse_args(arguments)
     try:
         package.need(not args.desktop_readiness_stdin or args.serve)
-        startup = (
-            _desktop_startup(sys.stdin.buffer) if args.desktop_readiness_stdin else None
-        )
+        # FileIO.readline does not read beyond the startup frame into the
+        # control channel. Everything after that frame must be EOF.
+        desktop_pipe = sys.stdin.buffer.raw if args.desktop_readiness_stdin else None
+        startup = None
+        if desktop_pipe is not None:
+            package.need(stat.S_ISFIFO(os.fstat(desktop_pipe.fileno()).st_mode))
+            startup = _desktop_startup(desktop_pipe)
         profile = args.profile.absolute()
         if startup is not None:
             from app.config.windows_tool_profile_0058_v1 import _private
@@ -288,7 +325,8 @@ def main(arguments=None):
             application = build_tool(document)
             if startup is not None:
                 application = _DesktopReadiness(application, document, startup["nonce"])
-            uvicorn.run(
+            require_lifespan = document["mode"] != "analysis"
+            config = uvicorn.Config(
                 application,
                 host="127.0.0.1",
                 port=document["port"],
@@ -298,9 +336,16 @@ def main(arguments=None):
                 access_log=False,
                 log_config=None,
                 log_level="critical",
-                lifespan="off" if document["mode"] == "analysis" else "on",
+                lifespan="on" if require_lifespan else "off",
                 timeout_keep_alive=2,
             )
+            server = uvicorn.Server(config)
+            if desktop_pipe is None:
+                server.run()
+            else:
+                _serve_desktop(
+                    server, desktop_pipe.fileno(), require_lifespan=require_lifespan
+                )
         return 0
     except Exception:  # noqa: BLE001 -- provider/private exception text is not a UI.
         print('{"status":"REFUSED","code":"windows_tool_0058_launch_refused"}')

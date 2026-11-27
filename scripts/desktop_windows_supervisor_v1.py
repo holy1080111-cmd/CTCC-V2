@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import time
 
 from scripts import desktop_windows_tool_0058_v1 as desktop
 
@@ -31,13 +32,12 @@ def _confirm_stop(window):
 
 
 def _command(owner, command, window):
-    desktop._session(owner)
+    process, _, _, _ = desktop._session(owner)
     if command == 100:
         desktop.reopen_owned_desktop_v1(owner)
         return False
-    if command == 101 and _confirm_stop(window):
-        desktop.stop_owned_desktop_v1(owner)
-        return True
+    if command == 101 and (process.stdin.closed or _confirm_stop(window)):
+        return desktop.stop_owned_desktop_v1(owner, wait=False)
     return False
 
 
@@ -123,22 +123,40 @@ def supervise_owned_desktop_v1(owner):
     gdi.GetStockObject.argtypes, gdi.GetStockObject.restype = [ctypes.c_int], w.HANDLE
     instance = kernel.GetModuleHandleW(None)
     class_name = "CTCCOwnedDesktopSupervisorV1"
+    stop_deadline = None
+    exit_confirmed = False
 
     @procedure
     def callback(window, message, wp, lp):
+        nonlocal exit_confirmed, stop_deadline
         try:
-            if message == 0x111 and wp & 0xFFFF in (100, 101):
-                if _command(owner, wp & 0xFFFF, window):
+            if message == 0x10 or (message == 0x111 and wp & 0xFFFF in (100, 101)):
+                command = 101 if message == 0x10 else wp & 0xFFFF
+                already_stopping = process.stdin.closed
+                if _command(owner, command, window):
+                    exit_confirmed = True
                     user.DestroyWindow(window)
-                return 0
-            if message == 0x10:
-                if _command(owner, 101, window):
-                    user.DestroyWindow(window)
+                elif not already_stopping and process.stdin.closed:
+                    stop_deadline = time.monotonic() + desktop.STOP_TIMEOUT_SECONDS
                 return 0
             if message == 0x113:
                 if process.poll() is not None:
-                    desktop._SESSIONS.pop(owner, None)
+                    try:
+                        exit_confirmed = desktop.stop_owned_desktop_v1(
+                            owner, wait=False
+                        )
+                    except (OSError, ValueError):
+                        user.KillTimer(window, 1)
+                        desktop._SESSIONS.pop(owner, None)
+                        desktop._message(
+                            "本機程序已結束，但無法確認正常停止。請保留交易紀錄並重新核對。"
+                        )
                     user.DestroyWindow(window)
+                elif stop_deadline is not None and time.monotonic() >= stop_deadline:
+                    stop_deadline = None
+                    desktop._message(
+                        "尚未確認本機工具已停止。管理視窗會繼續等待原程序結束。"
+                    )
                 return 0
             if message == 2:
                 user.KillTimer(window, 1)
@@ -220,3 +238,4 @@ def supervise_owned_desktop_v1(owner):
         if window and user.IsWindow(window):
             user.DestroyWindow(window)
         desktop._need(bool(user.UnregisterClassW(class_name, instance)))
+    return exit_confirmed
