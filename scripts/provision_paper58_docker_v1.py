@@ -13,7 +13,10 @@ from scripts.prepare_local_analysis_installation import verify
 
 _ENGINE = "npipe:////./pipe/dockerDesktopLinuxEngine"
 _POSTGRES = "postgres:17-alpine@sha256:f02121de6f74d30d8a94cd1d9584125e2178d7e6c377d8130112d4e52d867995"
-_POSTGRES_IMAGE_ID = (
+_POSTGRES_MANIFEST = (
+    "sha256:aa90e97ee862e558111d34cfb8b2c4bec768c2b039fb791341686928560263b3"
+)
+_POSTGRES_CONFIG = (
     "sha256:79bd7c99e923138f136f8009d6bffa66e21e9d4fda5c0c561b00fc9c90cfe537"
 )
 _PG_DATA = "/var/lib/postgresql/data"
@@ -267,13 +270,34 @@ def _build_images(docker, image):
         timeout=600,
         quiet=True,
     )
-    postgres = docker.inspect(
-        "provision_postgres_identity", "image", _POSTGRES_IMAGE_ID
+    postgres = json.loads(
+        docker.call(
+            "provision_postgres_identity",
+            "image",
+            "inspect",
+            "--platform",
+            _PLATFORM,
+            "--format",
+            "{{json .}}",
+            _POSTGRES,
+        )
     )
+    descriptor = postgres.get("Descriptor")
+    index = _POSTGRES.split("@", 1)[1]
+    recognized_refs = {f"postgres@{index}", f"docker.io/library/postgres@{index}"}
     _need(
         postgres.get("Os") == "linux"
         and postgres.get("Architecture") == "amd64"
-        and postgres["Id"] == _POSTGRES_IMAGE_ID,
+        and bool(recognized_refs.intersection(postgres.get("RepoDigests", ())))
+        and (
+            descriptor is None
+            and postgres["Id"] == _POSTGRES_CONFIG
+            or type(descriptor) is dict
+            and postgres["Id"] == descriptor.get("digest") == _POSTGRES_MANIFEST
+            and descriptor.get("mediaType")
+            == "application/vnd.oci.image.manifest.v1+json"
+            and descriptor.get("platform") == {"architecture": "amd64", "os": "linux"}
+        ),
         "provision_postgres_identity",
     )
     return product["Id"], postgres["Id"]
@@ -284,7 +308,6 @@ def _stop_and_verify(
     postgres_container,
     network,
     control_name,
-    postgres_image,
     data_volume,
     *,
     activate_tls_volume=None,
@@ -322,7 +345,7 @@ def _stop_and_verify(
         *tls_mount,
         "--entrypoint",
         "sh",
-        postgres_image,
+        _POSTGRES,
         "-ceu",
         _CLEAN_CONTROL,
         "sh",
@@ -366,7 +389,7 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
     docker.create_names(
         (data, tls, profile), network, (tls_task, pg_task, db_task, control_task), image
     )
-    product_image, postgres_image = _build_images(docker, image)
+    product_image, postgres_image_id = _build_images(docker, image)
     for volume in (data, tls, profile):
         _need(
             docker.call(
@@ -465,7 +488,7 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
         "POSTGRES_HOST_AUTH_METHOD=scram-sha-256",
         "--entrypoint",
         "sh",
-        postgres_image,
+        _POSTGRES,
         "-ceu",
         _PG_BOOT,
         "sh",
@@ -522,9 +545,7 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
             timeout=420,
         )
     except _SettledWorkerRefused:
-        _stop_and_verify(
-            docker, postgres_container, network, control_task, postgres_image, data
-        )
+        _stop_and_verify(docker, postgres_container, network, control_task, data)
         raise
     valid_profile = (
         type(result) is dict
@@ -539,7 +560,6 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
         postgres_container,
         network,
         control_task,
-        postgres_image,
         data,
         activate_tls_volume=tls if valid_profile else None,
     )
@@ -552,7 +572,7 @@ def provision_fresh(installation_root: Path, verified_installation: dict) -> dic
         "source_commit": expected["source_commit"],
         "source_manifest_sha256": manifest,
         "paper_image_id": product_image,
-        "postgres_image_id": postgres_image,
+        "postgres_image_id": postgres_image_id,
         "database_head": "0058",
         "ca_sha256": ca_sha256,
         "profile_sha256": result["profile_sha256"],
