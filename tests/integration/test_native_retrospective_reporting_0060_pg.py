@@ -72,6 +72,52 @@ def _upgrade60(connection):
     assert MigrationContext.configure(connection).get_current_heads() == ("0060",)
 
 
+async def _diagnose_eligibility_refusal(session, arguments):
+    """Locate a natural refusal using an anonymous replay against the same test rows."""
+    assert all(
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+        for value in arguments.values()
+    )
+    body = schema.PREDICATE_SQL.split("$ctcc$")[1]
+    declarations = "\n".join(
+        f"  {name} text := '{arguments[key]}';"
+        for name, key in (
+            ("oid", "oid"),
+            ("rid", "rid"),
+            ("report_sha", "report"),
+            ("policy_sha", "policy"),
+        )
+    )
+    setting = "ctcc.retrospective_report_probe"
+    lines = []
+    for number, line in enumerate(body.splitlines(), 1):
+        if "RETURN false;" in line:
+            diagnostic = "||SQLSTATE" if "EXCEPTION WHEN" in line else "||'00000'"
+            line = line.replace(
+                "RETURN false;",
+                f"PERFORM set_config('{setting}','{number},'{diagnostic},true); RETURN;",
+            )
+        if "RETURN true;" in line:
+            line = line.replace("RETURN true;", "RETURN;")
+        lines.append(line)
+    argument_bound_body = "\n".join(lines).replace(
+        "DECLARE\n", f"DECLARE\n{declarations}\n", 1
+    )
+    await session.execute(
+        text("DO $ctcc_probe$" + argument_bound_body + "$ctcc_probe$;")
+    )
+    identity = await session.scalar(text(f"SELECT current_setting('{setting}',true)"))
+    location, _, code = (identity or "").partition(",")
+    assert location.isascii() and location.isdecimal()
+    assert code.isascii() and code.isalnum() and len(code) == 5
+    pytest.fail(
+        f"predicate line with SQLSTATE {code} app/domain/native_retrospective_report_schema_v60.py:{location}",
+        pytrace=False,
+    )
+
+
 async def _evidence_snapshot(selected, requested):
     async with selected.writer_factory() as session, session.begin():
         rows = (
@@ -166,6 +212,22 @@ async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
     )
     monkeypatch.setattr(reporting, "get_settings", lambda: settings)
     monkeypatch.setattr(projection, "get_settings", lambda: settings)
+    append = reporting._append_report_outcome
+
+    async def check_ready(session, scope, previous, document):
+        row = await append(session, scope, previous, document)
+        if document["version"] == schema.READY_VERSION:
+            arguments = {
+                "oid": row.outcome_id,
+                "rid": row.reservation_id,
+                "report": document["report_sha256"],
+                "policy": document["policy_sha256"],
+            }
+            if await session.scalar(reporting._ELIGIBLE, arguments) is not True:
+                await _diagnose_eligibility_refusal(session, arguments)
+        return row
+
+    monkeypatch.setattr(reporting, "_append_report_outcome", check_ready)
 
     async def cycle():
         spool = await reporting.persist_retrospective_report_v60(
