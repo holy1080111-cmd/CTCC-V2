@@ -106,6 +106,21 @@ backend. It refuses cross-origin requests. The startup code requires a
 consistent, error-free, committed recovery checksum before serving. Shutdown
 uses the same service and skips a checkpoint if its commit outcome is unknown.
 
+The candidate Windows `Recover-WAL` path admits a clean PostgreSQL 17
+control file with a complete, source-bound residual `postmaster.pid` only
+under the selected Paper lifecycle and data-directory locks. It copies the
+marker with the original tree and allows stock PostgreSQL to handle the
+marker on the independently verified copy. Admission to the existing fenced
+handoff requires a clean native startup and stop, the absence of the marker
+on the stopped copy, the same system identifier and timeline, and two
+matching read-only Paper ledger observations. The qualification digest
+binds the marker and the clean lifecycle log. The dirty-primary case
+continues to require WAL replay evidence.
+[PostgreSQL 17 lock file handling](https://github.com/postgres/postgres/blob/REL_17_11/src/backend/utils/init/miscinit.c#L1241-L1341)
+
+The clean-residue path requires a disposable native recovery and a subsequent
+Paper reopen before promotion to the Windows desktop entry.
+
 The six writable tables in the retained catalog have four native foreign-key
 triggers on Paper order and position rows. Paper account and checkpoint inserts
 supply `id=1`, so their serial defaults require no sequence grant. The hosted
