@@ -1,4 +1,4 @@
-"""Validate the exact source58 PG3 positive node in disposable native custody."""
+"""Validate source58 PG3 cases in disposable native custody."""
 
 from __future__ import annotations
 
@@ -23,6 +23,11 @@ MODULE = "scripts/native_validation/run_pg3_fresh_native_v1.py"
 TEST = "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
 CASE = "test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks"
 NODE = f"{TEST}::{CASE}"
+STOP_TEST = "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+STOP_CASE = (
+    "test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
+)
+STOP_NODE = f"{STOP_TEST}::{STOP_CASE}"
 SCHEMA = "ctcc.current0058.pg3_native_component.v1"
 LAB_HOST = "ctcc-pg3-lab"
 NAMESPACES = ("mnt", "net", "ipc", "pid", "uts")
@@ -209,7 +214,8 @@ def alias(custody, source, rootfs, *, readonly):
     need(os.path.samestat(source.stat(), target.stat()))
 
 
-def verify_junit(raw):
+def verify_junit(raw, *, normal_stop=False):
+    need(type(normal_stop) is bool)
     need(type(raw) is bytes and 0 < len(raw) <= MAX_JUNIT)
     need(b"<!DOCTYPE" not in raw.upper() and b"<!ENTITY" not in raw.upper())
     root = etree.fromstring(raw)
@@ -257,13 +263,14 @@ def verify_junit(raw):
             for node in (root, suite, case)
         )
     )
+    test_file, test_name = (STOP_TEST, STOP_CASE) if normal_stop else (TEST, CASE)
     need(
-        case.get("name") == CASE
-        and case.get("classname") == TEST.removesuffix(".py").replace("/", ".")
+        case.get("name") == test_name
+        and case.get("classname") == test_file.removesuffix(".py").replace("/", ".")
     )
 
 
-def check_inputs(custody, args):
+def check_inputs(custody, args, *, normal_stop):
     custody._private_parent(INPUTS)
     need(args.archive == args.archive.resolve(strict=True))
     need(args.fresh_request == args.fresh_request.resolve(strict=True))
@@ -281,7 +288,14 @@ def check_inputs(custody, args):
             "operations",
         }
     )
-    request, files, source = custody._read_fresh_request(args.fresh_request)
+    schema = (
+        custody._FRESH_STOP_REQUEST_SCHEMA
+        if normal_stop
+        else custody._FRESH_REQUEST_SCHEMA
+    )
+    request, files, source = custody._read_fresh_request(
+        args.fresh_request, expected_schema=schema
+    )
     need(custody._private_bytes(args.fresh_request, 65536) == canonical(request))
     need(source == args.source)
     expected = {
@@ -303,7 +317,7 @@ def check_inputs(custody, args):
     return files, operations
 
 
-def extract_subject(custody, manifest, args, outer):
+def extract_subject(custody, manifest, args, outer, *, normal_stop):
     raw = custody._private_bytes(
         args.archive, MAX_ARCHIVE, expected=args.archive_sha256
     )
@@ -315,7 +329,14 @@ def extract_subject(custody, manifest, args, outer):
         "scripts/manifest.py",
     ):
         need(members[name][0] == custody._bounded_regular(ROOT / name, 262144))
-    need(TEST in members and "tests/retained_custody_fresh_resource_v1.py" in members)
+    need("tests/retained_custody_fresh_resource_v1.py" in members)
+    if normal_stop:
+        need(
+            STOP_TEST in members
+            and "tests/retained_custody_fresh_stop_resource_v1.py" in members
+        )
+    else:
+        need(TEST in members)
     entries = manifest.read_manifest(subject / "MANIFEST.sha256")
     need(set(entries) == set(members) - {"MANIFEST.sha256"})
     need(
@@ -390,7 +411,7 @@ def prepare_chroot(
     return rootfs, runtime
 
 
-def read_fresh_custody(custody, fixture, operations):
+def read_fresh_custody(custody, operations, *, normal_stop):
     entries = list(operations.iterdir())
     need(len(entries) == 1 and not entries[0].is_symlink() and entries[0].is_dir())
     need(
@@ -400,13 +421,17 @@ def read_fresh_custody(custody, fixture, operations):
     raw = custody._private_bytes(entries[0] / "supervisor.stdout.private", 65536)
     need(custody._private_bytes(entries[0] / "supervisor.stderr.private", 8192) == b"")
     result = json.loads(raw)
-    need(
-        type(result) is dict
-        and set(result) == RESULT_KEYS
-        and raw == canonical(result) + b"\n"
-    )
-    fixture.assert_fresh_acceptance_data_v1(result)
-    need(result["before_sha256"] != result["after_sha256"])
+    need(type(result) is dict and raw == canonical(result) + b"\n")
+    if normal_stop:
+        from tests import retained_custody_fresh_stop_resource_v1 as fixture
+
+        fixture.assert_fresh_stop_acceptance_data_v1(result)
+    else:
+        from tests import retained_custody_fresh_resource_v1 as fixture
+
+        need(set(result) == RESULT_KEYS)
+        fixture.assert_fresh_acceptance_data_v1(result)
+        need(result["before_sha256"] != result["after_sha256"])
     return raw
 
 
@@ -439,19 +464,20 @@ def publish(custody, args, junit, fresh):
         need(custody._private_bytes(path, 65536) == raw)
 
 
-def run_worker(args):
+def run_case(args, *, normal_stop=False):
+    """Exercise one fixed case and read back its JUnit and supervisor receipt."""
     global PHASE
+    need(type(normal_stop) is bool)
     PHASE = "source_and_resources"
     sys.path.insert(0, str(ROOT))
     from scripts import manifest
     from scripts import retained_pg_bootstrap_custody_v1 as custody
-    from tests import retained_custody_fresh_resource_v1 as fixture
 
     need(Path(custody.__file__) == ROOT / "scripts/retained_pg_bootstrap_custody_v1.py")
-    files, operations = check_inputs(custody, args)
+    files, operations = check_inputs(custody, args, normal_stop=normal_stop)
     outer = WORK / ("ctcc-pg3-worker-" + uuid4().hex)
     outer.mkdir(mode=0o700)
-    subject = extract_subject(custody, manifest, args, outer)
+    subject = extract_subject(custody, manifest, args, outer, normal_stop=normal_stop)
     PHASE = "runtime"
     venv, tree_manifest = measured_vendor(custody, files)
     rootfs, runtime = prepare_chroot(
@@ -459,29 +485,49 @@ def run_worker(args):
     )
     PHASE = "pytest_node"
     parent = os.getpid()
+    request_environment = (
+        "CTCC_NATIVE_MAINTENANCE_FRESH_STOP_REQUEST"
+        if normal_stop
+        else "CTCC_NATIVE_MAINTENANCE_FRESH_REQUEST"
+    )
     result = custody._run_image(
-        ["/run/venv/bin/python", "-I", "-B", "-c", PYTEST_PROGRAM, NODE],
+        [
+            "/run/venv/bin/python",
+            "-I",
+            "-B",
+            "-c",
+            PYTEST_PROGRAM,
+            STOP_NODE if normal_stop else NODE,
+        ],
         {
             "preexec_fn": lambda: custody._supervisor_preexec(rootfs, parent),
             "env": custody._fixed_environment()
             | {
-                "CTCC_NATIVE_MAINTENANCE_FRESH_REQUEST": str(args.fresh_request),
+                request_environment: str(args.fresh_request),
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
                 "TMPDIR": "/run/tmp",
             },
             "stdin": subprocess.DEVNULL,
             "close_fds": True,
         },
-        900,
+        1480 if normal_stop else 900,
     )
     need(
         result.returncode == 0 and len(result.stdout) <= 65536 and result.stderr == b""
     )
     PHASE = "same_run_readback"
     junit = custody._bounded_regular(runtime / "result/positive.xml", MAX_JUNIT)
-    verify_junit(junit)
-    fresh = read_fresh_custody(custody, fixture, operations)
+    verify_junit(junit, normal_stop=normal_stop)
+    fresh = read_fresh_custody(custody, operations, normal_stop=normal_stop)
     need(Path("/proc/self/task/1/children").read_bytes().strip() == b"")
+    return junit, fresh
+
+
+def run_worker(args):
+    global PHASE
+    junit, fresh = run_case(args)
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+
     PHASE = "publication"
     publish(custody, args, junit, fresh)
     print("PG3_NATIVE_FRESH_COMPONENT_PASS", flush=True)

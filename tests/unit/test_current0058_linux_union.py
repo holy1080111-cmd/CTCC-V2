@@ -15,8 +15,39 @@ from scripts import paper58_catalog_reference_v1 as paper58
 from scripts import verify_current0058_linux_union as current
 from scripts import versioned_hermetic_engine_v1 as engine
 from scripts import versioned_hermetic_union_v1 as union
+from scripts.native_validation import run_pg3_fresh_native_v1 as native_worker
 
 COMMIT, TREE, MANIFEST, ARCHIVE = "a" * 40, "b" * 40, "c" * 64, "d" * 64
+
+
+@pytest.mark.parametrize("normal_stop", [False, True])
+def test_native_worker_rejects_other_case_junit(normal_stop):
+    node = native_worker.STOP_NODE if normal_stop else native_worker.NODE
+    source, name = node.split("::", 1)
+    xml = ET.Element("testsuites", name="pytest tests")
+    suite = ET.SubElement(
+        xml,
+        "testsuite",
+        name="pytest",
+        tests="1",
+        errors="0",
+        failures="0",
+        skipped="0",
+        time="0.1",
+        timestamp="2026-11-27T00:00:00",
+        hostname=native_worker.LAB_HOST,
+    )
+    ET.SubElement(
+        suite,
+        "testcase",
+        classname=source.removesuffix(".py").replace("/", "."),
+        name=name,
+        time="0.1",
+    )
+    raw = ET.tostring(xml)
+    native_worker.verify_junit(raw, normal_stop=normal_stop)
+    with pytest.raises(native_worker.NativeComponentRefused):
+        native_worker.verify_junit(raw, normal_stop=not normal_stop)
 
 
 def _json(path, value):
