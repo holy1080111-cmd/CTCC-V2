@@ -122,3 +122,31 @@ It records posted funding cash separately from effective funding accrual.
 Full net PnL, price-path metrics and missing quote references remain unknown.
 The receipt is private DATA. DB0059 does not grant this receipt eligibility
 for the active DB0058 reporting policy or its outbox.
+
+## Local reporting for a retained DB0059 closure
+
+DB0060 is a separate reporting profile for stopped accounts and settled
+reservations. Its explicit Alembic entry point verifies the preceding DB0059
+definitions and preserves the committed closure. The migration rejects active
+or unresolved records and does not grant runtime access. The private reporting
+configuration requires the exact DB0060 writer, custody and frame-reader role
+plan on a pinned PostgreSQL TLS route. The reporting writer can execute one new
+predicate. Generic venue startup and the manual Demo API refuse this head.
+
+With the exact source manifest and the private local outbox configured, the
+one-shot command takes the reservation digest from a committed retrospective
+closure:
+
+```powershell
+python -B -m scripts.prepare_native_retrospective_report_0060_v1 --reservation-id <reservation_sha256>
+```
+
+The command requires `SUBMISSION_OUTBOX_ENABLED=true` in the reporting
+process. Venue flags, venue credentials, and the Notion delivery worker are
+disabled in this process. The writer verifies the stopped account and
+reconstructs the report from the immutable closure. FORENSICS, READY, and the
+spool record commit together. Independent connections verify the report and
+the projection receipt. A repeat checks the existing bytes and receipt before
+returning success. Oversize or incomplete evidence remains pending. The command
+creates a private local queue record. Remote Notion delivery requires separate
+report-source and delivery admission.

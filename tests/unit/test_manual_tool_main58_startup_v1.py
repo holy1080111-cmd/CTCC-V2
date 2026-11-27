@@ -83,12 +83,21 @@ async def test_unknown_head_never_exposes_manual_journal_or_ready(monkeypatch, h
 
 
 @pytest.mark.asyncio
-async def test_general_venue_lifespan_cannot_open_physical0059(monkeypatch):
+@pytest.mark.parametrize(
+    ("head", "code"),
+    (
+        ("0059", "ctcc_db0059_requires_recovery_only_profile"),
+        ("0060", "ctcc_db0060_requires_report_only_profile"),
+    ),
+)
+async def test_general_venue_lifespan_cannot_open_non_trading_head(
+    monkeypatch, head, code
+):
     from contextlib import asynccontextmanager
 
     instance = app(monkeypatch, ready=False)
     main.settings.ctcc_native_demo_manual_lifespan_0056_v1 = False
-    connect = AsyncMock(return_value="0059")
+    connect = AsyncMock(return_value=head)
     dispose = AsyncMock()
 
     @asynccontextmanager
@@ -100,11 +109,9 @@ async def test_general_venue_lifespan_cannot_open_physical0059(monkeypatch):
         main, "engine", SimpleNamespace(connect=open_database, dispose=dispose)
     )
     monkeypatch.setattr(main.okx_demo_service, "startup", venue_startup)
-    with pytest.raises(
-        RuntimeError, match="ctcc_db0059_requires_recovery_only_profile"
-    ):
+    with pytest.raises(RuntimeError, match=f"^{code}$"):
         async with main.lifespan(instance):
-            pytest.fail("general venue lifecycle reached physical DB0059")
+            pytest.fail("general venue lifecycle entered a non-trading profile")
     connect.assert_awaited_once()
     dispose.assert_awaited_once()
     venue_startup.assert_not_awaited()

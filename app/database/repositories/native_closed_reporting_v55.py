@@ -105,10 +105,14 @@ async def _replay_native_terminal_spool(session, spool):
             and reservation.state == "reconciled_flat"
             and reservation.state_revision == 4
         )
-        if (
-            decode(outcome.capture_json.encode(), 140000).get("version")
-            == "ctcc.native_original_oco_report_ready.v1"
-        ):
+        version = decode(outcome.capture_json.encode(), 140000).get("version")
+        if version == "ctcc.native_retrospective_oco_report_ready.v60":
+            from app.database.repositories import native_retrospective_reporting_v60
+
+            return await native_retrospective_reporting_v60.replay_retrospective_terminal_spool_data_v60(
+                session, spool
+            )
+        if version == "ctcc.native_original_oco_report_ready.v1":
             from app.database.repositories import (
                 native_protective_reporting_v58 as protective,
             )

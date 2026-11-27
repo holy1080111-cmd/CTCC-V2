@@ -29,6 +29,7 @@ COPY .github ./.github
 COPY app ./app
 COPY migrations ./migrations
 COPY migrations_successor ./migrations_successor
+COPY migrations_report_successor ./migrations_report_successor
 COPY alembic.ini ./
 COPY tests ./tests
 COPY scripts ./scripts

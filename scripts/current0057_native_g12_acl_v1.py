@@ -83,7 +83,7 @@ async def observe_current0057_g12_writer_profile_v1(
     """
     try:
         head = profiles.head(profile)
-        _need(head in {"0057", "0058", "0059"})
+        _need(head in {"0057", "0058", "0059", "0060"})
         previous, delta = _plans(writer, custody, frame_reader)
         names = (writer, custody, frame_reader)
         _need(type(connection) is AsyncConnection and connection.in_transaction())
@@ -123,7 +123,7 @@ async def observe_current0057_g12_writer_profile_v1(
         )
         combined = (
             profiles.grant_plan(profile, names)
-            if profile is profiles.DB0059
+            if profile in (profiles.DB0059, profiles.DB0060)
             else previous + delta
         )
         expected = core._expected_acl(combined, roles, owner)

@@ -1,0 +1,178 @@
+"""Actual isolated PostgreSQL 0059 closure and 0060 DATA-only reporting."""
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
+from sqlalchemy import text
+
+from app.config.settings import Settings
+from app.core.native_role_identity_0056_v2 import (
+    observe_restricted_role_identity_0056_v2,
+)
+from app.database.repositories import native_closed_reporting_0056_v1 as projection
+from app.database.repositories import native_postsubmit_v1 as journal
+from app.database.repositories import native_retrospective_oco_v59 as closure
+from app.database.repositories import native_retrospective_reporting_v60 as reporting
+from app.database.repositories.demo_control import DemoControlRepository
+from app.domain import native_database_profile_v1 as profiles
+from app.domain import native_retrospective_report_schema_v60 as schema
+from app.domain.source_primitives import sha
+from app.trade_evidence import outbox
+from app.trade_qualification.demo_control import ControlScope
+from scripts.current0060_migration_pin import successor_migration_config_v1
+from tests.integration.test_native_original_oco_public_0058_pg import (
+    _actual59_demo_lab as _actual59_demo_lab,  # noqa: PLC0414 -- exact TLS fixture registration.
+)
+from tests.integration.test_native_original_oco_public_0058_pg import (
+    _marked_retrospective,
+)
+from tests.integration.test_native_original_oco_public_0058_pg import (
+    _template as _template,  # noqa: PLC0414 -- exact synthetic fixture registration.
+)
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _upgrade60(connection):
+    script = ScriptDirectory.from_config(successor_migration_config_v1(ROOT))
+    assert MigrationContext.configure(connection).get_current_heads() == ("0059",)
+    context = MigrationContext.configure(
+        connection, opts={"fn": lambda heads, _: script._upgrade_revs("0060", heads)}
+    )
+    with Operations.context(context), context.begin_transaction():
+        context.run_migrations()
+    assert MigrationContext.configure(connection).get_current_heads() == ("0060",)
+
+
+async def _evidence_snapshot(selected, requested):
+    async with selected.writer_factory() as session, session.begin():
+        rows = (
+            await session.execute(
+                text("""
+                SELECT outcome_id, capture_json, outcome_json, xmin::text
+                FROM public.qualification_submission_outcomes
+                WHERE reservation_id=:id ORDER BY sequence
+            """),
+                {"id": requested},
+            )
+        ).all()
+        final = (
+            await session.execute(
+                text("""
+                SELECT r.state, r.state_revision, t.reason_code, t.evidence_json,
+                       r.xmin::text, t.xmin::text
+                FROM public.qualification_reservations r
+                JOIN public.qualification_reservation_transitions t
+                  ON t.reservation_id=r.reservation_id AND t.state_revision=4
+                WHERE r.reservation_id=:id
+            """),
+                {"id": requested},
+            )
+        ).one()
+        report = (
+            await session.execute(
+                text("""
+                SELECT s.spool_id, s.report_bytes, s.xmin::text, p.envelope_sha256,
+                       p.xmin::text
+                FROM public.qualification_report_spool s
+                LEFT JOIN public.qualification_report_projection_receipts p USING (spool_id)
+                WHERE s.reservation_id=:id
+            """),
+                {"id": requested},
+            )
+        ).one_or_none()
+    return rows, final, report
+
+
+async def test_actual0060_replays_spools_and_projects_one_retrospective_report(
+    monkeypatch, _actual59_demo_lab, _template, tmp_path
+):
+    owner, selected, names = _actual59_demo_lab
+    async with _marked_retrospective(monkeypatch, owner, selected, _template) as (
+        binding,
+        _,
+        history,
+        _,
+    ):
+        observed = await journal.record_native_retrospective_oco_data_v1(binding)
+        settled = await closure.finish_native_retrospective_oco_v59(binding, observed)
+        assert settled.risk_hold_retained is False
+        scope = ControlScope("demo", history.target.request.scope.account_id)
+    stop = await DemoControlRepository(
+        selected.writer_factory, clock=lambda: datetime.now(UTC)
+    ).latch_stop(scope, command_id=sha(b"declared reporting-only migration stop"))
+    assert stop.state.emergency_stop is True and stop.state.arm_request_id is None
+    old_rows, old_final, old_spool = await _evidence_snapshot(
+        selected, settled.reservation_id
+    )
+    assert old_spool is None
+    profile = profiles.from_head("0060")
+    async with owner.begin() as connection:
+        await connection.run_sync(_upgrade60)
+        access = text("""
+            SELECT pg_catalog.has_function_privilege(:login,
+                'public.qualification_native_retrospective_report_eligible_v60(text,text,text,text)',
+                'EXECUTE')
+        """)
+        for name in names:
+            assert await connection.scalar(access, {"login": name}) is False
+        plan = profiles.grant_plan(profile, names)
+        assert len(plan) == 46 and plan[:-1] == profiles.grant_plan(
+            profiles.DB0059, names
+        )
+        assert plan[-1].target == f"{schema.FUNCTION}({schema.FUNCTION_IDENTITY})"
+        await connection.exec_driver_sql(plan[-1].sql())
+        assert await connection.scalar(access, {"login": names[0]}) is True
+        for name in names[1:]:
+            assert await connection.scalar(access, {"login": name}) is False
+
+    roles = await observe_restricted_role_identity_0056_v2(
+        selected, source=ROOT, profile=profile
+    )
+    assert roles.execution_authority is roles.startup_admission is False
+    root = tmp_path / "private-report-outbox"
+    root.mkdir(mode=0o700)
+    settings = Settings(
+        _env_file=None, submission_outbox_enabled=True, submission_outbox_root=str(root)
+    )
+    monkeypatch.setattr(reporting, "get_settings", lambda: settings)
+    monkeypatch.setattr(projection, "get_settings", lambda: settings)
+
+    async def cycle():
+        spool = await reporting.persist_retrospective_report_v60(
+            selected, expected_roles=roles, reservation_id=settled.reservation_id
+        )
+        projected = await projection._project_terminal_report_0056_v1(
+            selected,
+            spool_id=spool.spool_id,
+            root=root,
+            queue_namespace=settings.submission_outbox_queue_namespace,
+            expected_roles=roles,
+        )
+        assert spool.execution_authority is spool.order_retry_authority is False
+        assert projected.local_outbox_verified is True
+        assert projected.delivery_authority is projected.execution_authority is False
+        assert projected.database_head == "0060"
+        return spool, projected
+
+    first = await cycle()
+    rows, final, saved = await _evidence_snapshot(selected, settled.reservation_id)
+    assert rows[:-2] == old_rows and final == old_final
+    forensic, ready = rows[-2:]
+    assert forensic.xmin == ready.xmin == saved.xmin and ready.xmin != old_rows[-1].xmin
+    assert first[0].spool_id == saved.spool_id
+    assert sha(saved.report_bytes) == first[0].report_sha256
+    assert first[1].projection_receipt_envelope_sha256 == saved.envelope_sha256
+    view = outbox.read_job(root, history.target.request.origin.candidate.report_id)
+    assert view.envelope.envelope_sha256 == saved.envelope_sha256
+    assert await cycle() == first
+    assert await _evidence_snapshot(selected, settled.reservation_id) == (
+        rows,
+        final,
+        saved,
+    )

@@ -6,7 +6,9 @@ rewriting observed rows or projecting a database head.
 """
 
 from app.domain import native_closed_report_catalog_v55 as ancestor
+from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_protective_report_schema_v58 as current
+from app.domain import native_retrospective_report_schema_v60 as retrospective60
 
 schema = ancestor.schema
 helpers = ancestor.helpers
@@ -23,9 +25,29 @@ _RIGHTS = ancestor._RIGHTS
 _deny = ancestor._deny
 
 
-def observe_catalog(value, *, owner, actor, owner_mode):
+def catalog_sql(profile):
+    """Select the physical report functions for one explicit database head."""
+    if profile in (profiles.DB0058, profiles.DB0059):
+        return CATALOG_SQL
+    if profile is not profiles.DB0060:
+        _deny()
+    old = ancestor._NEW_FUNCTIONS
+    if CATALOG_SQL.count(old) != 1:
+        _deny()
+    return CATALOG_SQL.replace(old, old + f",'{retrospective60.FUNCTION}'")
+
+
+def observe_catalog(
+    value, *, owner, actor, owner_mode, profile=profiles.DB0058, writer=None
+):
     legacy = False  # Physical58 observes the installed native report policy only.
     schema.statements()
+    if profile not in (profiles.DB0058, profiles.DB0059, profiles.DB0060):
+        _deny()
+    if profile is profiles.DB0060:
+        retrospective60.statements()
+        if type(writer) is not int or not 0 < writer < 2**32 or writer == owner:
+            _deny()
     if (
         type(owner) is not int
         or not 0 < owner < 2**32
@@ -49,7 +71,10 @@ def observe_catalog(value, *, owner, actor, owner_mode):
             name,
             args,
             returns,
-            current.ELIGIBLE_SQL
+            retrospective60.ELIGIBLE_SQL
+            if profile is profiles.DB0060
+            and name == "qualification_native_report_eligible_v55"
+            else current.ELIGIBLE_SQL
             if name == "qualification_native_report_eligible_v55"
             else sql,
             delimiter,
@@ -57,6 +82,17 @@ def observe_catalog(value, *, owner, actor, owner_mode):
         )
         for name, args, returns, sql, delimiter, public in schema.FUNCTIONS
     )
+    if profile is profiles.DB0060:
+        specs += (
+            (
+                retrospective60.FUNCTION,
+                retrospective60.FUNCTION_IDENTITY,
+                "boolean",
+                retrospective60.PREDICATE_SQL,
+                "$ctcc$",
+                False,
+            ),
+        )
     expected = {
         name: (args, returns, sql.split(delimiter)[1], public)
         for name, args, returns, sql, delimiter, public in specs
@@ -78,6 +114,9 @@ def observe_catalog(value, *, owner, actor, owner_mode):
         acl = [[owner, owner, "EXECUTE", False]]
         if public:
             acl.insert(0, [0, owner, "EXECUTE", False])
+        if profile is profiles.DB0060 and row["name"] == retrospective60.FUNCTION:
+            acl.append([writer, owner, "EXECUTE", False])
+            acl.sort()
         config = ["search_path=pg_catalog, pg_temp"]
         if (
             type(row["oid"]) is not int

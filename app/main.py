@@ -44,6 +44,8 @@ async def _require_general_venue_schema():
         raise RuntimeError("ctcc_venue_database_profile_unconfirmed") from None
     if head == "0059":
         raise RuntimeError("ctcc_db0059_requires_recovery_only_profile")
+    if head == "0060":
+        raise RuntimeError("ctcc_db0060_requires_report_only_profile")
 
 
 @asynccontextmanager
