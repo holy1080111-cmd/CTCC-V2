@@ -413,6 +413,10 @@ REQUIRED_CASES = (
     *STOPPED_SETUP_CASES,
     *LIVE_CONTROLLED_CLOSE_CASES,
     *RETAINED0017_OWNER_CASES,
+    (
+        "tests.integration.test_retained0017_owner_upgrade_0055_v1_pg",
+        "test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks",
+    ),
     *references17.CASES,
     *storage_diagnostic.CASES,
     *PAPER58_CASES,
@@ -545,7 +549,9 @@ def required_cases(mode, index):
         else tuple(
             case
             for case in REQUIRED_CASES
-            if case[0].replace(".", "/") + ".py" in collection.postgres_paths(index)
+            if collection.selected_for(
+                mode, index, case[0].replace(".", "/") + ".py::" + case[1]
+            )
         )
     )
 

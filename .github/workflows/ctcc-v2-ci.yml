@@ -26,6 +26,7 @@ jobs:
     outputs:
       postgres-components: ${{ steps.profile.outputs.postgres-components }}
       source-head: ${{ steps.profile.outputs.source-head }}
+      native-pg3: ${{ steps.profile.outputs.native-pg3 }}
     steps:
       - name: Checkout exact topology source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,7 +46,17 @@ jobs:
           python3 -m scripts.hermetic_workflow_profile_v1 \
             --archive "$archive" --archive-sha256 "$digest" \
             --commit "$commit" --tree "$tree" > "$RUNNER_TEMP/ctcc-topology.json"
-          python3 -c 'import json,os,pathlib; p=json.loads(pathlib.Path(os.environ["RUNNER_TEMP"],"ctcc-topology.json").read_text()); out="postgres-components="+json.dumps(p["postgres_components"],separators=(",",":"))+"\nsource-head="+p["source_head"]+"\n"; open(os.environ["GITHUB_OUTPUT"],"a").write(out)'
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          topology = json.loads(Path(os.environ["RUNNER_TEMP"], "ctcc-topology.json").read_text())
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print("postgres-components=" + json.dumps(topology["postgres_components"], separators=(",", ":")), file=output)
+              print("source-head=" + topology["source_head"], file=output)
+              print("native-pg3=" + json.dumps(topology["postgres_native_pg3"]), file=output)
+          PY
 
   linux-postgres:
     name: Docker PostgreSQL component ${{ matrix.component }}
@@ -104,6 +115,56 @@ jobs:
             ${{ runner.temp }}/ctcc-validation/test-results/*.xml
             ${{ runner.temp }}/ctcc-validation/test-results/*.json
             ${{ runner.temp }}/ctcc-validation/test-results/postgres-progress.log
+          if-no-files-found: error
+          retention-days: 30
+
+  linux-postgres-native:
+    name: Linux native PostgreSQL fresh custody
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [source-profile]
+    if: ${{ needs.source-profile.outputs.native-pg3 == 'true' }}
+    steps:
+      - name: Checkout the exact validation source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned public runtime inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/manifest.py --check
+          bash scripts/native_validation/prepare_pg3_fresh_native_v1.sh fetch \
+            "$RUNNER_TEMP/ctcc-native-pg3-support" "$GITHUB_WORKSPACE"
+
+      - name: Execute the measured native PG3 test once
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$GITHUB_SHA"
+          python3 scripts/manifest.py --check
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          archive="$RUNNER_TEMP/ctcc-source.tar"
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$archive" "$commit"
+          digest="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          manifest="$(git show HEAD:MANIFEST.sha256 | sha256sum | cut -d ' ' -f 1)"
+          bash scripts/native_validation/prepare_pg3_fresh_native_v1.sh run \
+            "$archive" "$digest" "$commit" "$tree" "$manifest" \
+            "$RUNNER_TEMP/ctcc-native-pg3-support" \
+            "$RUNNER_TEMP/ctcc-native-validation" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+
+      - name: Preserve exact-source native PostgreSQL evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ctcc-linux-native-pg3-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/ctcc-source.tar
+            ${{ runner.temp }}/ctcc-native-validation/identity.json
+            ${{ runner.temp }}/ctcc-native-validation/junit.xml
+            ${{ runner.temp }}/ctcc-native-validation/fresh-custody.json
           if-no-files-found: error
           retention-days: 30
 
@@ -168,16 +229,21 @@ jobs:
     name: Docker hermetic regression
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [source-profile, linux-postgres, linux-shard, windows-union]
+    needs: [source-profile, linux-postgres, linux-postgres-native, linux-shard, windows-union]
     if: always()
     steps:
       - name: Require every isolated component to pass
         shell: bash
         run: |
+          set -euo pipefail
           test '${{ needs.source-profile.result }}' = success
           test '${{ needs.linux-postgres.result }}' = success
           test '${{ needs.linux-shard.result }}' = success
           test '${{ needs.windows-union.result }}' = success
+          case '${{ needs.source-profile.outputs.native-pg3 }}:${{ needs.linux-postgres-native.result }}' in
+            true:success|false:skipped) ;;
+            *) exit 1 ;;
+          esac
 
       - name: Checkout exact aggregation source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

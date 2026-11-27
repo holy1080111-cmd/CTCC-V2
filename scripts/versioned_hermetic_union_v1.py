@@ -8,7 +8,7 @@ from scripts.verify_current0055_linux_union import (
     _archive_identity,
     _selected_passed_cases,
 )
-from scripts.versioned_hermetic_engine_v1 import contract_for
+from scripts.versioned_hermetic_engine_v1 import HermeticProfileV1, contract_for
 
 
 def specs_for(contract, commit):
@@ -24,7 +24,7 @@ def specs_for(contract, commit):
     )
 
 
-def verify_union(profile, artifacts, *, commit, tree, manifest_sha256):
+def verify_union(profile, artifacts, *, commit, tree, manifest_sha256, native_pg3=None):
     contract = contract_for(profile)
     need = contract._need
     need(
@@ -35,9 +35,14 @@ def verify_union(profile, artifacts, *, commit, tree, manifest_sha256):
     )
     need(artifacts.is_dir() and not artifacts.is_symlink())
     specs = specs_for(contract, commit)
+    expected_names = {name for _, _, name in specs}
+    if native_pg3 is not None:
+        need(profile is HermeticProfileV1.CURRENT0058 and callable(native_pg3))
+        native_name = f"ctcc-linux-native-pg3-{commit}"
+        expected_names.add(native_name)
     children = list(artifacts.iterdir())
     need(
-        {path.name for path in children} == {name for _, _, name in specs}
+        {path.name for path in children} == expected_names
         and all(path.is_dir() and not path.is_symlink() for path in children)
     )
     required = set(contract.REQUIRED_CASES)
@@ -46,6 +51,7 @@ def verify_union(profile, artifacts, *, commit, tree, manifest_sha256):
     counts = {case: 0 for case in required}
     actual_profile = None
     extra_summary = {}
+    docker_pg3 = None
     for mode, index, name in specs:
         attachment = artifacts / name
         root, archive = attachment / "ctcc-validation", attachment / "ctcc-source.tar"
@@ -143,6 +149,8 @@ def verify_union(profile, artifacts, *, commit, tree, manifest_sha256):
             actual_profile = {
                 key: measurements[0][key] for key in contract.PROFILE_METADATA_KEYS
             }
+        if mode == "postgres" and index == 3:
+            docker_pg3 = selected
         components.append(
             {
                 "name": name,
@@ -160,6 +168,32 @@ def verify_union(profile, artifacts, *, commit, tree, manifest_sha256):
                 "component_validation": "PASS",
             }
         )
+    if native_pg3 is not None:
+        need(full is not None and common is not None and docker_pg3 is not None)
+        node, native_common, component = native_pg3(artifacts / native_name)
+        need(
+            node == contract.collection.PG3_NATIVE_NODE
+            and native_common == common
+            and node not in selected_union
+            and component["name"] == native_name
+        )
+        postgres_paths = contract.collection.postgres_paths(3)
+        pg3_roster = {
+            nodeid for nodeid in full if nodeid.partition("::")[0] in postgres_paths
+        }
+        need(
+            node in pg3_roster
+            and set(docker_pg3) | {node} == pg3_roster
+            and len(docker_pg3) + 1 == len(pg3_roster)
+        )
+        path, _, name = node.partition("::")
+        case = path.removesuffix(".py").replace("/", "."), name
+        need(case in counts and counts[case] == 0)
+        counts[case] += 1
+        selected_union.add(node)
+        components.append(component)
+        extra_summary["postgres_component_3_cases"] = len(pg3_roster)
+        extra_summary["native_postgres_component_count"] = 1
     need(
         full is not None
         and common is not None

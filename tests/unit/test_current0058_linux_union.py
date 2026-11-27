@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import tarfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import pytest
 
 from scripts import current0058_full_hermetic_contract_v1 as contract
 from scripts import paper58_catalog_reference_v1 as paper58
+from scripts import verify_current0058_linux_union as current
 from scripts import versioned_hermetic_engine_v1 as engine
 from scripts import versioned_hermetic_union_v1 as union
 
@@ -44,7 +47,16 @@ def _junit(path, nodes):
 
 
 @pytest.fixture
-def components(tmp_path, monkeypatch):
+def components(tmp_path, monkeypatch, request):
+    native = getattr(request, "param", False)
+    previous_selector = contract.collection.selected_for
+
+    def fixture_selector(mode, index, node):
+        if node == current._NATIVE_NODE:
+            return mode == "full" or (mode == "postgres" and index == 3 and not native)
+        return previous_selector(mode, index, node)
+
+    monkeypatch.setattr(contract.collection, "selected_for", fixture_selector)
     source = Path(__file__).resolve().parents[2]
     files = {
         path.relative_to(source).as_posix(): {
@@ -319,3 +331,273 @@ def test_union_requires_each_reviewed_case_in_executed_junit_even_if_full_nodes_
     )
     with pytest.raises(ValueError):
         _verify(path)
+
+
+@pytest.mark.parametrize("components", [True], indirect=True)
+@pytest.mark.parametrize(
+    "case", ["pass", "missing", "foreign", "wrong-source", "docker-collision"]
+)
+def test_pg3_native_singleton_is_required_and_counted_exactly_once(components, case):
+    path, roots, records, full = components
+    native_name = f"ctcc-linux-native-pg3-{COMMIT}"
+    native = path / native_name
+    if case != "missing":
+        native.mkdir()
+    if case == "docker-collision":
+        records[roots[3]]["selected_nodeids"].append(current._NATIVE_NODE)
+    mapping = (roots[3] / "source-files.json").read_bytes()
+    files = json.loads(mapping)
+    common = (
+        ARCHIVE,
+        contract.digest(mapping),
+        MANIFEST,
+        contract.migration_digest(files),
+    )
+    if case == "wrong-source":
+        common = "e" * 64, *common[1:]
+    node = current._NATIVE_NODE
+    if case == "foreign":
+        node += "_foreign"
+
+    def verify_native(attachment):
+        assert attachment == native
+        return (
+            node,
+            common,
+            {
+                "name": native_name,
+                "passed_cases": 1,
+                "skipped_cases": 0,
+                "selected_cases": 1,
+            },
+        )
+
+    def verify():
+        return union.verify_union(
+            engine.HermeticProfileV1.CURRENT0058,
+            path,
+            commit=COMMIT,
+            tree=TREE,
+            manifest_sha256=MANIFEST,
+            native_pg3=verify_native,
+        )
+
+    if case != "pass":
+        with pytest.raises(ValueError):
+            verify()
+        return
+    result = verify()
+    assert result["selected_cases"] == result["passed_cases"] == len(full)
+    assert result["native_postgres_component_count"] == 1
+    assert (
+        result["postgres_component_3_cases"]
+        == len(records[roots[3]]["selected_nodeids"]) + 1
+    )
+    assert len(result["components"]) == 14
+
+
+def _subject_tar(path, entries):
+    with tarfile.open(path, "w", pax_headers={"comment": COMMIT}) as archive:
+        for name, raw in entries.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(raw)
+            archive.addfile(member, io.BytesIO(raw))
+    with tarfile.open(path, "r:") as archive:
+        return current.shared.archive_tree(archive)
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [
+        frozenset(),
+        frozenset({"workflow", "selector", "files"}),
+        frozenset({"workflow"}),
+        frozenset({"selector"}),
+        frozenset({"files"}),
+        frozenset({"workflow", "files"}),
+    ],
+)
+def test_native_topology_is_bound_to_all_reviewed_source_markers(
+    tmp_path, monkeypatch, markers
+):
+    manifest = b"declared synthetic archive manifest\n"
+    entries = {
+        "MANIFEST.sha256": manifest,
+        "scripts/current0058_collection_v1.py": (
+            f"PG3_NATIVE_NODE = {current._NATIVE_NODE!r}\n".encode()
+            if "selector" in markers
+            else b"DECLARED_SYNTHETIC_LEGACY = True\n"
+        ),
+        ".github/workflows/ctcc-v2-ci.yml": (
+            b"jobs:\n  linux-postgres-native:\n"
+            if "workflow" in markers
+            else b"jobs: {}\n"
+        ),
+    }
+    if "files" in markers:
+        entries.update(
+            {
+                name: b"declared synthetic helper\n"
+                for name in current.topology.PG3_NATIVE_SOURCE_FILES
+            }
+        )
+    archive = tmp_path / "source.tar"
+    tree = _subject_tar(archive, entries)
+    monkeypatch.setattr(
+        current.topology,
+        "profile",
+        lambda *_args, **_kwargs: {
+            "source_head": "0058",
+            "postgres_native_pg3": "files" in markers,
+        },
+    )
+    source = {
+        "commit": COMMIT,
+        "tree": tree,
+        "manifest_sha256": contract.digest(manifest),
+    }
+    if not markers or len(markers) == 3:
+        assert current._native_required(archive, **source) is bool(markers)
+    else:
+        with pytest.raises(ValueError):
+            current._native_required(archive, **source)
+
+
+@pytest.fixture
+def native_attachment(tmp_path, monkeypatch):
+    root = tmp_path / f"ctcc-linux-native-pg3-{COMMIT}"
+    output = root / "ctcc-native-validation"
+    output.mkdir(parents=True)
+    _junit(output / "junit.xml", [current._NATIVE_NODE])
+    node_path = current._NATIVE_NODE.split("::")[0]
+    test_source = b"# declared synthetic native node source identity\n"
+    manifest = f"{contract.digest(test_source)}  {node_path}\n".encode("ascii")
+    archive = root / "ctcc-source.tar"
+    tree = _subject_tar(archive, {"MANIFEST.sha256": manifest, node_path: test_source})
+    stock = {
+        "schema": "ctcc.retained_pg.fresh_acceptance_result.v1",
+        "status": "FRESH_CANONICAL17_COLD_TO_STOPPED0055_VERIFIED",
+        "origin": "fresh_canonical17_cold_fixture",
+        "database_head": "0055",
+        "row_encoding": "ctcc.owner.retained_row_sql_null_bitmap.v2",
+        "exchange_flat": None,
+        "independent_readbacks": 2,
+        "commit_attempts": 1,
+        "preserved_pg_inputs_read": 0,
+        "control_revision": 0,
+        "migration_performed": True,
+        "source17_bootstrap_catalog_verified": True,
+        "rehearsal_rolled_back_verified": True,
+        "cold_source_unchanged_verified": True,
+        "distinct_working_copy_verified": True,
+        "owned_server_fast_shutdown_verified": True,
+        "emergency_stop": True,
+        "restart_latch_required": True,
+        "armed": False,
+        "preserved_backup_lineage_verified": False,
+        "schema_upgrade_authorized": False,
+        "account_complete": False,
+        "execution_authority": False,
+        "cold_manifest_sha256": "1" * 64,
+        "origin_sha256": "2" * 64,
+        "system_identifier_sha256": "3" * 64,
+        "before_sha256": "4" * 64,
+        "after_sha256": "5" * 64,
+    }
+    stock_raw = contract.canonical(stock) + b"\n"
+    (output / "fresh-custody.json").write_bytes(stock_raw)
+    identity = {
+        "schema": "ctcc.current0058.pg3_native_component.v1",
+        "commit": COMMIT,
+        "tree": tree,
+        "archive_sha256": contract.digest(archive.read_bytes()),
+        "manifest_sha256": contract.digest(manifest),
+        "github_run_id": "123",
+        "github_run_attempt": "2",
+        "nodeid": current._NATIVE_NODE,
+        "pytest_exitstatus": 0,
+        "junit_sha256": contract.digest((output / "junit.xml").read_bytes()),
+        "fresh_custody_sha256": contract.digest(stock_raw),
+        "python_elf_sha256": current._PYTHON_ELF,
+        "vendor_tree_sha256": current._VENDOR_TREE,
+        "execution_authority": False,
+    }
+    monkeypatch.setattr(contract, "migration_digest", lambda _files: "4" * 64)
+    return root, output, identity, stock
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "pass",
+        "old-attempt",
+        "wrong-run",
+        "no-trusted-run",
+        "wrong-vendor",
+        "wrong-python",
+        "wrong-tree",
+        "boolean-exit",
+        "changed-stock-rehashed",
+        "other-junit-rehashed",
+        "skipped-rehashed",
+        "extra-file",
+    ],
+)
+def test_native_singleton_verifies_raw_junit_stock_source_and_attempt(
+    native_attachment, change
+):
+    root, output, identity, stock = native_attachment
+    tree = identity["tree"]
+    if change == "old-attempt":
+        identity["github_run_attempt"] = "1"
+    elif change == "wrong-run":
+        identity["github_run_id"] = "321"
+    elif change == "wrong-vendor":
+        identity["vendor_tree_sha256"] = "0" * 64
+    elif change == "wrong-python":
+        identity["python_elf_sha256"] = "0" * 64
+    elif change == "wrong-tree":
+        tree = "0" * 40
+    elif change == "boolean-exit":
+        identity["pytest_exitstatus"] = False
+    elif change == "changed-stock-rehashed":
+        stock["independent_readbacks"] = 1
+        stock_raw = contract.canonical(stock) + b"\n"
+        (output / "fresh-custody.json").write_bytes(stock_raw)
+        identity["fresh_custody_sha256"] = contract.digest(stock_raw)
+    elif change == "other-junit-rehashed":
+        _junit(output / "junit.xml", [current._NATIVE_NODE + "_foreign"])
+    elif change == "skipped-rehashed":
+        path = output / "junit.xml"
+        junit = ET.fromstring(path.read_bytes())
+        junit[0].set("skipped", "1")
+        ET.SubElement(junit[0][0], "skipped")
+        path.write_bytes(ET.tostring(junit))
+    elif change == "extra-file":
+        (output / "unexpected.txt").write_text(
+            "declared synthetic extra", encoding="ascii"
+        )
+    identity["junit_sha256"] = contract.digest((output / "junit.xml").read_bytes())
+    (output / "identity.json").write_bytes(contract.canonical(identity) + b"\n")
+
+    def verify():
+        return current._native_component(
+            root,
+            commit=COMMIT,
+            tree=tree,
+            manifest_sha256=identity["manifest_sha256"],
+            github_run_id=None if change == "no-trusted-run" else "123",
+            github_run_attempt="2",
+        )
+
+    if change == "pass":
+        nodeid, _, component = verify()
+        assert nodeid == current._NATIVE_NODE
+        assert (
+            component["selected_cases"],
+            component["passed_cases"],
+            component["skipped_cases"],
+        ) == (1, 1, 0)
+    else:
+        with pytest.raises(ValueError):
+            verify()

@@ -13,6 +13,14 @@ from pathlib import Path
 from scripts.current_hermetic_contract_dispatch_v1 import _archive_head
 from scripts.verify_final_hermetic import archive_files, archive_tree
 
+PG3_NATIVE_SOURCE_FILES = frozenset(
+    {
+        "scripts/native_validation/prepare_pg3_fresh_native_v1.py",
+        "scripts/native_validation/prepare_pg3_fresh_native_v1.sh",
+        "scripts/native_validation/run_pg3_fresh_native_v1.py",
+    }
+)
+
 
 def profile(raw, *, commit, tree, archive_sha256):
     if (
@@ -33,6 +41,9 @@ def profile(raw, *, commit, tree, archive_sha256):
         if stream.pax_headers.get("comment") != commit or archive_tree(stream) != tree:
             raise ValueError("hermetic_workflow_exact_git_required")
         head, files = _archive_head(stream), archive_files(stream)
+    native_files = PG3_NATIVE_SOURCE_FILES.intersection(files)
+    if native_files and (head != 58 or native_files != PG3_NATIVE_SOURCE_FILES):
+        raise ValueError("hermetic_workflow_native_pg3_incomplete")
     if head == 58:
         from scripts.current0058_hermetic_contract_v1 import migration_digest
 
@@ -49,6 +60,7 @@ def profile(raw, *, commit, tree, archive_sha256):
         else [0, 1, 2]
         if head == 57
         else [0, 1],
+        "postgres_native_pg3": bool(native_files),
         "shard_indices": list(range(8)),
         "validation_admission": False,
     }

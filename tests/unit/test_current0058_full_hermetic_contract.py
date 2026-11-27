@@ -177,7 +177,12 @@ def test_source58_selection_executes_every_old_and_new_required_case_exactly_onc
             )["selected_nodeids"]
             == selected
         )
-    assert len(owned) == len(nodes) == len(set(nodes)) and set(owned) == set(nodes)
+    native = full.collection.PG3_NATIVE_NODE
+    assert native in nodes and native not in owned
+    assert full.collection.selected_for("full", None, native)
+    assert native.split("::")[0] in full.collection.postgres_paths(3)
+    assert len(owned) + 1 == len(nodes) == len(set(nodes))
+    assert {*owned, native} == set(nodes)
     assert set(previous.CASES) <= set(full.REQUIRED_CASES)
     assert set(full.base.REQUIRED_CASES) < set(full.REQUIRED_CASES)
     assert len(full.live_cases.REQUIRED_CASES) == 28
@@ -212,30 +217,55 @@ def test_source58_selection_executes_every_old_and_new_required_case_exactly_onc
         engine.contract_for("0058")
 
 
-def test_topology_uses_actual58_inventory_and_old57_prefix_stays_distinct():
-    for target in ("0057", "0058"):
-        raw = io.BytesIO()
-        with tarfile.open(
-            fileobj=raw,
-            mode="w",
-            format=tarfile.PAX_FORMAT,
-            pax_headers={"comment": "a" * 40},
-        ) as stream:
-            for path in historical_migration_paths(ROOT, target=target):
-                data = path.read_bytes()
-                info = tarfile.TarInfo(path.relative_to(ROOT).as_posix())
-                info.size = len(data)
-                stream.addfile(info, io.BytesIO(data))
-        archive = raw.getvalue()
-        with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
-            tree = workflow.archive_tree(stream)
-        result = workflow.profile(
-            archive, commit="a" * 40, tree=tree, archive_sha256=contract.digest(archive)
-        )
+@pytest.mark.parametrize(
+    ("target", "native_count", "enable_native"),
+    (
+        ("0057", 0, False),
+        ("0058", 0, False),
+        ("0058", len(workflow.PG3_NATIVE_SOURCE_FILES), True),
+        ("0058", 1, None),
+        ("0058", len(workflow.PG3_NATIVE_SOURCE_FILES) - 1, None),
+        ("0057", len(workflow.PG3_NATIVE_SOURCE_FILES), None),
+    ),
+)
+def test_topology_uses_actual_migration_inventory_and_complete_native_lane(
+    target, native_count, enable_native
+):
+    raw = io.BytesIO()
+    with tarfile.open(
+        fileobj=raw,
+        mode="w",
+        format=tarfile.PAX_FORMAT,
+        pax_headers={"comment": "a" * 40},
+    ) as stream:
+        for path in historical_migration_paths(ROOT, target=target):
+            data = path.read_bytes()
+            info = tarfile.TarInfo(path.relative_to(ROOT).as_posix())
+            info.size = len(data)
+            stream.addfile(info, io.BytesIO(data))
+        for path in sorted(workflow.PG3_NATIVE_SOURCE_FILES)[:native_count]:
+            data = b"test-only lane fixture\n"
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            stream.addfile(info, io.BytesIO(data))
+    archive = raw.getvalue()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
+        tree = workflow.archive_tree(stream)
+    identity = {
+        "commit": "a" * 40,
+        "tree": tree,
+        "archive_sha256": contract.digest(archive),
+    }
+    if enable_native is None:
+        with pytest.raises(ValueError, match="hermetic_workflow_native_pg3_incomplete"):
+            workflow.profile(archive, **identity)
+    else:
+        result = workflow.profile(archive, **identity)
         assert result["source_head"] == target
         assert result["postgres_components"] == list(
             range(5 if target == "0058" else 3)
         )
+        assert result["postgres_native_pg3"] is enable_native
         assert result["validation_admission"] is False
 
 

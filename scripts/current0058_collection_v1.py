@@ -13,6 +13,10 @@ SCHEMA = "ctcc.current0058.collection.v1"
 SOURCE_HEAD = "0058"
 POSTGRES_COMPONENT_COUNT = 5
 SHARD_COUNT = 8
+PG3_NATIVE_NODE = (
+    "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
+    "::test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks"
+)
 SUCCESSOR_PATHS = frozenset(
     {
         "tests/integration/test_native_live_ledger_v1_pg.py",
@@ -130,7 +134,7 @@ def selected_for(mode, index, node):
     if mode == "full":
         return True
     if mode == "postgres":
-        return path in postgres_paths(index)
+        return path in postgres_paths(index) and node != PG3_NATIVE_NODE
     return (
         path
         not in previous.POSTGRES_TEST_PATHS

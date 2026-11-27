@@ -6,14 +6,13 @@ migration inventory, Git commit/tree, manifest, dependency lock, runner and
 transitive verifier code are independently bound to the same archive. A
 source0058 archive cannot enter the strict source0057 smoke/full contracts.
 
-The existing required workflow already uses a source-bound dynamic PostgreSQL
-matrix. The new exact source0058 topology selects three PostgreSQL components
-and eight Linux shards; Windows retains its independently source-bound eight
-non-DB shards. All reviewed DB modules, including the eight new0058 modules,
-are classified explicitly for both platforms. No skipped DB case counts as
-Linux acceptance.
+The required workflow uses the source-bound PostgreSQL matrix and the
+[exact source0058 parallel topology](current0058_parallel_validation.md).
+Windows retains eight independent, source-bound non-DB shards. The collection
+classifies the reviewed database modules explicitly for both platforms.
+Every selected PostgreSQL case must pass.
 
-Every Linux component builds its own image from the admitted archive and
+Every Docker component builds its own image from the admitted archive and
 starts isolated PostgreSQL17 TLS and Redis on an internal Docker network.
 There are no host credentials or host `.env` mounts; trading is analysis-only
 and external order writes remain zero. Each component independently retains
@@ -29,6 +28,8 @@ The components have distinct responsibilities:
 | PostgreSQL0 | Existing stateful anchors, actual main0058 migrations/restart and its owned legacy DB cases |
 | PostgreSQL1 | Existing owned DB cases and physical0056 fitted/inherited/ACL catalog receipts bound to actual source0058 |
 | PostgreSQL2 | All retained0057 cases and four physical0057 G12 receipts, the actual0058 three-role/44-grant full graph/protective catalog receipt, a distinct actual0058 six-session custody receipt, seventeen Live DATA ledger and eleven financial epoch cases, two physical negative cleanup cases, the original-OCO predicate case, thirteen TEMP submission binding cases, seven public-table original-OCO cases and three real owner57→58 upgrade/rollback/privilege-drift cases; private source ingress remains explicitly synthetic |
+| PostgreSQL3 and4 | Remaining owned legacy and owner cases, including retained-state and catalog evidence |
+| Linux native PostgreSQL | Actual fresh DB0017-to-DB0055 acceptance through the pinned native test environment, with single-case JUnit and native custody readback |
 | Linux shards0–7 | Every remaining whole test module, deterministically selected |
 
 Historical observations explicitly retain `source_head=0058` and the actual
@@ -39,7 +40,7 @@ migrated to that explicit target. Legacy synthetic unit fixtures may select a
 separate historical migration prefix only after this complete inventory proof;
 they do not modify any production tree or retained receipt.
 
-The source0058 union independently reopens all eleven archives/artifacts and
+The source0058 union independently reopens all fourteen archives/artifacts and
 requires equal complete collections, disjoint selected/executed node sets,
 exactly one executed copy of every reviewed required case, approved platform
 skips only and successful cleanup. Counts come from these actual JUnit files.
