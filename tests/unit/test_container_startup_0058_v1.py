@@ -123,6 +123,50 @@ def test_closed_paper_configuration_has_no_head_only_or_receipt_bypass():
     )
 
 
+def test_owned_paper_app_import_defers_market_transport():
+    isolated_import = """
+import importlib.abc, json, os, sys
+from pathlib import Path
+
+incoming = json.loads(sys.stdin.read())
+platform = {
+    "SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "USERPROFILE",
+    "APPDATA", "LOCALAPPDATA", "COMSPEC",
+}
+inherited = {name: value for name, value in os.environ.items() if name.upper() in platform}
+os.environ.clear()
+os.environ.update(inherited)
+os.environ.update(incoming)
+sys.path.insert(0, sys.argv[1])
+class Forbidden(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in {
+            "app.market.service", "app.exchange.okx.public_rest",
+            "app.database.session", "app.main",
+        }:
+            raise AssertionError("configured_service_imported_by_owned_paper")
+sys.meta_path.insert(0, Forbidden())
+from app.api.paper58_owned_http_v1 import build_owned_paper58_app_v1
+app = build_owned_paper58_app_v1(
+    owner_database_url="postgresql+asyncpg://owner@localhost:5432/paper",
+    actor_database_url="postgresql+asyncpg://actor@localhost:5432/paper",
+    ca_file=Path("/test-fixture/paper-ca.pem"), ca_sha256="0" * 64,
+    token="synthetic-offline-paper-token-test-only-0123456789", port=8100,
+)
+assert "/readiness" in {route.path for route in app.routes}
+"""
+    completed = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", isolated_import, str(ROOT)],
+        input=json.dumps(_paper_environment()),
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stderr == ""
+
+
 def test_container_and_generated_profile_use_same_no_ddl_entry_point():
     dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
     command = next(

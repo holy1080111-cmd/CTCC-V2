@@ -81,6 +81,8 @@ def analyze(value, at=NOW, version=VERSION):
 def test_explicit_api_rebuilds_quality_and_never_reads_settings_or_wall_clock(
     monkeypatch,
 ):
+    from app.market import service as market_service
+
     value = snapshot()
     before = value.model_dump()
 
@@ -90,7 +92,7 @@ def test_explicit_api_rebuilds_quality_and_never_reads_settings_or_wall_clock(
         )
 
     monkeypatch.setattr(service, "get_settings", forbidden)
-    monkeypatch.setattr(service, "MarketDataService", forbidden)
+    monkeypatch.setattr(market_service, "MarketDataService", forbidden)
     monkeypatch.setattr(service, "datetime", SimpleNamespace(now=forbidden))
     result = analyze(value)
     assert result.generated_at == NOW and result.generated_at.tzinfo is UTC

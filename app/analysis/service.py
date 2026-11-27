@@ -9,6 +9,7 @@ from decimal import (
     Overflow,
     localcontext,
 )
+from typing import TYPE_CHECKING
 
 from app.analysis.mathematical_core import mathematical_core_snapshot
 from app.config.settings import get_settings
@@ -40,9 +41,11 @@ from app.market.quality.candles import (
     candle_closed_at,
     inspect_candles_at,
 )
-from app.market.service import MarketDataService
 from app.regime import classify_regime
 from app.structure import analyze_structure
+
+if TYPE_CHECKING:
+    from app.market.service import MarketDataService
 
 D = Decimal
 SWAP_VWAP_VERSION_SUFFIX = "+swap-vwap-v2"
@@ -267,8 +270,12 @@ def analyze_timeframe(
 
 
 class AnalysisService:
-    def __init__(self, market_service: MarketDataService | None = None) -> None:
-        self.market_service = market_service or MarketDataService()
+    def __init__(self, market_service: "MarketDataService | None" = None) -> None:
+        if not market_service:
+            from app.market.service import MarketDataService
+
+            market_service = MarketDataService()
+        self.market_service = market_service
 
     async def analyze(
         self, symbol: str, candle_limit: int = 250

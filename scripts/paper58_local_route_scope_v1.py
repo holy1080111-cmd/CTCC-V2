@@ -164,7 +164,7 @@ FUNCTION_PINS = (
     (
         "app/analysis/service.py",
         "analyze_snapshot_at",
-        "576353093b0af70c8ac4f8b63800b2418a680d865382245509ce3009008ecbf9",
+        "2b307b30de5c778dae1feb38c8ef14b4e2639328b13043110f9af8e3c9df35ff",
     ),
     (
         "app/api/routers/analysis.py",
