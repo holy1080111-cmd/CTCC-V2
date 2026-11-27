@@ -4,9 +4,112 @@ import sys
 
 from app.database.repositories import native_postsubmit_v1 as journal
 from app.database.repositories import native_protective_hold_v1 as repository
+from app.domain.source_primitives import decode
 from app.trade_qualification import native_continuation_guard_v1 as guard
 from app.trade_qualification import native_postsubmit_reconciliation_v1 as post
 from app.trade_qualification import native_protective_exit_facts_v1 as facts
+
+
+async def collect_retrospective_original_oco_v1(state):
+    """Complete terminal DATA from a marked intent and the existing fresh prefix."""
+    _NATIVE_GUARD()
+    source = post._source(state)
+    target = state["target"]
+    post._need(
+        state["kind"] == "recovery"
+        and source.control_owner is None
+        and "recovery_protected_entry_purpose" in state
+        and state.get("recovery_history_loaded") is True
+        and state.get("recovery_close_history") is None
+        and state.get("normal_protected_history") is None
+        and state["read_lease"] is not None
+    )
+    prefix = tuple(state["observations"])
+    outer = decode(target.intent.canonical_json.encode())
+    inner = decode(outer["intent_json"].encode())
+    expected = inner["exact_order"]
+    instrument = expected["instId"]
+    order_query = {"instId": instrument, "clOrdId": expected["clOrdId"]}
+    entry = post.facts.one(prefix, "order_before", "/api/v5/trade/order", order_query)
+    if len(entry) != 1 or entry[0].get("state") != "filled":
+        return False
+    if (
+        post.facts.one(prefix, "positions", "/api/v5/account/positions", {})
+        or post.facts.chain(
+            prefix, "pending_orders", "/api/v5/trade/orders-pending", {}, "ordId"
+        )
+        or any(
+            post.facts.chain(
+                prefix,
+                "algo_" + kind,
+                "/api/v5/trade/orders-algo-pending",
+                {"ordType": kind},
+                "algoId",
+            )
+            for kind in post.read.ALGO_TYPES
+        )
+    ):
+        return False
+    state["phase"] = "fresh_retrospective_original_oco_gets"
+    parent = await post._get(
+        state,
+        "retrospective_parent_by_id",
+        "/api/v5/trade/order",
+        {"instId": instrument, "ordId": entry[0]["ordId"]},
+    )
+    post._need(len(parent) == 1 and parent[0] == entry[0])
+    client_id = inner["protection_client_order_id"]
+    attached = parent[0].get("attachAlgoOrds")
+    post._need(
+        type(attached) is list
+        and len(attached) == 1
+        and type(attached[0]) is dict
+        and attached[0].get("attachAlgoClOrdId") == client_id
+    )
+    algo = await post._get(
+        state,
+        "retrospective_algo_by_client",
+        "/api/v5/trade/order-algo",
+        {"algoClOrdId": client_id},
+    )
+    post._need(
+        len(algo) == 1
+        and algo[0].get("algoClOrdId") == client_id
+        and algo[0].get("instId") == instrument
+        and algo[0].get("state") == "effective"
+    )
+    children = algo[0].get("ordIdList")
+    post._need(type(children) is list and len(children) == 1)
+    child_query = {"instId": instrument, "ordId": children[0]}
+    child = await post._get(
+        state, "exit_order_before", "/api/v5/trade/order", child_query
+    )
+    post._need(len(child) == 1)
+    cutoff = facts.chronology._milliseconds(prefix[0][1].started_at)
+    window = {"begin": parent[0]["cTime"], "end": str(cutoff)}
+    for prefix_role, query in (
+        ("exit_fills_", {"instType": "SWAP", **child_query}),
+        ("exit_all_fills_", {"instType": "SWAP", **window}),
+    ):
+        for suffix, path in (
+            ("recent", "/api/v5/trade/fills"),
+            ("history", "/api/v5/trade/fills-history"),
+        ):
+            await post._pages(state, prefix_role + suffix, path, query, "billId")
+    for suffix, path in (
+        ("recent", "/api/v5/account/bills"),
+        ("archive", "/api/v5/account/bills-archive"),
+    ):
+        await post._pages(state, "exit_bills_" + suffix, path, window, "billId")
+    await post._get(state, "exit_order_after", "/api/v5/trade/order", child_query)
+    await post._get(
+        state,
+        "protection_after",
+        "/api/v5/trade/order-algo",
+        {"algoId": algo[0]["algoId"]},
+    )
+    await post._get(state, "retrospective_config_after", "/api/v5/account/config", {})
+    return True
 
 
 async def _collect_original_protective_terminal_v1(state, history):
@@ -173,6 +276,6 @@ async def reconcile_owned_protected_history_v1(state):
 
 _NATIVE_GUARD = guard.install_native_guards_v1(
     sys.modules[__name__],
-    ("reconcile_owned_protected_history_v1",),
+    ("reconcile_owned_protected_history_v1", "collect_retrospective_original_oco_v1"),
     dependencies=(journal, repository, post, facts),
 )

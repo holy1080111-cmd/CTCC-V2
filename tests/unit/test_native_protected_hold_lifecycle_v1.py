@@ -1,6 +1,8 @@
 """Normal typed requests and denied forged ownership; no DB, venue or Arm."""
 
 import asyncio
+import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -18,11 +20,302 @@ from app.domain import native_protective_hold_schema_v58 as hold_schema
 from app.domain import native_submission_binding_schema_v58 as submission_schema
 from app.domain.demo_automation import ARM_PHRASE, EXECUTE_PHRASE
 from app.exchange.okx import native_demo_write_v2 as write
+from app.exchange.okx import native_reconciliation_observation_v1 as read
 from app.trade_qualification import control_bound_ledger as bound
 from app.trade_qualification import native_postsubmit_reconciliation_v1 as post
 from app.trade_qualification import native_protected_hold_lifecycle_v1 as holding
 from app.trade_qualification import native_protected_hold_recovery_v1 as recovery
 from tests.unit.native_function_primitive_fixture_v1 import foreign_primitive_v1
+
+
+def _retrospective_page(role, path, query, rows):
+    """Synthetic typed DATA; it cannot register a source or create a GET lease."""
+    started = datetime(2026, 11, 27, 1, 0, tzinfo=UTC)
+    return (
+        role,
+        read.DemoReconciliationObservationV1(
+            path=path,
+            parameters=read.checked_query(path, query),
+            request_url="https://www.okx.com" + path,
+            request_signature_sha256="a" * 64,
+            read_session_id="synthetic-only",
+            started_at=started,
+            started_monotonic_ns=1,
+            headers_at=started,
+            headers_monotonic_ns=2,
+            eof_at=started,
+            eof_monotonic_ns=3,
+            http_status=200,
+            raw_headers=(),
+            raw_body=json.dumps({"code": "0", "data": rows}).encode(),
+            certificate_sha256="b" * 64,
+            tls_hostname="www.okx.com",
+        ),
+    )
+
+
+def _retrospective_case(*, entry_state="filled", pending_oco=False, changes=None):
+    """Clone the actual collector with only its source and GET edges replaced."""
+    instrument = "BTC-USDT-SWAP"
+    client_id = "CTCCOCO1"
+    entry = {
+        "ordId": "101",
+        "state": entry_state,
+        "cTime": "1795741200000",
+        "attachAlgoOrds": [{"attachAlgoClOrdId": client_id}],
+    }
+    algo = {
+        "algoId": "202",
+        "algoClOrdId": client_id,
+        "instId": instrument,
+        "state": "effective",
+        "ordIdList": ["303"],
+    }
+    child = {"ordId": "303", "instId": instrument}
+    for key, value in (changes or {}).items():
+        {"entry": entry, "algo": algo, "child": child}[key].update(value)
+    prefix = [
+        _retrospective_page(
+            "order_before",
+            "/api/v5/trade/order",
+            {"instId": instrument, "clOrdId": "CTCCENTRY1"},
+            [entry],
+        ),
+        _retrospective_page("positions", "/api/v5/account/positions", {}, []),
+        _retrospective_page(
+            "pending_orders", "/api/v5/trade/orders-pending", {"limit": "100"}, []
+        ),
+    ]
+    for kind in read.ALGO_TYPES:
+        rows = [{"algoId": "91"}] if pending_oco and kind == "oco" else []
+        prefix.append(
+            _retrospective_page(
+                "algo_" + kind,
+                "/api/v5/trade/orders-algo-pending",
+                {"ordType": kind, "limit": "100"},
+                rows,
+            )
+        )
+        if rows:
+            prefix.append(
+                _retrospective_page(
+                    "algo_" + kind,
+                    "/api/v5/trade/orders-algo-pending",
+                    {"ordType": kind, "limit": "100", "after": "91"},
+                    [],
+                )
+            )
+    inner = {
+        "exact_order": {"instId": instrument, "clOrdId": "CTCCENTRY1"},
+        "protection_client_order_id": client_id,
+    }
+    target = SimpleNamespace(
+        intent=SimpleNamespace(
+            canonical_json=json.dumps({"intent_json": json.dumps(inner)})
+        )
+    )
+    state = {
+        "kind": "recovery",
+        "target": target,
+        "recovery_protected_entry_purpose": object(),
+        "recovery_history_loaded": True,
+        "recovery_close_history": None,
+        "normal_protected_history": None,
+        "read_lease": object(),
+        "observations": prefix,
+    }
+    calls = []
+
+    responses = {
+        "retrospective_parent_by_id": [entry],
+        "retrospective_algo_by_client": [algo],
+        "exit_order_before": [child],
+    }
+
+    async def synthetic_get(_state, role, path, query):
+        assert _state is state
+        calls.append((role, path, query))
+        return responses.get(role, [])
+
+    async def synthetic_pages(_state, role, path, query, cursor):
+        assert _state is state
+        calls.append((role, path, query, cursor))
+
+    synthetic_post = SimpleNamespace(
+        _source=lambda actual: SimpleNamespace(
+            control_owner=actual.get("_control_owner")
+        ),
+        _need=post._need,
+        _get=synthetic_get,
+        _pages=synthetic_pages,
+        facts=post.facts,
+        read=post.read,
+    )
+    collector = foreign_primitive_v1(
+        recovery.collect_retrospective_original_oco_v1,
+        {"_NATIVE_GUARD": lambda: None, "post": synthetic_post},
+    )
+    return collector, state, calls, responses
+
+
+@pytest.mark.asyncio
+async def test_marked_retrospective_oco_collects_exact_reverse_id_routes():
+    collector, state, calls, _ = _retrospective_case()
+    assert await collector(state) is True
+    assert state["phase"] == "fresh_retrospective_original_oco_gets"
+    instrument = "BTC-USDT-SWAP"
+    child_query = {"instId": instrument, "ordId": "303"}
+    window = {
+        "begin": "1795741200000",
+        "end": str(int(state["observations"][0][1].started_at.timestamp() * 1000)),
+    }
+    assert calls == [
+        (
+            "retrospective_parent_by_id",
+            "/api/v5/trade/order",
+            {"instId": instrument, "ordId": "101"},
+        ),
+        (
+            "retrospective_algo_by_client",
+            "/api/v5/trade/order-algo",
+            {"algoClOrdId": "CTCCOCO1"},
+        ),
+        ("exit_order_before", "/api/v5/trade/order", child_query),
+        (
+            "exit_fills_recent",
+            "/api/v5/trade/fills",
+            {"instType": "SWAP", **child_query},
+            "billId",
+        ),
+        (
+            "exit_fills_history",
+            "/api/v5/trade/fills-history",
+            {"instType": "SWAP", **child_query},
+            "billId",
+        ),
+        (
+            "exit_all_fills_recent",
+            "/api/v5/trade/fills",
+            {"instType": "SWAP", **window},
+            "billId",
+        ),
+        (
+            "exit_all_fills_history",
+            "/api/v5/trade/fills-history",
+            {"instType": "SWAP", **window},
+            "billId",
+        ),
+        ("exit_bills_recent", "/api/v5/account/bills", window, "billId"),
+        ("exit_bills_archive", "/api/v5/account/bills-archive", window, "billId"),
+        ("exit_order_after", "/api/v5/trade/order", child_query),
+        (
+            "protection_after",
+            "/api/v5/trade/order-algo",
+            {"algoId": "202"},
+        ),
+        ("retrospective_config_after", "/api/v5/account/config", {}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry_state", "pending_oco"),
+    [("live", False), ("canceled", False), ("filled", True)],
+)
+async def test_retrospective_oco_keeps_active_or_nonflat_prefix_unextended(
+    entry_state, pending_oco
+):
+    collector, state, calls, _ = _retrospective_case(
+        entry_state=entry_state, pending_oco=pending_oco
+    )
+    assert await collector(state) is False
+    assert calls == []
+    assert "phase" not in state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "missing_boundary",
+    (
+        "kind",
+        "purpose",
+        "history_loaded",
+        "close_history",
+        "normal_history",
+        "read_lease",
+        "control_owner",
+    ),
+)
+async def test_retrospective_oco_needs_marked_fresh_recovery_before_get(
+    missing_boundary,
+):
+    collector, state, calls, _ = _retrospective_case()
+    if missing_boundary == "kind":
+        state["kind"] = "current"
+    elif missing_boundary == "purpose":
+        del state["recovery_protected_entry_purpose"]
+    elif missing_boundary == "history_loaded":
+        state["recovery_history_loaded"] = False
+    elif missing_boundary == "close_history":
+        state["recovery_close_history"] = object()
+    elif missing_boundary == "normal_history":
+        state["normal_protected_history"] = object()
+    elif missing_boundary == "read_lease":
+        state["read_lease"] = None
+    else:
+        state["_control_owner"] = object()
+    with pytest.raises(post.NativePostsubmitError):
+        await collector(state)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("conflict", "expected_roles"),
+    (
+        ("changed_parent", ("retrospective_parent_by_id",)),
+        ("foreign_attached_client", ("retrospective_parent_by_id",)),
+        (
+            "multiple_algos",
+            ("retrospective_parent_by_id", "retrospective_algo_by_client"),
+        ),
+        (
+            "multiple_children",
+            ("retrospective_parent_by_id", "retrospective_algo_by_client"),
+        ),
+        (
+            "multiple_child_rows",
+            (
+                "retrospective_parent_by_id",
+                "retrospective_algo_by_client",
+                "exit_order_before",
+            ),
+        ),
+    ),
+)
+async def test_retrospective_oco_rejects_conflicting_algo_or_child_before_pages(
+    conflict, expected_roles
+):
+    changes = None
+    if conflict == "foreign_attached_client":
+        changes = {"entry": {"attachAlgoOrds": [{"attachAlgoClOrdId": "FOREIGN"}]}}
+    elif conflict == "multiple_children":
+        changes = {"algo": {"ordIdList": ["303", "304"]}}
+    collector, state, calls, responses = _retrospective_case(changes=changes)
+    if conflict == "changed_parent":
+        responses["retrospective_parent_by_id"] = [
+            {**responses["retrospective_parent_by_id"][0], "ordId": "999"}
+        ]
+    elif conflict == "multiple_algos":
+        responses["retrospective_algo_by_client"].append(
+            dict(responses["retrospective_algo_by_client"][0])
+        )
+    elif conflict == "multiple_child_rows":
+        responses["exit_order_before"].append(dict(responses["exit_order_before"][0]))
+    with pytest.raises(post.NativePostsubmitError):
+        await collector(state)
+    assert tuple(call[0] for call in calls) == expected_roles
+    assert not any(len(call) == 4 for call in calls)
 
 
 def _request(**changes):

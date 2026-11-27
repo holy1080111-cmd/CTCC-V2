@@ -63,6 +63,18 @@ preserves risk if the order or original protection cannot be proven. Historical
 unmarked intents remain eligible for their original journal and closure checks.
 A generic observation alone does not establish normal-entry purpose.
 
+If a marked entry is already flat before the first observed active protection,
+recovery can retain retrospective terminal evidence. It re-reads the parent by
+order ID, checks its attached protection client ID, and follows that ID to one
+effective OCO and its one child. Complete entry and exit fills, account history,
+and the flat inventory must corroborate the outcome. The source records this
+as terminal evidence with risk retained. DB0058 preserves the distinct raw
+manifest and evidence without a flat transition or a claim that protection was
+observed active earlier. A separate SQL closure predicate is required for a
+future risk release from this evidence.
+[OKX algo order details](https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-get-algo-order-details)
+[OKX order details](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-order-details)
+
 The DB0058 schema and inner intent version are unchanged. Deploy the matching
 application reader and writer together. Earlier application builds reject the
 extended intent bytes. Preserve the updated reader for account reconciliation

@@ -55,6 +55,7 @@ _PUBLIC_UNKNOWN_REASONS = frozenset(
         "native_reconcile_source_clock_missing_or_invalid",
         "native_reconcile_fill_generation_precedes_trade",
         "native_reconcile_account_snapshot_cutoff_conflict",
+        "native_retrospective_original_oco_incomplete_or_changed",
     }
 )
 
@@ -3287,6 +3288,25 @@ def _recovery_committed_pages_v1(state, result):
             and pages == state["durable_observations"] == tuple(state["observations"])
         )
         return pages
+    retrospective = state.get("verified_retrospective_oco_recovery")
+    if retrospective is not None:
+        _need(
+            type(retrospective) is tuple
+            and len(retrospective) == 4
+            and retrospective[0] is result
+            and type(retrospective[1])
+            is _retrospective_facts.NativeRetrospectiveOCOExitAssessmentV1
+            and facts.sha(retrospective[1].receipt_json) == result.receipt_sha256
+            and result.risk_hold_retained is True
+            and result.classification
+            == "retrospective_original_oco_terminal_evidence_retained"
+        )
+        pages = retrospective[2]
+        _need(
+            pages
+            and pages == state["durable_observations"] == tuple(state["observations"])
+        )
+        return pages
     if result.risk_hold_retained is not False:
         return None
     if result is state.get("recovered_filled_flat_result"):
@@ -4290,12 +4310,30 @@ async def _run(state):
             state["phase"] = "initial_observation"
             await repository.record_native_initial_v1(state["binding"])
             _source(state)
+            retrospective = False
             with _new_read_context(state):
                 state["phase"] = "fresh_gets"
                 await _collect(state, state["target"])
+                if "recovery_protected_entry_purpose" in state:
+                    from app.trade_qualification import (
+                        native_protected_hold_recovery_v1 as protected_read,
+                    )
+
+                    retrospective = (
+                        await protected_read.collect_retrospective_original_oco_v1(
+                            state
+                        )
+                    )
             state["phase"] = "durable_raw_parts"
             await repository.retain_native_readback_v1(state["binding"])
             _source(state)
+            if retrospective:
+                state["phase"] = "retrospective_oco_terminal_data"
+                result = await repository.record_native_retrospective_oco_data_v1(
+                    state["binding"]
+                )
+                state["result"] = result
+                return result
             # Adverse/partial/future facts are evaluated only after complete
             # received raw pages have a separate committed reconstruction.
             state["phase"] = "computation"
@@ -4400,6 +4438,9 @@ from app.trade_qualification import native_account_risk_assembly_v1 as _account
 from app.trade_qualification import native_close_contracts_v1 as _close_contracts
 from app.trade_qualification import native_close_final_facts_v1 as _close_final_facts
 from app.trade_qualification import native_demo_control_owner_v2 as _control_owner55
+from app.trade_qualification import (
+    native_retrospective_oco_facts_v1 as _retrospective_facts,
+)
 
 _NATIVE_GUARD = guard.install_native_guards_v1(
     sys.modules[__name__],
@@ -4474,6 +4515,8 @@ _NATIVE_GUARD = guard.install_native_guards_v1(
         _repository.issued,
         _repository.control_bound,
         _protective,
+        _retrospective_facts,
+        _retrospective_facts.protective,
         _control55,
         _catalog55,
         _catalog55.policy,

@@ -9,6 +9,8 @@ from app.exchange.okx import native_reconciliation_observation_v1 as data
     "path,query",
     (
         ("/api/v5/trade/order", {"instId": "BTC-USDT-SWAP", "clOrdId": "ctcc123"}),
+        ("/api/v5/trade/order-algo", {"algoId": "123"}),
+        ("/api/v5/trade/order-algo", {"algoClOrdId": "ctccProtection123"}),
         ("/api/v5/account/config", {}),
         ("/api/v5/account/balance", {}),
         ("/api/v5/trade/orders-pending", {"limit": "100", "after": "123"}),
@@ -31,6 +33,10 @@ def test_exact_read_vocabulary_does_not_claim_account_completeness(path, query):
     "path,query",
     (
         ("/api/v5/trade/cancel-order", {}),
+        ("/api/v5/trade/order-algo", {"algoId": "123", "algoClOrdId": "ctcc123"}),
+        ("/api/v5/trade/order-algo", {"algoClOrdId": "ctcc-123"}),
+        ("/api/v5/trade/order-algo", {"algoClOrdId": "x" * 33}),
+        ("/api/v5/trade/order-algo", {}),
         ("/api/v5/account/positions", {"instId": "BTC-USDT-SWAP"}),
         ("/api/v5/account/balance", {"ccy": "USDT"}),
         ("/api/v5/trade/orders-pending", {"limit": "100", "after": "0"}),

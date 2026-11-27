@@ -77,9 +77,15 @@ def checked_query(path, params):
             and query["mgnMode"] == "isolated"
         )
     elif path == "/api/v5/trade/order-algo":
-        # Only the exact previously observed attached protection ID. The
-        # native owner supplies that original ID; this vocabulary is DATA.
-        require(set(query) == {"algoId"} and _ID.fullmatch(query["algoId"]) is not None)
+        # A native owner supplies either the numeric ID or the exact original
+        # attached client ID. Two identifiers would allow server precedence.
+        require(
+            (set(query) == {"algoId"} and _ID.fullmatch(query["algoId"]) is not None)
+            or (
+                set(query) == {"algoClOrdId"}
+                and _CLIENT_ID.fullmatch(query["algoClOrdId"]) is not None
+            )
+        )
     else:
         after = query.pop("after", None)
         require(after is None or _ID.fullmatch(after) is not None)

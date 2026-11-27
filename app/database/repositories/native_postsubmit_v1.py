@@ -1274,6 +1274,126 @@ async def record_native_assessment_v1(binding):
     return outcome
 
 
+async def _retrospective_oco_rows_locked_v1(binding, parts):
+    from app.database.repositories import native_protective_hold_v1 as protective
+
+    state, source = _source(binding)
+    target = state["target"]
+    purpose = state.get("recovery_protected_entry_purpose")
+    need(
+        state is parts[0]
+        and state["kind"] == "recovery"
+        and source.control_owner is None
+        and state.get("recovery_history_loaded") is True
+        and state.get("recovery_close_history") is None
+        and state.get("normal_protected_history") is None
+        and type(purpose) is control_bound.NormalProtectedEntryPurposeV1
+        and protective.protected_schema_selected_v1(binding)
+    )
+    await protective._require_installed_schema(binding, parts[3])
+    current = await _target_locked(
+        binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+    )
+    need(
+        current.core_json == target.core_json
+        and current.intent == target.intent
+        and current.intent.normal_protected_entry_purpose == purpose
+        and (current.current_state, current.current_state_revision) == ("uncertain", 3)
+    )
+    rows = await _outcomes(parts[3], target)
+    _source(binding)
+    need(
+        bool(rows)
+        and rows[0].outcome_id == state["initial_outcome_id"]
+        and not any(
+            decode(row.capture_json.encode(), 140000).get("version")
+            in {
+                protective.schema.HOLD_VERSION,
+                protective.schema.TERMINAL_VERSION,
+                "ctcc.native_controlled_close_intent.v1",
+            }
+            for row in rows
+        )
+    )
+    return rows
+
+
+async def record_native_retrospective_oco_data_v1(binding):
+    """Commit terminal observations without resolving the original risk hold."""
+    from app.trade_qualification import native_postsubmit_reconciliation_v1 as native
+    from app.trade_qualification import native_retrospective_oco_facts_v1 as terminal
+
+    state, _ = _source(binding)
+    target = state["target"]
+    observations = state["durable_observations"]
+    actual = terminal.assess_retrospective_original_oco_exit_v1(
+        target.facts, observations
+    )
+    need(type(actual) is terminal.NativeRetrospectiveOCOExitAssessmentV1)
+    digest = sha(actual.receipt_json)
+    raw_manifest_id = state["durable_raw_manifest_id"]
+    raw_manifest = state["durable_raw_manifest"]
+    evaluated_manifest = {
+        **raw_manifest,
+        "assessment_sha256": digest,
+        "computation": "completed",
+        "raw_manifest_outcome_id": raw_manifest_id,
+    }
+    async with _transaction(binding) as parts:
+        rows = await _retrospective_oco_rows_locked_v1(binding, parts)
+        need(
+            rows[-1].outcome_id == raw_manifest_id
+            and rows[-1].capture_json.encode() == canonical(raw_manifest)
+        )
+        evaluated_id = await _append(
+            binding, parts, evaluated_manifest, kind="reconciliation"
+        )
+        evidence = {
+            "version": "ctcc.native_retrospective_oco_terminal_journal_data.v1",
+            "reservation_id": target.reservation_id,
+            "request_sha256": sha(target.request_json.encode()),
+            "intent_sha256": target.intent.sha256,
+            "manifest_outcome_id": evaluated_id,
+            "assessment_sha256": digest,
+            "assessment_json": actual.receipt_json.decode(),
+            "risk_hold_retained": True,
+            "release_authority": False,
+            "execution_authority": False,
+            "order_retry_authority": False,
+        }
+        outcome = await _append(binding, parts, evidence, kind="reconciliation")
+        written = parts[-1]
+    async with _transaction(binding) as parts:
+        rows = await _retrospective_oco_rows_locked_v1(binding, parts)
+        matched = tuple(row for row in rows if row.outcome_id == outcome)
+        need(
+            parts[-1][8] != written[8]
+            and len(matched) == 1
+            and matched[0].previous_sha256 == evaluated_id
+            and matched[0].capture_json.encode() == canonical(evidence)
+        )
+        manifest, replayed = _read_manifest(rows, evaluated_id)
+        replay = terminal.assess_retrospective_original_oco_exit_v1(
+            target.facts, replayed
+        )
+        need(
+            manifest == evaluated_manifest
+            and replayed == observations
+            and replay.receipt_json == actual.receipt_json
+            and sha(replay.receipt_json) == digest
+        )
+        readback = parts[-1]
+    result = native.NativeReconciliationResultV1(
+        target.reservation_id,
+        "retrospective_original_oco_terminal_evidence_retained",
+        outcome,
+        digest,
+        True,
+    )
+    state["verified_retrospective_oco_recovery"] = (result, replay, replayed, readback)
+    return result
+
+
 async def retain_native_failed_attempt_v1(binding):
     """Bounded best-effort adverse DATA, never EOF/completeness or release.
 
