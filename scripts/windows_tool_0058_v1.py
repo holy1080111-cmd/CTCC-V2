@@ -100,6 +100,17 @@ def _directory(path):
         )
 
 
+def _source_tree_io_path(path):
+    """Spell the checked source tree for native I/O without changing its identity."""
+    _directory(path)
+    if os.name != "nt" or path.drive.startswith("\\\\?\\"):
+        return path
+    text = str(path)
+    if path.drive.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + text[2:])
+    return Path("\\\\?\\" + text)
+
+
 def _git(source, *arguments):
     result = subprocess.run(
         ["git", "-C", str(source), *arguments],
@@ -320,9 +331,11 @@ def stage(destination, *, source=_SOURCE, dry_run=False):
     if dry_run:
         return document
     destination.mkdir()
-    (destination / "source").mkdir()
+    source_tree = destination / "source"
+    source_tree.mkdir()
+    source_tree = _source_tree_io_path(source_tree)
     for name, body in members.items():
-        target = destination / "source" / name
+        target = source_tree / name
         target.parent.mkdir(parents=True, exist_ok=True)
         _new(target, body)
     _new(destination / "source.zip", raw)
@@ -369,22 +382,19 @@ def verify(package, expected_sha256):
             sha(archive_raw),
         )
     )
+    source_tree = _source_tree_io_path(package / "source")
     actual = set()
-    for path in (package / "source").rglob("*"):
+    for path in source_tree.rglob("*"):
         need(not path.is_symlink() and not path.is_junction())
         if path.is_file():
-            relative = path.relative_to(package / "source").as_posix()
+            relative = path.relative_to(source_tree).as_posix()
             if "__pycache__" in path.parts and path.suffix == ".pyc":
                 continue
             actual.add(relative)
             need(relative in members and regular(path, 20_000_000) == members[relative])
     need(actual == set(members))
     with redirect_stdout(io.StringIO()):
-        need(
-            manifest.check_manifest(
-                package / "source", package / "source/MANIFEST.sha256"
-            )
-        )
+        need(manifest.check_manifest(source_tree, source_tree / "MANIFEST.sha256"))
     return document
 
 

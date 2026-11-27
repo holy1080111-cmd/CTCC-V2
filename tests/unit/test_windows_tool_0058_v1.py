@@ -149,6 +149,62 @@ def test_real_git_stage_exact_archive_and_reinstall_are_idempotent(
     } == before
 
 
+def test_real_git_stage_and_verify_long_source_path(tmp_path, synthetic_git_source):
+    original = max(
+        synthetic_git_source.glob("migrations/versions/*.py"),
+        key=lambda path: len(path.name),
+    )
+    member = original.relative_to(synthetic_git_source)
+    short_target = tmp_path / "release" / "source" / member
+    short_units = len(str(short_target).encode("utf-16-le")) // 2
+    depth = tmp_path / ("d" * max(1, 267 - short_units))
+    depth.mkdir()
+    root = depth / "release"
+    target = root / "source" / member
+    assert len(str(target).encode("utf-16-le")) // 2 > 260
+    exact = original.read_bytes()
+
+    document = tool.stage(root, source=synthetic_git_source)
+    identity = tool.sha(tool.canonical(document))
+    assert document["files"][member.as_posix()] == tool.sha(exact)
+    # Independent native spelling, without the installer's path helper.
+    leaf = Path("\\\\?\\" + str(target)) if os.name == "nt" else target
+    assert leaf.read_bytes() == exact
+    package_bytes = (root / "package.json").read_bytes()
+    assert tool.verify(root, identity) == document
+    assert tool.stage(root, source=synthetic_git_source) == document
+    assert (
+        leaf.read_bytes() == exact
+        and (root / "package.json").read_bytes() == package_bytes
+    )
+
+    leaf.write_bytes(b"declared synthetic change")
+    for operation in (
+        lambda: tool.verify(root, identity),
+        lambda: tool.stage(root, source=synthetic_git_source),
+    ):
+        with pytest.raises(tool.WindowsToolRefused):
+            operation()
+    assert leaf.read_bytes() == b"declared synthetic change"
+    assert (root / "package.json").read_bytes() == package_bytes
+
+
+def test_interrupted_stage_remains_occupied_without_automatic_repair(
+    tmp_path, synthetic_git_source
+):
+    root = tmp_path / "interrupted-release"
+    source = root / "source"
+    source.mkdir(parents=True)
+    retained = source / "empty.py"
+    retained.write_bytes(b"declared synthetic interrupted stage")
+
+    with pytest.raises(FileNotFoundError):
+        tool.stage(root, source=synthetic_git_source)
+    assert retained.read_bytes() == b"declared synthetic interrupted stage"
+    assert set(root.iterdir()) == {source}
+    assert set(source.iterdir()) == {retained}
+
+
 def test_plan_does_not_create_any_installation(tmp_path, synthetic_git_source):
     root = tmp_path / "not-created"
     document = tool.stage(root, source=synthetic_git_source, dry_run=True)

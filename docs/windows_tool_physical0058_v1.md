@@ -56,6 +56,9 @@ Process exit/crash releases the lock without deleting safety records.
 source directory, private profile, database, accepted journal or outbox. A
 partial stage or failed install refuses; it is not automatically repaired,
 deleted or activated. Keep it for diagnosis and stage a different directory.
+Stage and Verify support long paths inside the archived source tree on Windows.
+Keep the release directory itself short enough for the separate Python runtime
+and dependency installation.
 
 The actual Windows PowerShell5.1 rehearsal found that embedded double quotes
 in a native `-c` argument were removed before Python received them. The reviewed
