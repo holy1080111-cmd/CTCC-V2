@@ -3228,6 +3228,11 @@ async def _dispose_completed_recovery_v1(service, caller, attempt, result):
     pages = _recovery_committed_pages_v1(state, result)
     if pages is None:
         return False
+    if (
+        state.get("verified_normal_protected_recovery") is not None
+        and result.risk_hold_retained is False
+    ):
+        caller["protective_report_status"] = "pending"
     binding, selection, factories = (
         state["binding"],
         caller["selection"],

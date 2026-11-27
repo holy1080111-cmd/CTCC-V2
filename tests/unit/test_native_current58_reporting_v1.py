@@ -167,6 +167,81 @@ async def test_current58_worker_uses_native_projection_and_retains_pending_on_fa
 
 
 @pytest.mark.asyncio
+async def test_current58_failed_audit_blocks_pending_until_clean_empty_tail(
+    monkeypatch, tmp_path
+):
+    config = SimpleNamespace(
+        submission_outbox_enabled=True,
+        submission_outbox_root=str(tmp_path),
+        ctcc_native_demo_manual_lifespan_0056_v1=True,
+        submission_outbox_batch_size=2,
+    )
+    monkeypatch.setattr("app.config.settings.get_settings", lambda: config)
+    monkeypatch.setattr(
+        current.reporting,
+        "_configured_projection_queue",
+        lambda _: (tmp_path, "synthetic"),
+    )
+    first, second, third = object(), object(), object()
+    acquire = AsyncMock(side_effect=(first, second, third))
+    close = AsyncMock()
+    audited_id, pending_id = "a" * 64, "b" * 64
+    bad_pair = True
+    queries, attempts = [], []
+
+    async def ids(cap, *, namespace, after, limit, projected):
+        assert namespace == "synthetic" and limit == 2
+        queries.append((cap, projected, after))
+        if projected:
+            return (audited_id,) if after == "" else ()
+        return (pending_id,)
+
+    async def project(cap, *, spool_id, root, namespace):
+        assert root == tmp_path and namespace == "synthetic"
+        attempts.append((cap, spool_id))
+        if spool_id == audited_id and bad_pair:
+            raise current.reporting.NativeTerminalReport0056Error(
+                "native_terminal_report_0056_unavailable"
+            )
+
+    monkeypatch.setattr(current, "acquire_current58_reporting_v1", acquire)
+    monkeypatch.setattr(current, "close_current58_reporting_v1", close)
+    monkeypatch.setattr(current, "current58_reporting_ids_v1", ids)
+    monkeypatch.setattr(current, "project_current58_report_v1", project)
+    worker = SubmissionOutboxRuntime(config)
+
+    for cap in (first, second):
+        await worker.tick()
+        assert attempts[-1] == (cap, audited_id)
+        assert worker._current58_lease is None
+        assert worker._audit_after == ""
+        assert worker.status == "pending"
+        assert worker.last_code == "submission_outbox_projection_audit_pending"
+
+    assert [call.args for call in close.await_args_list] == [(first,), (second,)]
+    assert queries == [(first, True, ""), (second, True, "")]
+    assert attempts == [(first, audited_id), (second, audited_id)]
+
+    bad_pair = False
+    await worker.tick()
+    assert queries[-1] == (third, True, "")
+    assert attempts[-1] == (third, audited_id)
+    assert worker._audit_after == audited_id
+    assert worker.last_code == "submission_outbox_projection_audit_in_progress"
+
+    await worker.tick()
+    assert queries[-2:] == [(third, True, audited_id), (third, False, "")]
+    assert attempts == [
+        (first, audited_id),
+        (second, audited_id),
+        (third, audited_id),
+        (third, pending_id),
+    ]
+    assert worker.status == "idle"
+    assert worker.last_code == "submission_outbox_pass_complete"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault", [None, "startup", "old_head", "worker"])
 async def test_actual_manual_lifespan_starts_workers_only_after_verified58_and_cleans_partial_start(
     monkeypatch, fault

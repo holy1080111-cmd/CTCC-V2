@@ -16,6 +16,7 @@ from app.exchange.okx import native_reconciliation_observation_v1 as read
 from app.exchange.okx.errors import OkxPrivateApiError
 from app.exchange.okx.private_rest import OkxDemoPrivateRestClient
 from app.trade_qualification import native_postsubmit_reconciliation_v1 as post
+from app.trade_qualification import native_protected_hold_lifecycle_v1 as holding
 from tests.unit.exchange.test_private_rest import demo_settings
 
 
@@ -221,7 +222,9 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
             receipt = b"fixture-closure"
             result = post.NativeReconciliationResultV1(
                 "a" * 64,
-                "terminal_zero_fill_flat",
+                "terminal_zero_fill_flat"
+                if reporting_result == "not_applicable"
+                else "original_oco_full_exit_flat_previously_reconciled",
                 "b" * 64,
                 post.facts.sha(receipt),
                 False,
@@ -283,6 +286,12 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
                 # Deliberately synthetic DATA dispatch, never a real report cap.
                 cap = object()
                 state["protective_report_writer"] = cap
+                state["verified_normal_protected_recovery"] = (
+                    result,
+                    SimpleNamespace(receipt_json=receipt),
+                    pages,
+                    object(),
+                )
 
                 def capture(actual, **kwargs):
                     assert actual is cap
@@ -302,6 +311,8 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
                 async def save(actual, *, key):
                     assert actual is cap and key is post._PROTECTIVE_REPORT_KEY_V58
                     assert caller["fresh_resource_cleanup"] == "confirmed"
+                    assert caller["protective_report_status"] == "pending"
+                    assert "protective_report_spool_id" not in caller
                     report_calls.append("independent_writer")
                     if reporting_result == "failure":
                         raise ValueError("synthetic independent report SQL failure")
@@ -311,6 +322,16 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
                         status="durable_pending_projection", spool_id="c" * 64
                     )
 
+                def finalize_marker(actual, actual_result, *, key):
+                    assert actual is state and actual_result is result
+                    assert key is post._SOURCE_KEY_V1
+                    report_calls.append("ram_marker_retired")
+
+                patches.setattr(
+                    holding,
+                    "finalize_normal_hold_ram_marker_after_flat_v1",
+                    finalize_marker,
+                )
                 patches.setattr(
                     reporting, "capture_actual_protective_read_cleanup_v58", capture
                 )
@@ -341,6 +362,12 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
                 assert post._repository._RECOVERY_HISTORY_BUFFERS_V1[binding] is history
                 assert custody.sync_engine.pool is pools[1]
                 assert report_calls == []
+                assert caller.get("protective_report_status", "not_applicable") == (
+                    "not_applicable"
+                    if reporting_result == "not_applicable"
+                    else "pending"
+                )
+                assert "protective_report_spool_id" not in caller
             else:
                 if reporting_result == "cancelled":
                     with pytest.raises(asyncio.CancelledError):
@@ -366,7 +393,12 @@ async def test_recovery_cleans_only_new_owners_and_preserves_custody_on_late_fai
                 assert custody.sync_engine.pool is not pools[1]
                 assert caller["fresh_resource_cleanup"] == "confirmed"
                 if reporting_result != "not_applicable":
-                    assert report_calls == ["captured", "retired", "independent_writer"]
+                    assert report_calls == [
+                        "captured",
+                        "ram_marker_retired",
+                        "retired",
+                        "independent_writer",
+                    ]
                     assert caller["protective_report_status"] == (
                         "pending"
                         if reporting_result in {"failure", "cancelled"}

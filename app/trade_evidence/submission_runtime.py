@@ -139,6 +139,7 @@ class SubmissionOutboxRuntime:
         from app.config.settings import get_settings
         from app.trade_evidence import native_current58_reporting_v1 as native
 
+        auditing_projection = False
         try:
             if self.settings is not get_settings() or self._sessions is not None:
                 raise ValueError("native_current58_reporting_unavailable")
@@ -156,6 +157,7 @@ class SubmissionOutboxRuntime:
                 projected=True,
             )
             if audit:
+                auditing_projection = True
                 for spool_id in audit:
                     await native.project_current58_report_v1(
                         cap, spool_id=spool_id, root=root, namespace=namespace
@@ -189,7 +191,11 @@ class SubmissionOutboxRuntime:
             else:
                 self.status, self.last_code = "idle", "submission_outbox_pass_complete"
         except Exception:  # noqa: BLE001 -- pending is DATA; no exchange/accepted-evidence change.
-            self._pending("submission_outbox_pass_pending")
+            self._pending(
+                "submission_outbox_projection_audit_pending"
+                if auditing_projection
+                else "submission_outbox_pass_pending"
+            )
             if self._current58_lease is not None:
                 await native.close_current58_reporting_v1(self._current58_lease)
                 self._current58_lease = None
