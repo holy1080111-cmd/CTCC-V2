@@ -177,8 +177,15 @@ _ORDER_GRAPH = r"""
      OR config->0->>'posMode' IS DISTINCT FROM inner_intent->'execution_binding'->>'position_mode' THEN RETURN false; END IF;
   size := public.qualification_native_number_v55(expected->'sz');
   order_limit := public.qualification_native_number_v55(expected->'px');
-  leverage := public.qualification_native_number_v55(to_jsonb(request->'risk_inputs'->>'requested_leverage'));
-  IF size<=0 OR order_limit<=0 OR leverage<=0 THEN RETURN false; END IF;
+  IF jsonb_typeof(request->'risk_inputs'->'requested_leverage') IS DISTINCT FROM 'number'
+     OR NOT coalesce(request->'risk_inputs'->>'requested_leverage' ~ '^[1-9][0-9]{0,2}$',false)
+     THEN RETURN false; END IF;
+  leverage := (request->'risk_inputs'->>'requested_leverage')::numeric;
+  IF size<=0 OR order_limit<=0 OR leverage<=0 OR leverage>125
+     OR size IS DISTINCT FROM public.qualification_native_number_v55(request->'risk_inputs'->'requested_contracts')
+     OR order_limit IS DISTINCT FROM public.qualification_native_number_v55(request->'coverage'->'execution'->'entry')
+     OR expected->>'instId' IS DISTINCT FROM request->'risk_inputs'->'instrument'->>'instrument_id'
+     THEN RETURN false; END IF;
   expected_query := jsonb_build_object('instId',expected->>'instId','clOrdId',expected->>'clOrdId');
   merged := public.qualification_native_rows_v55(pages,'order_before','/api/v5/trade/order',expected_query,NULL);
   IF jsonb_array_length(merged)<>1 OR merged IS DISTINCT FROM

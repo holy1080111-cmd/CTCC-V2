@@ -33,7 +33,6 @@ from app.domain import native_protective_hold_schema_v58 as hold_schema
 from app.domain.source_primitives import canonical, decode, sha
 from app.trade_qualification import native_postsubmit_reconciliation_v1 as native
 from app.trade_qualification import native_reconciliation_facts_v1 as facts
-from app.trade_qualification import native_retrospective_oco_facts_v1 as retrospective
 from tests.integration.native_public_protective_0058_fixture_v1 import (
     _sessions,
     declared_public_original_oco,
@@ -538,6 +537,7 @@ async def _marked_retrospective59(
         source_plan,
         template,
         protected_request_sha256=sha(b"declared retrospective59 protected entry"),
+        retain_uncertain=False,
     )
     observations = declared_retrospective_records(journal.target)
     if mutate:
@@ -588,8 +588,8 @@ async def _marked_retrospective59(
                     binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
                 )
                 assert (target.current_state, target.current_state_revision) == (
-                    "uncertain",
-                    3,
+                    "consumed",
+                    2,
                 )
                 state["target"] = replace(target, facts=journal.target)
             assert await protected.read_owned_protected_history_v1(binding) is None
@@ -648,7 +648,7 @@ async def test_actual0059_retrospective_oco_sql_release_and_replay(
                 == "uncertain"
             )
         settled = await release.finish_native_retrospective_oco_v59(binding, result)
-        assert settled.classification == retrospective.CLASSIFICATION
+        assert settled.classification == release.CLASSIFICATION
         assert settled.risk_hold_retained is False
         assert settled.execution_authority is settled.order_retry_authority is False
         closed = state["verified_retrospective_oco_flat_closure"]
@@ -712,6 +712,38 @@ async def test_actual0059_retrospective_oco_sql_release_and_replay(
             for row in rows
         )
         assert closed.read_metadata[8] != reader_xid
+        async with postsubmit._transaction(binding) as parts:
+            refreshed = await postsubmit._target_locked(
+                binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+            )
+            assert (refreshed.current_state, refreshed.current_state_revision) == (
+                "reconciled_flat",
+                4,
+            )
+            state["target"] = replace(refreshed, facts=journal.target)
+        replay = await release.read_native_retrospective_oco_flat_v59(binding)
+        assert replay is not None
+        assert replay.outcome_id == closed.outcome_id
+        assert replay.terminal_data_outcome_id == closed.terminal_data_outcome_id
+        assert replay.witness_json == closed.witness_json
+        assert replay.assessment.receipt_json == closed.assessment.receipt_json
+        assert replay.observations == closed.observations
+        assert replay.read_metadata[8] != closed.read_metadata[8]
+        async with selected.writer_factory() as session, session.begin():
+            after = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT outcome_id FROM public.qualification_submission_outcomes "
+                            "WHERE reservation_id=:rid ORDER BY sequence"
+                        ),
+                        {"rid": journal.target.reservation_id},
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert tuple(after) == tuple(row.outcome_id for row in rows)
         assert await _guards(owner) == guards_before
         assert (
             await observe_restricted_native_roles_0056_witness_v1(

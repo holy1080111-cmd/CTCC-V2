@@ -143,6 +143,8 @@ def require_migration(profile, source: Path):
         successor_migration_config_v1(source)
     choices = {DB0056: previous, DB0057: successor, DB0058: protective}
     actual = from_head(identity.head)
+    if actual not in choices:
+        raise ValueError("native_database_profile_migration_changed") from None
     expected = choices[actual]
     files = sorted((source / "migrations").rglob("*.py"))
     inventory = {
