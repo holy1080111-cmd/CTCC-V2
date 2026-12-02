@@ -28,6 +28,8 @@ from app.domain import native_retrospective_report_schema_v60 as schema
 from app.domain.source_primitives import canonical, sha
 from app.trade_evidence import outbox
 from app.trade_qualification.demo_control import ControlScope
+from scripts import current0056_fitted_catalog_measurement_v1 as runner_inputs
+from scripts import current0058_hermetic_contract_v1 as runner_contract
 from scripts import native_owner_upgrade_0060_v1 as owner60
 from tests.integration.test_native_original_oco_public_0058_pg import (
     _actual59_demo_lab as _actual59_demo_lab,  # noqa: PLC0414 -- exact TLS fixture registration.
@@ -43,6 +45,8 @@ from tests.unit.test_trade_evidence_notion_adapter import destination
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 ROOT = Path(__file__).resolve().parents[2]
+_RUNNER_ARCHIVE = Path("/ctcc-admitted-test-source.tar")
+_NATIVE_ARCHIVE = Path("/run/reviewed-subject.tar")
 
 
 @contextmanager
@@ -67,8 +71,17 @@ def _sanitized_local_failure():
 
 
 async def _reviewed_source_archive(private):
-    archive = Path("/run/reviewed-subject.tar")
-    if not archive.is_file():
+    contract = None
+    if _RUNNER_ARCHIVE.exists() or _RUNNER_ARCHIVE.is_symlink():
+        assert not (_NATIVE_ARCHIVE.exists() or _NATIVE_ARCHIVE.is_symlink())
+        identity, files, source_map = runner_inputs._read_hermetic_inputs()
+        contract = runner_contract.source_identity(identity, files, source_map)
+        archive = _RUNNER_ARCHIVE
+        assert archive.is_file()
+    elif _NATIVE_ARCHIVE.exists() or _NATIVE_ARCHIVE.is_symlink():
+        archive = _NATIVE_ARCHIVE
+        assert archive.is_file()
+    else:
         git = shutil.which("git")
         if git is None or not (ROOT / ".git").exists():
             pytest.skip("exact Git source archive required for DB0060 owner acceptance")
@@ -85,16 +98,23 @@ async def _reviewed_source_archive(private):
             "HEAD",
         )
         assert await proc.wait() == 0
-    with tarfile.open(archive, mode="r:") as reviewed:
-        return (
-            archive,
-            reviewed.pax_headers["comment"],
-            owner60.owner_tools.old.archive_checks.archive_tree(reviewed),
+    assert not archive.is_symlink()
+    archive_sha256 = sha(archive.read_bytes())
+    if contract is not None:
+        assert archive_sha256 == contract["archive_sha256"]
+        assert (
+            sha((ROOT / "MANIFEST.sha256").read_bytes()) == contract["manifest_sha256"]
         )
+    with tarfile.open(archive, mode="r:") as reviewed:
+        commit = reviewed.pax_headers["comment"]
+        tree = owner60.owner_tools.old.archive_checks.archive_tree(reviewed)
+    if contract is not None:
+        assert (commit, tree) == (contract["commit"], contract["tree"])
+    return archive, commit, tree, archive_sha256
 
 
 async def _owner_pins(owner, names, private):
-    archive, commit, tree = await _reviewed_source_archive(private)
+    archive, commit, tree, archive_sha256 = await _reviewed_source_archive(private)
     async with owner.connect() as connection, connection.begin():
         for sql in owner60.owner_tools.old._READBACK_SETTINGS:
             await connection.exec_driver_sql(sql)
@@ -118,7 +138,7 @@ async def _owner_pins(owner, names, private):
         owner60.OwnerProfileUpgrade0060PinsV1(
             commit,
             tree,
-            sha(archive.read_bytes()),
+            archive_sha256,
             owner60.route.OwnerRoutePinsV1(
                 digest,
                 os.environ["CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_SHA256"],

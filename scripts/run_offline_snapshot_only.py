@@ -105,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
             log_level="critical",
             log_config=None,
             lifespan="off",
+            ws="none",
             timeout_keep_alive=2,
         )
     except Exception:  # noqa: BLE001 -- fixed refusal, no private values in output

@@ -372,6 +372,10 @@ LIVE_CONTROLLED_CLOSE_CASES = tuple(
         "test_actual58_close_unresolved_legacy_intent_is_a_global_negative_blocker",
     )
 )
+RETROSPECTIVE_REPORT0060_CASE = (
+    "tests.integration.test_native_retrospective_reporting_0060_pg",
+    "test_actual0060_replays_spools_and_projects_one_retrospective_report",
+)
 SUCCESSOR_CASES = (
     *(
         case
@@ -389,6 +393,7 @@ SUCCESSOR_CASES = (
     *LIVE_LIFECYCLE_CASES,
     *STOPPED_SETUP_CASES,
     *LIVE_CONTROLLED_CLOSE_CASES,
+    RETROSPECTIVE_REPORT0060_CASE,
     (
         "tests.integration.test_native_protective_hold_schema_v58_pg",
         "test_actual0058_original_oco_predicate_compiles_and_missing_targets_never_resolve",
@@ -421,6 +426,7 @@ REQUIRED_CASES = (
     *references17.CASES,
     *storage_diagnostic.CASES,
     *PAPER58_CASES,
+    RETROSPECTIVE_REPORT0060_CASE,
     (
         "tests.integration.test_paper58_owned_runtime_v1_pg",
         "test_actual58_owned_paper_http_recovers_real_restricted_state_after_commit_ack_fault",

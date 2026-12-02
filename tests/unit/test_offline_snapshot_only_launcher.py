@@ -182,6 +182,7 @@ def test_launcher_serve_pins_loopback_without_starting_service(
     assert options["port"] == 8100
     assert options["reload"] is False
     assert options["access_log"] is False
+    assert options["ws"] == "none"
     assert TOKEN.decode() not in capsys.readouterr().out
 
 

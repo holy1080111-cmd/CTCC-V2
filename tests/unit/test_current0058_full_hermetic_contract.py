@@ -181,6 +181,33 @@ def test_source58_native_routes_match_the_archived_roster(count):
     ) & set(full.PG3_NATIVE_CASES)
 
 
+def test_retrospective_reporting_is_required_only_in_successor_postgres_lane():
+    module = "test_native_retrospective_reporting_0060_pg"
+    case = (
+        f"tests.integration.{module}",
+        "test_actual0060_replays_spools_and_projects_one_retrospective_report",
+    )
+    node = f"tests/integration/{module}.py::{case[1]}"
+    from scripts import verify_windows_regression
+
+    assert module + ".py" in verify_windows_regression.POSTGRES_INTEGRATION
+    assert (
+        f"tests/integration/{module}.py"
+        not in verify_windows_regression.test_selection(ROOT)
+    )
+    assert [
+        index
+        for index in range(full.collection.POSTGRES_COMPONENT_COUNT)
+        if full.collection.selected_for("postgres", index, node)
+    ] == [2]
+    assert not any(
+        full.collection.selected_for("shard", index, node)
+        for index in range(full.collection.SHARD_COUNT)
+    )
+    assert case in full.required_cases("postgres", 2)
+    assert case in full.required_cases("full", None)
+
+
 def test_source58_rejects_unrecognized_native_routes():
     collection = full.collection
     with pytest.raises(ValueError, match="current58_collection_invalid"):
