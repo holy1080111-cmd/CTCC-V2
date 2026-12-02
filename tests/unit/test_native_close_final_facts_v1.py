@@ -370,10 +370,16 @@ def test_protection_detail_route_has_no_write_or_filter_override():
     assert read.checked_query("/api/v5/trade/order-algo", {"algoId": "8001"}) == (
         ("algoId", "8001"),
     )
+    assert read.checked_query("/api/v5/trade/order-algo", {"algoClOrdId": "CTA"}) == (
+        ("algoClOrdId", "CTA"),
+    )
     for query in (
         {},
-        {"algoClOrdId": "CTA"},
+        {"algoId": "8001", "algoClOrdId": "CTA"},
         {"algoId": "8001", "instId": "BTC-USDT-SWAP"},
+        {"algoClOrdId": "CTA", "instId": "BTC-USDT-SWAP"},
+        {"algoClOrdId": "CTA-01"},
+        {"algoClOrdId": "C" * 33},
     ):
         with pytest.raises(ValueError):
             read.checked_query("/api/v5/trade/order-algo", query)
