@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.domain.source_primitives import MAX_CLOCK_BATCH_NS, ClockStamp, sha
+from app.domain.source_primitives import MAX_CLOCK_BATCH_NS, ClockStamp, canonical, sha
 from app.exchange.okx import live_account_current_chain_v1 as chain
 from app.exchange.okx.live_read_lease_v1 import OkxLivePinnedGetClientV1
 from tests.unit.exchange.test_live_account_config_custody_v1 import (
@@ -39,6 +39,7 @@ class CurrentAccount:
         repeat=False,
         config_drift=False,
         bad_position=False,
+        position_row=None,
         missing_leverage=False,
         balance_details=(),
     ):
@@ -46,6 +47,7 @@ class CurrentAccount:
         self.repeat = repeat
         self.config_drift = config_drift
         self.bad_position = bad_position
+        self.position_row = position_row
         self.missing_leverage = missing_leverage
         self.balance_details = balance_details
         self.configs = 0
@@ -87,6 +89,8 @@ class CurrentAccount:
                 return _response(
                     [{"instId": SYMBOLS[0], "posId": "1", "pos": ""}]
                     if self.bad_position
+                    else [self.position_row]
+                    if self.position_row is not None
                     else []
                 )
             case "/api/v5/trade/orders-pending":
@@ -233,6 +237,102 @@ async def test_retained_usdt_equity_is_exact_and_bound_to_the_balance_page(
         equity.body_completed.model_dump()
         == json.loads(metadata)["source"]["stamps"][3]
     )
+
+
+@pytest.mark.asyncio
+async def test_retained_positions_are_typed_from_exact_verified_archive(private_root):
+    row = {
+        "posId": "1752810569801498626",
+        "instId": SYMBOLS[0],
+        "posSide": "net",
+        "mgnMode": "isolated",
+        "pos": "-2.000",
+        "availPos": "2",
+        "avgPx": "64000.2",
+        "markPx": "63908.4",
+        "lever": "1",
+        "cTime": "1785000000000",
+        "uTime": "1785000000001",
+    }
+    receipt = await _collect(CurrentAccount(position_row=row), private_root)
+    result = chain.read_live_current_positions_v1(
+        private_root,
+        attempt_id=ATTEMPT,
+        expected_custody_sha256=receipt["custody_sha256"],
+    )
+    assert result.receipt == receipt
+    assert result.account_uid == "1234567"
+    assert result.main_uid == "1234568"
+    assert result.origin == "https://openapi.okx.com"
+    assert len(result.lease_binding_id) == 64
+    assert len(result.positions) == 1
+    position = result.positions[0]
+    assert position.pos_id == 1752810569801498626
+    assert position.instrument_id == SYMBOLS[0]
+    assert position.position_side == "net"
+    assert position.margin_mode == "isolated"
+    assert position.quantity.as_tuple() == Decimal("-2.000").as_tuple()
+    assert position.available_quantity == Decimal(2)
+    assert position.average_price == Decimal("64000.2")
+    assert position.mark_price == Decimal("63908.4")
+    assert position.leverage == Decimal(1)
+    assert (position.created_ms, position.updated_ms) == (
+        1785000000000,
+        1785000000001,
+    )
+    assert position.canonical_row == canonical(row)
+    assert position.row_sha256 == sha(canonical(row))
+    page = private_root / ATTEMPT / "p-000002"
+    assert position.raw_body_sha256 == sha((page / "body.raw").read_bytes())
+    assert position.page_metadata_sha256 == sha(
+        (page / "observation.json").read_bytes()
+    )
+    assert "1234567" not in repr(result) and "1752810569801498626" not in repr(position)
+    with pytest.raises(chain.LiveCurrentAccountChainError):
+        chain.read_live_current_positions_v1(
+            private_root,
+            attempt_id=ATTEMPT,
+            expected_custody_sha256="0" * 64,
+        )
+    body = page / "body.raw"
+    body.write_bytes(body.read_bytes().replace(b"63908.4", b"63909.4"))
+    with pytest.raises(chain.LiveCurrentAccountChainError):
+        chain.read_live_current_positions_v1(
+            private_root,
+            attempt_id=ATTEMPT,
+            expected_custody_sha256=receipt["custody_sha256"],
+        )
+
+
+@pytest.mark.asyncio
+async def test_position_projection_refuses_unproved_nonzero_mark(private_root):
+    row = {
+        "posId": "12",
+        "instId": SYMBOLS[0],
+        "posSide": "net",
+        "mgnMode": "isolated",
+        "pos": "1",
+        "avgPx": "100",
+        "lever": "1",
+    }
+    receipt = await _collect(CurrentAccount(position_row=row), private_root)
+    assert (
+        chain.read_live_current_account_v1(
+            private_root,
+            attempt_id=ATTEMPT,
+            expected_custody_sha256=receipt["custody_sha256"],
+        )
+        == receipt
+    )
+    with pytest.raises(
+        chain.LiveCurrentAccountChainError,
+        match="live_current_account_position_price_invalid",
+    ):
+        chain.read_live_current_positions_v1(
+            private_root,
+            attempt_id=ATTEMPT,
+            expected_custody_sha256=receipt["custody_sha256"],
+        )
 
 
 @pytest.mark.parametrize(

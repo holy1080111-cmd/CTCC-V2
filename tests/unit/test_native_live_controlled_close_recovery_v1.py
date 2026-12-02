@@ -699,7 +699,11 @@ async def test_persisted_close_claim_selects_one_readonly_collector_and_never_fa
             "a persisted close claim must never be reclassified as original OCO"
         )
 
-    marker = object()
+    from app.okx_live.reconciliation_facts_v1 import LiveReconciliationFactsV1
+
+    marker = LiveReconciliationFactsV1(
+        "RECONCILED_FLAT", (), exit_kind="controlled_micro_close"
+    )
     monkeypatch.setattr(subject, "capture_controlled_close_recovery_v1", controlled)
     monkeypatch.setattr(
         subject, "assess_owned_capture_data_v1", lambda value, data: marker

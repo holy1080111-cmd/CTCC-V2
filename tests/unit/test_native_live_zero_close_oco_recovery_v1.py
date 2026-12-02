@@ -277,6 +277,10 @@ def test_combined_terminal_projection_binds_zero_effect_and_original_oco_without
         "submission_sha256": "f" * 64,
         "raw_captures": [],
         "recovery_history": args["history"],
+        # This projection test declares a prior successful DATA-only readback.
+        # Real continuity and independent custody replay are tested separately.
+        "position_continuity_sha256": "9" * 64,
+        "position_final_readback": (None, None, None, capture.validated_at),
         "controlled_close_recovery": args["records"],
     }
     result = decode(
@@ -291,4 +295,5 @@ def test_combined_terminal_projection_binds_zero_effect_and_original_oco_without
     assert zero["close_order_id"] == "124" and result["exit_order_id"] == "125"
     assert zero["close_claim_sha256"] == args["records"].close.document_sha256
     assert result["submission_started"] is result["fixed_fill_economics"] is None
+    assert result["position_continuity_sha256"] == "9" * 64
     assert zero["execution_authority"] is result["execution_authority"] is False

@@ -37,9 +37,31 @@ a fabricated original HTTP response/header/start. Missing orders, timeouts,
 missing fill terminals and unknown exposure retain the reservation. Exact
 canceled zero-fill FOK plus complete fresh fills/account evidence can resolve
 the original hold through the existing signed SQL protocol. An exact protected
-position is recognized as `PROTECTED_HOLD`; risk remains reserved, economics is
-unknown, and qualification is not reestablished. A filled-flat original OCO
-without verified exit lineage remains `UNCERTAIN`. The dedicated
+position is recognized as `PROTECTED_HOLD` after replaying a complete signed
+same-instrument fill window. Reopen the first retained protected position
+against the current-account custody digest in the signed Live journal. Compare
+its exchange position ID and creation time to fresh inventory. The fresh
+position's mark must stay inside the original TP and SL. The history window
+starts at the durable intent time and ends at the last complete millisecond
+before the measured cutoff. Its exact entry and any original OCO child fills
+must account for every same-instrument row. It uses bounded, explicitly
+terminated SWAP history partitions within the existing retention horizon.
+
+The private locator indexes the original verified archive by the custody
+digest. For an older hold, custody replay requires a unique retained attempt
+matching that exact digest. A locator supplies only an archive name. The
+account capture, tenant and original journal are each read back before use.
+After history, capture fresh complete account inventory and the exact original
+algo once more. The open-position path requires the same position and last
+update, with no change after the history cutoff. For an original OCO exit, the
+new inventory must still be flat and the algo must still match the verified
+terminal order. The signer independently replays both windows, checks retained
+raw transport receipts and binds their digest and final measured time to the
+protected/terminal proof. New protected proofs also include the exact original
+entry-fill rows digest. Risk remains reserved for an open position,
+economic qualification is not reestablished, and missing or changed evidence
+keeps the outcome `UNCERTAIN`. A filled-flat original OCO without verified
+exit lineage remains `UNCERTAIN`. The dedicated
 [original OCO terminal collector](live_original_oco_restart_recovery_v1.md)
 can establish that lineage using retained authenticated original IDs and new
 complete raw entry/algo/child/fill/global-flat observations.

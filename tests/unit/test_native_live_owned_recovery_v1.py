@@ -362,3 +362,78 @@ async def test_existing_http_reconcile_action_calls_the_real_new_recovery_delega
         "synthetic_fresh_get_handoff",
         "runtime_closed",
     ]
+
+
+@pytest.mark.parametrize(
+    "outcome,exit_kind",
+    (("FULL_FILL_PROTECTED", None), ("RECONCILED_FLAT", "original_oco")),
+)
+@pytest.mark.parametrize("confirmed", (False, True))
+def test_recovery_proof_uses_final_measurement_and_exact_continuity_digest(
+    monkeypatch, outcome, exit_kind, confirmed
+):
+    from app.okx_live.reconciliation_facts_v1 import LiveReconciliationFactsV1
+
+    intent = fixture.intent()
+    rid, _, digest = exact_live_intent_document_v1(intent)
+    sample = fixture.stamp(75)
+    final = fixture.stamp(120)
+    key = object()
+    monkeypatch.setattr(keys, "lifecycle_key_metadata_v1", lambda actual: {})
+    state = {
+        "intent": intent,
+        "journal": SimpleNamespace(reservation_id=rid, proofs=()),
+        "key_owner": key,
+        "recovery_history": SimpleNamespace(
+            intent_recorded_at=utc_from_ns(fixture.BASE),
+            submission_started_utc=None,
+        ),
+        "report_id": None,
+        "capture_barrier": fixture.stamp(5),
+        "submission_started": None,
+        "submission_sha256": None,
+        "submission_attempted": False,
+    }
+    if confirmed:
+        state["position_continuity_sha256"] = "9" * 64
+        state["position_final_readback"] = (None, None, None, final)
+    fill = SimpleNamespace(
+        raw_body=canonical({"code": "0", "data": [{"billId": "42"}]})
+    )
+    capture = SimpleNamespace(
+        fills=(fill,),
+        validated_at=sample,
+        raw_custody_sha256="1" * 64,
+        current_custody_sha256="2" * 64,
+        config_before=SimpleNamespace(receipt_sha256="3" * 64),
+        config_after=SimpleNamespace(receipt_sha256="4" * 64),
+    )
+    assessed = LiveReconciliationFactsV1(
+        outcome,
+        (),
+        rid,
+        digest,
+        "41",
+        intent.contracts,
+        protection_algo_id="88",
+        raw_bank_sha256="5" * 64,
+        exit_kind=exit_kind,
+        exit_lineage_verified=exit_kind is not None,
+    )
+    proof = decode(
+        lifecycle._proof_document(
+            state, capture=capture, facts=assessed, economics=None
+        )
+    )
+    assert proof["execution_authority"] is False
+    if confirmed:
+        assert proof["observed_at"] == utc_from_ns(final.utc_ns).isoformat()
+        assert proof["position_continuity_sha256"] == "9" * 64
+        assert proof["outcome"] == (
+            "RECONCILED_FLAT" if exit_kind is not None else "PROTECTED_HOLD"
+        )
+    else:
+        assert proof["observed_at"] == utc_from_ns(sample.utc_ns).isoformat()
+        assert "position_continuity_sha256" not in proof
+        assert proof["outcome"] == "UNCERTAIN"
+        assert proof["flat_verified"] is proof["protection_verified"] is False

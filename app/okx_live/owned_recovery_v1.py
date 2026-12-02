@@ -354,6 +354,7 @@ async def _recover_with_scope(owner):
 async def _capture_for_recovery_v1(owner):
     from app.okx_live import controlled_close_recovery_v1 as controlled
     from app.okx_live import original_oco_recovery_v1 as original
+    from app.okx_live import recovery_position_continuity_v1 as continuity
 
     state, scope = _scope(owner)
     records = scope.controlled_records
@@ -363,9 +364,17 @@ async def _capture_for_recovery_v1(owner):
         capture = await controlled.capture_controlled_close_recovery_v1(
             owner, key=controlled._CAPTURE_KEY
         )
-        return capture, controlled.assess_owned_capture_data_v1(state, capture)
-    capture = await original.capture_recovery_pages_v1(owner, key=original._CAPTURE_KEY)
-    return capture, original.assess_recovery_capture_v1(state, capture)
+        assessed = controlled.assess_owned_capture_data_v1(state, capture)
+    else:
+        capture = await original.capture_recovery_pages_v1(
+            owner, key=original._CAPTURE_KEY
+        )
+        assessed = original.assess_recovery_capture_v1(state, capture)
+    if continuity.requires_position_continuity_v1(assessed):
+        return await continuity.capture_live_position_continuity_v1(
+            state, capture, assessed
+        )
+    return capture, assessed
 
 
 async def _reconcile_pending_v1(reservation_id):

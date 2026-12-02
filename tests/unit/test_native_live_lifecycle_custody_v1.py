@@ -6,6 +6,7 @@ import os
 import pytest
 
 from app.domain.source_primitives import canonical, sha
+from app.exchange.okx import live_account_config_custody_v1 as account_custody
 from app.okx_live import lifecycle_custody_v1 as custody
 from app.okx_live import lifecycle_key_setup_v1 as setup
 from app.okx_live import lifecycle_key_v1 as key_source
@@ -106,6 +107,68 @@ def test_content_addressed_private_journal_is_idempotent_and_read_back(tmp_path)
     assert path.name == sha(raw) + ".json" and path.read_bytes() == raw
     assert custody.publish_live_lifecycle_blob_v1(root, raw, domain="proofs") == path
     assert custody.read_live_lifecycle_blob_v1(root, sha(raw), domain="proofs") == raw
+
+
+def test_position_locator_is_idempotent_and_keeps_original_binding(tmp_path):
+    root = _private_root_path(tmp_path)
+    binding = {
+        "reservation_id": "a" * 64,
+        "intent_sha256": "b" * 64,
+        "custody_sha256": "c" * 64,
+    }
+    attempt_id = "d" * 32
+    assert custody.read_live_position_locator_v1(root, **binding) is None
+
+    custody.publish_live_position_locator_v1(root, **binding, attempt_id=attempt_id)
+    filename = binding["custody_sha256"] + ".json"
+    path = root / "live-lifecycle-v1" / "position-locators" / filename
+    original = path.read_bytes()
+    assert custody.read_live_position_locator_v1(root, **binding) == attempt_id
+    custody.publish_live_position_locator_v1(root, **binding, attempt_id=attempt_id)
+
+    with pytest.raises(custody.LiveLifecycleCustodyError):
+        custody.publish_live_position_locator_v1(root, **binding, attempt_id="e" * 32)
+    for field in ("reservation_id", "intent_sha256"):
+        changed = {**binding, field: "f" * 64}
+        with pytest.raises(custody.LiveLifecycleCustodyError):
+            custody.read_live_position_locator_v1(root, **changed)
+        with pytest.raises(custody.LiveLifecycleCustodyError):
+            custody.publish_live_position_locator_v1(
+                root, **changed, attempt_id=attempt_id
+            )
+
+    missing = {**binding, "custody_sha256": "f" * 64}
+    assert custody.read_live_position_locator_v1(root, **missing) is None
+    assert path.read_bytes() == original
+    assert custody.read_live_position_locator_v1(root, **binding) == attempt_id
+
+
+def test_legacy_position_attempt_requires_exact_unique_custody_digest(tmp_path):
+    root = _private_root_path(tmp_path)
+    attempt_id = "a" * 32
+    raw = canonical({"declared_synthetic_data": "current"})
+    other = canonical({"declared_synthetic_data": "other"})
+
+    def retained_attempt(name, document):
+        with custody._root_context(root) as directory:
+            custody.mkdir_private_evidence_child_v2(directory, name)
+            with directory.child(name) as attempt:
+                account_custody._publish(attempt, "custody.json", document)
+
+    retained_attempt("b" * 32, other)
+    with pytest.raises(custody.LiveLifecycleCustodyError):
+        custody.find_retained_live_current_attempt_v1(root, custody_sha256=sha(raw))
+
+    retained_attempt(attempt_id, raw)
+    assert (
+        custody.find_retained_live_current_attempt_v1(root, custody_sha256=sha(raw))
+        == attempt_id
+    )
+
+    retained_attempt("c" * 32, raw)
+    with pytest.raises(custody.LiveLifecycleCustodyError):
+        custody.find_retained_live_current_attempt_v1(root, custody_sha256=sha(raw))
+    assert (root / attempt_id / "custody.json").read_bytes() == raw
 
 
 def test_late_journal_readback_rejection_preserves_accepted_file(tmp_path, monkeypatch):

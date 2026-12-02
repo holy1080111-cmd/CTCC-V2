@@ -195,6 +195,8 @@ def _require_lifecycle_source_modules_v1():
         postfill_economics_v1,
         postsubmit_capture_v1,
         reconciliation_facts_v1,
+        recovery_fill_continuity_v1,
+        recovery_position_continuity_v1,
     )
     from app.trade_qualification.native_continuation_guard_v1 import _source_code
 
@@ -207,6 +209,8 @@ def _require_lifecycle_source_modules_v1():
         postfill_economics_v1,
         postsubmit_capture_v1,
         reconciliation_facts_v1,
+        recovery_fill_continuity_v1,
+        recovery_position_continuity_v1,
     ):
         path = root / (module.__name__.rsplit(".", 1)[1] + ".py")
         _need(Path(module.__file__).resolve() == path)
@@ -286,6 +290,7 @@ def _verify_source_for_signing_v1(owner, *, key_owner):
         )
         from app.okx_live import controlled_close_recovery_v1 as controlled
         from app.okx_live import original_oco_recovery_v1 as original_oco
+        from app.okx_live import recovery_position_continuity_v1 as continuity
         from app.okx_live.lifecycle_custody_v1 import read_live_lifecycle_blob_v1
         from app.okx_live.postfill_economics_v1 import (
             assess_fixed_live_fill_economics_v1,
@@ -312,8 +317,13 @@ def _verify_source_for_signing_v1(owner, *, key_owner):
         lease = state["lease"]
         lease.verify_current()
         now = _stamp()
-        validate_stamps((capture.validated_at.model_dump(), now.model_dump()))
-        _need(now.monotonic_ns - capture.validated_at.monotonic_ns <= 5_000_000_000)
+        measured = (
+            continuity.live_position_confirmation_at_v1(state)
+            if recovery and "position_continuity_sha256" in state
+            else capture.validated_at
+        )
+        validate_stamps((measured.model_dump(), now.model_dump()))
+        _need(now.monotonic_ns - measured.monotonic_ns <= 5_000_000_000)
         retained = []
         for _, digest, _, _, _ in state["raw_captures"]:
             retained.append(
@@ -370,6 +380,10 @@ def _verify_source_for_signing_v1(owner, *, key_owner):
                 state["intent"], **_capture_arguments(state, capture)
             )
         )
+        if recovery and continuity.requires_position_continuity_v1(observed):
+            observed = continuity.replay_live_position_continuity_v1(
+                state, capture, observed, retained=retained
+            )
         _need(observed == state["assessed_facts"])
         handoff = state["handoff"]
         economics = (
@@ -384,6 +398,8 @@ def _verify_source_for_signing_v1(owner, *, key_owner):
             else None
         )
         _need(economics == state["assessed_economics"])
+        if not recovery and state["outcome"] == "PROTECTED_HOLD":
+            continuity.verify_initial_position_locator_v1(state, capture, observed)
     rebuilt = _proof_document(
         state,
         capture=capture,
@@ -592,19 +608,23 @@ def _proof_document(state, *, capture, facts, economics, failure_code=None):
     from app.domain.native_live_lifecycle_schema_v1 import SCHEMA
     from app.domain.source_primitives import utc_from_ns
     from app.exchange.okx.live_account_config_observation_v1 import _stamp
+    from app.okx_live import recovery_position_continuity_v1 as continuity
     from app.okx_live.lifecycle_key_v1 import lifecycle_key_metadata_v1
 
     intent = state["intent"]
     _, intent_json, intent_digest = exact_live_intent_document_v1(intent)
     previous = state["journal"]
     metadata = lifecycle_key_metadata_v1(state["key_owner"])
+    recovery = state.get("recovery_history") is not None
+    continuity_digest = state.get("position_continuity_sha256")
     protected = (
-        facts is not None
+        failure_code is None
+        and facts is not None
         and facts.outcome == "FULL_FILL_PROTECTED"
         and (
-            state.get("recovery_history") is not None
-            or economics is not None
-            and economics["passed"] is True
+            continuity_digest is not None
+            if recovery
+            else economics is not None and economics["passed"] is True
         )
     )
     zero = facts is not None and facts.outcome == "ZERO_FILL_FLAT"
@@ -612,6 +632,7 @@ def _proof_document(state, *, capture, facts, economics, failure_code=None):
         facts is not None
         and facts.outcome == "RECONCILED_FLAT"
         and facts.exit_kind in ("original_oco", "controlled_micro_close")
+        and (facts.exit_kind != "original_oco" or continuity_digest is not None)
         and facts.exit_lineage_verified is True
     )
     flat = zero or terminal
@@ -626,7 +647,11 @@ def _proof_document(state, *, capture, facts, economics, failure_code=None):
     )
     if "proof_observed" not in state:
         state["proof_observed"] = (
-            capture.validated_at if capture is not None else _stamp()
+            continuity.live_position_confirmation_at_v1(state)
+            if continuity_digest is not None and (protected or terminal)
+            else capture.validated_at
+            if capture is not None
+            else _stamp()
         )
     observed = state["proof_observed"]
     proof = {
@@ -698,6 +723,10 @@ def _proof_document(state, *, capture, facts, economics, failure_code=None):
         "failure_code": failure_code,
         "source_fact_codes": list(facts.codes) if facts else None,
     }
+    if protected:
+        proof["entry_fills_sha256"] = continuity.entry_fill_digest_v1(capture)
+    if continuity_digest is not None and (protected or terminal):
+        proof["position_continuity_sha256"] = continuity_digest
     if terminal:
         proof.update(
             exit_kind=facts.exit_kind,
@@ -764,6 +793,7 @@ async def reconcile_owned_live_postsubmit_v1(qualified_owner, physical_handle):
     from app.exchange.okx.live_account_config_observation_v1 import _stamp
     from app.okx_live import owned_qualification_v1 as qualification
     from app.okx_live import reconciliation_facts_v1 as fact_source
+    from app.okx_live import recovery_position_continuity_v1 as continuity
     from app.okx_live.lifecycle_custody_v1 import publish_live_lifecycle_blob_v1
     from app.okx_live.postfill_economics_v1 import assess_fixed_live_fill_economics_v1
 
@@ -846,6 +876,8 @@ async def reconcile_owned_live_postsubmit_v1(qualified_owner, physical_handle):
                 policy_json=handoff.policy_json,
                 recheck_math_json=handoff.recheck_math_json,
             )
+            if economics["passed"] is True:
+                continuity.publish_initial_position_locator_v1(state, capture, assessed)
     except asyncio.CancelledError:
         await repository.inhibit_for_recovery_v1(key_owner)
         raise

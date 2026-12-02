@@ -105,6 +105,38 @@ class LiveCurrentAccountReadbackV1:
     usdt_available_equity: LiveUsdtAvailableEquityObservationV1 | None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class LiveCurrentPositionV1:
+    """One exact retained position row; no inference about later continuity."""
+
+    pos_id: int
+    instrument_id: str
+    position_side: str
+    margin_mode: str
+    quantity: Decimal
+    available_quantity: Decimal | None
+    average_price: Decimal | None
+    mark_price: Decimal | None
+    leverage: Decimal | None
+    created_ms: int | None
+    updated_ms: int | None
+    canonical_row: bytes
+    row_sha256: str
+    raw_body_sha256: str
+    page_metadata_sha256: str
+    body_completed: ClockStamp
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class LiveCurrentPositionsReadbackV1:
+    receipt: dict
+    account_uid: str
+    main_uid: str
+    origin: str
+    lease_binding_id: str
+    positions: tuple[LiveCurrentPositionV1, ...]
+
+
 def _deny(code: str) -> None:
     raise LiveCurrentAccountChainError(code) from None
 
@@ -174,6 +206,85 @@ def _usdt_available_equity(
         raw_body_sha256=page.raw_sha256,
         page_metadata_sha256=page_metadata_sha256,
     )
+
+
+def _retained_positions(
+    page: LiveAccountRawPageV1, page_metadata_sha256: str
+) -> tuple[LiveCurrentPositionV1, ...]:
+    if page.selector.stream != "positions":
+        _deny("live_current_account_position_source_invalid")
+    body_completed = page.stamps[3]
+    result = []
+    for row in _rows(page.raw_body):
+        pos_id = row.get("posId")
+        instrument = row.get("instId")
+        side = row.get("posSide")
+        mode = row.get("mgnMode")
+        if (
+            type(pos_id) is not str
+            or _ID.fullmatch(pos_id) is None
+            or type(instrument) is not str
+            or not 1 <= len(instrument) <= 80
+            or instrument.strip() != instrument
+            or side not in ("net", "long", "short")
+            or mode not in ("cross", "isolated")
+        ):
+            _deny("live_current_account_position_identity_invalid")
+        quantity = _decimal(row.get("pos"))
+        optional = {}
+        for field in ("availPos", "avgPx", "markPx", "lever"):
+            raw = row.get(field)
+            optional[field] = None if raw in (None, "") else _decimal(raw)
+        if quantity != 0 and (
+            optional["avgPx"] is None
+            or optional["avgPx"] <= 0
+            or optional["markPx"] is None
+            or optional["markPx"] <= 0
+            or optional["lever"] is None
+            or optional["lever"] <= 0
+        ):
+            _deny("live_current_account_position_price_invalid")
+        times = {}
+        for field in ("cTime", "uTime"):
+            raw = row.get(field)
+            if raw in (None, ""):
+                times[field] = None
+            elif (
+                type(raw) is not str
+                or _EXCHANGE_MILLISECONDS.fullmatch(raw) is None
+                or int(raw) * 1_000_000 > body_completed.utc_ns
+            ):
+                _deny("live_current_account_position_time_invalid")
+            else:
+                times[field] = int(raw)
+        if (
+            times["cTime"] is not None
+            and times["uTime"] is not None
+            and times["cTime"] > times["uTime"]
+        ):
+            _deny("live_current_account_position_time_invalid")
+        exact_row = canonical(row)
+        result.append(
+            LiveCurrentPositionV1(
+                pos_id=int(pos_id),
+                instrument_id=instrument,
+                position_side=side,
+                margin_mode=mode,
+                quantity=quantity,
+                available_quantity=optional["availPos"],
+                average_price=optional["avgPx"],
+                mark_price=optional["markPx"],
+                leverage=optional["lever"],
+                created_ms=times["cTime"],
+                updated_ms=times["uTime"],
+                canonical_row=exact_row,
+                row_sha256=sha(exact_row),
+                raw_body_sha256=page.raw_sha256,
+                page_metadata_sha256=page_metadata_sha256,
+                body_completed=body_completed,
+            )
+        )
+    return tuple(result)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -591,6 +702,33 @@ def read_live_current_account_with_balance_v1(
     private_root: Path, *, attempt_id: str, expected_custody_sha256: str
 ) -> LiveCurrentAccountReadbackV1:
     """Replay the pinned chain and project the exact retained USDT balance."""
+    return _read_verified_current_account_v1(
+        private_root,
+        attempt_id=attempt_id,
+        expected_custody_sha256=expected_custody_sha256,
+        include_positions=False,
+    )
+
+
+def read_live_current_positions_v1(
+    private_root: Path, *, attempt_id: str, expected_custody_sha256: str
+) -> LiveCurrentPositionsReadbackV1:
+    """Return typed positions from the same complete, digest-pinned private replay."""
+    return _read_verified_current_account_v1(
+        private_root,
+        attempt_id=attempt_id,
+        expected_custody_sha256=expected_custody_sha256,
+        include_positions=True,
+    )
+
+
+def _read_verified_current_account_v1(
+    private_root: Path,
+    *,
+    attempt_id: str,
+    expected_custody_sha256: str,
+    include_positions: bool,
+) -> LiveCurrentAccountReadbackV1 | LiveCurrentPositionsReadbackV1:
     _check_name(attempt_id)
     if (
         type(expected_custody_sha256) is not str
@@ -634,6 +772,7 @@ def read_live_current_account_with_balance_v1(
         coverage = _CurrentCoverage(before, instruments)
         previous = sha(plan)
         balance_page = None
+        positions_page = None
         with _attempt_at(private_root, attempt_id, identities) as attempt:
             for index in range(count):
                 selector = coverage.selector()
@@ -645,6 +784,8 @@ def read_live_current_account_with_balance_v1(
                 coverage.accept(page)
                 if selector.stream == "balance":
                     balance_page = page, previous
+                if include_positions and selector.stream == "positions":
+                    positions_page = page, previous
             coverage.finish(after, capture_completed)
             if (
                 set(attempt.names()) != expected
@@ -666,8 +807,20 @@ def read_live_current_account_with_balance_v1(
         del receipt["directory_identities"]
         if balance_page is None:
             _deny("live_current_account_balance_page_missing")
+        verified_receipt = {**receipt, "custody_sha256": expected_custody_sha256}
+        if include_positions:
+            if positions_page is None:
+                _deny("live_current_account_position_page_missing")
+            return LiveCurrentPositionsReadbackV1(
+                receipt=verified_receipt,
+                account_uid=coverage.config.uid,
+                main_uid=coverage.config.main_uid,
+                origin=before.origin,
+                lease_binding_id=before.lease_binding_id,
+                positions=_retained_positions(*positions_page),
+            )
         return LiveCurrentAccountReadbackV1(
-            receipt={**receipt, "custody_sha256": expected_custody_sha256},
+            receipt=verified_receipt,
             usdt_available_equity=_usdt_available_equity(*balance_page),
         )
     except LiveCurrentAccountChainError:

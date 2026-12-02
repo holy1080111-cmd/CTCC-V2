@@ -524,6 +524,10 @@ def test_terminal_projection_preserves_original_oco_without_invented_own_close(
         "submission_sha256": "f" * 64,
         "raw_captures": [],
         "recovery_history": args["history"],
+        # This projection test declares a prior successful DATA-only readback.
+        # Real continuity and independent custody replay are tested separately.
+        "position_continuity_sha256": "9" * 64,
+        "position_final_readback": (None, None, None, capture.validated_at),
         "credential_continuity": "fresh_recovery_lease_uid_reverified",
     }
     document = decode(
@@ -554,4 +558,5 @@ def test_terminal_projection_preserves_original_oco_without_invented_own_close(
         for name in ("position_count", "pending_order_count", "pending_algo_count")
     )
     assert not any("close_intent" in name or "own_close" in name for name in document)
+    assert document["position_continuity_sha256"] == "9" * 64
     assert document["execution_authority"] is False
