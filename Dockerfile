@@ -1,3 +1,5 @@
+FROM node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS node_runtime
+
 FROM python:3.12-slim@sha256:2f17fc044b579bab302c2e8054d3a686e2cb9a83de48e70534b94cd8ebbe06a9
 
 ARG CTCC_SOURCE_COMMIT=unverified
@@ -23,6 +25,11 @@ RUN addgroup --system ctcc \
     && adduser --system --ingroup ctcc ctcc \
     && install -d -m 0750 -o ctcc -g ctcc /run/ctcc-analysis \
     && install -m 0640 -o ctcc -g ctcc /dev/null /run/ctcc-analysis/.volume
+
+# Run the dashboard's JavaScript regression inside the sealed validation image.
+COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node_runtime /usr/local/LICENSE /usr/local/share/doc/ctcc-node/LICENSE
+RUN test "$(node --version)" = "v24.23.0"
 
 COPY pyproject.toml ./
 COPY .github ./.github
