@@ -519,6 +519,7 @@ async def _renew_protected_source(state):
     from app.exchange.okx.live_account_config_observation_v1 import _stamp
     from app.okx_live import owned_lifecycle_v1 as lifecycle
     from app.okx_live import reconciliation_facts_v1 as facts
+    from app.okx_live import recovery_position_continuity_v1 as continuity
     from app.okx_live.lifecycle_custody_v1 import publish_live_lifecycle_blob_v1
     from app.okx_live.postfill_economics_v1 import assess_fixed_live_fill_economics_v1
 
@@ -569,6 +570,10 @@ async def _renew_protected_source(state):
         recheck_math_json=current["handoff"].recheck_math_json,
     )
     _need(economics["passed"] is True)
+    continuity.verify_renewed_position_continuity_v1(
+        original, current, capture, assessed
+    )
+    continuity.publish_initial_position_locator_v1(current, capture, assessed)
     raw = lifecycle._proof_document(
         current, capture=capture, facts=assessed, economics=economics
     )
@@ -612,6 +617,7 @@ def _close_submission_history_v1(original, journal):
 
 def _verify_owned_close_history_v1(owner, *, key):
     from app.okx_live import owned_lifecycle_v1 as lifecycle
+    from app.okx_live import recovery_position_continuity_v1 as continuity
 
     _need(key is lifecycle._SOURCE_LEASE_KEY_V1)
     child = lifecycle._record(owner)
@@ -625,6 +631,10 @@ def _verify_owned_close_history_v1(owner, *, key):
         child["controlled_close_history"]
         == _close_submission_history_v1(original, child["journal"])
     )
+    if child["outcome"] == "PROTECTED_HOLD":
+        continuity.verify_renewed_position_continuity_v1(
+            original, child, child["capture"], child["assessed_facts"]
+        )
     _clock(state)
 
 

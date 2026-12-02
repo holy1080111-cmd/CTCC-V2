@@ -160,6 +160,21 @@ async def _append(lab, raw, signature):
         )
 
 
+async def _append_with_actor(lab, raw, signature):
+    """Retain the synthetic proof's real committing backend and transaction."""
+    async with lab[3]() as session, session.begin():
+        actor = (
+            await session.execute(
+                text("SELECT pg_backend_pid(),pg_current_xact_id()::text")
+            )
+        ).one()
+        digest = await session.scalar(
+            text("SELECT public.native_live_lifecycle_append_v1(:raw,:signature)"),
+            {"raw": raw.decode("ascii"), "signature": signature},
+        )
+    return digest, actor[0], actor[1]
+
+
 async def test_actual58_lifecycle_closed_reconciler_profile_hides_key_and_forbids_entry_writes(
     lifecycle_lab,
 ):
@@ -369,6 +384,8 @@ async def test_actual58_original_oco_terminal_source_drives_signed_resolution_or
 
     lab = lifecycle_lab
     rid, _, _ = exact_live_intent_document_v1(lab[2])
+    synthetic_entry_digest = sha(b"synthetic_original_entry_fills_only")
+    synthetic_continuity_digest = sha(b"synthetic_original_oco_continuity_only")
     _, protected, protected_signature = _proof(
         lab,
         outcome="PROTECTED_HOLD",
@@ -377,6 +394,7 @@ async def test_actual58_original_oco_terminal_source_drives_signed_resolution_or
         protection_verified=True,
         full_account_verified=True,
         fills_complete=True,
+        entry_fills_sha256=synthetic_entry_digest,
         fixture_purpose="synthetic_original_protected_id_sql_binding_only",
     )
     assert await _append(lab, protected, protected_signature) == sha(protected)
@@ -393,6 +411,29 @@ async def test_actual58_original_oco_terminal_source_drives_signed_resolution_or
     assert hmac.compare_digest(
         hmac.digest(lab[6], spec.DOMAIN + protected, hashlib.sha256).hex(), retained[1]
     )
+    if source_case in ("complete", "missing_terminal"):
+        mutated_protected = decode(protected, maximum=65536)
+        mutated_protected["entry_fills_sha256"] = "0" * 64
+        with pytest.raises(DBAPIError):
+            await _append(lab, canonical(mutated_protected), protected_signature)
+        async with lab[0].connect() as connection:
+            assert (
+                await connection.execute(
+                    text(
+                        "SELECT state,resolution_sha256 FROM public.native_live_reservations_v1 WHERE reservation_id=:rid"
+                    ),
+                    {"rid": rid},
+                )
+            ).one() == ("reserved", None)
+            assert (
+                await connection.scalar(
+                    text(
+                        "SELECT count(*) FROM public.native_live_lifecycle_proofs_v1 WHERE reservation_id=:rid"
+                    ),
+                    {"rid": rid},
+                )
+                == 1
+            )
     expected_entry, expected_algo = oco.expected_original_bindings_v1(
         SimpleNamespace(proofs=(protected,))
     )
@@ -444,6 +485,9 @@ async def test_actual58_original_oco_terminal_source_drives_signed_resolution_or
     expected = "RECONCILED_FLAT" if source_case == "complete" else "UNCERTAIN"
     assert assessed.outcome == expected
     complete = expected == "RECONCILED_FLAT"
+    terminal_fields = (
+        {"position_continuity_sha256": synthetic_continuity_digest} if complete else {}
+    )
     _, raw, signature = _proof(
         lab,
         outcome=expected,
@@ -472,8 +516,67 @@ async def test_actual58_original_oco_terminal_source_drives_signed_resolution_or
         submission_started=None,
         submission_attempted=complete,
         fixture_purpose="synthetic_live_raw_and_hmac_sql_only",
+        **terminal_fields,
     )
-    assert await _append(lab, raw, signature) == sha(raw)
+    if source_case in ("complete", "missing_terminal"):
+        mutated = decode(raw, maximum=65536)
+        mutated["position_continuity_sha256"] = "0" * 64
+        with pytest.raises(DBAPIError):
+            await _append(lab, canonical(mutated), signature)
+        async with lab[0].connect() as connection:
+            assert (
+                await connection.execute(
+                    text(
+                        "SELECT state,resolution_sha256 FROM public.native_live_reservations_v1 WHERE reservation_id=:rid"
+                    ),
+                    {"rid": rid},
+                )
+            ).one() == ("reserved", None)
+            assert (
+                await connection.execute(
+                    text(
+                        "SELECT armed,emergency_stop,arm_id,arm_expires_at FROM public.native_live_controls_v1"
+                    )
+                )
+            ).one() == (False, True, None, None)
+    digest, writer_pid, writer_xid = await _append_with_actor(lab, raw, signature)
+    assert digest == sha(raw)
+    if source_case in ("complete", "missing_terminal"):
+        repository = subject.NativeLiveLifecycleRepositoryV1(lab[3], lab[4])
+        monkeypatch.setattr(repository, "_key", lambda owner: dict(lab[5]))
+        original_profile = subject._profile
+        read_actors = []
+
+        async def trace_profile(session, pins):
+            await original_profile(session, pins)
+            actor = (
+                await session.execute(
+                    text("SELECT pg_backend_pid(),pg_current_xact_id()::text")
+                )
+            ).one()
+            read_actors.append((actor[0], actor[1]))
+
+        with monkeypatch.context() as observed:
+            observed.setattr(subject, "_profile", trace_profile)
+            journal = await repository.read_journal_v1(object(), rid)
+        assert journal.proofs == (protected, raw)
+        assert journal.reservation_state == ("reconciled" if complete else "reserved")
+        assert (
+            decode(journal.proofs[0], maximum=65536)["entry_fills_sha256"]
+            == synthetic_entry_digest
+        )
+        if complete:
+            assert (
+                decode(journal.proofs[1], maximum=65536)["position_continuity_sha256"]
+                == synthetic_continuity_digest
+            )
+        else:
+            assert "position_continuity_sha256" not in decode(
+                journal.proofs[1], maximum=65536
+            )
+        assert len(read_actors) == 1
+        assert read_actors[0][0] != writer_pid
+        assert read_actors[0][1] != writer_xid
     async with lab[0].connect() as connection:
         state = (
             await connection.execute(

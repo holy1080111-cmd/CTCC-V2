@@ -84,6 +84,7 @@ def _open_position(snapshot, intent):
 
 
 def _initial_position(state, assessment, *, fill_digest=None):
+    first_proof = None
     for raw in state["journal"].proofs:
         proof = decode(raw, maximum=65536)
         if proof.get("outcome") != "PROTECTED_HOLD":
@@ -98,31 +99,37 @@ def _initial_position(state, assessment, *, fill_digest=None):
             and proof.get("fills_complete") is True
         )
         if "entry_fills_sha256" in proof:
-            _need(proof["entry_fills_sha256"] == fill_digest)
-        custody = proof["current_custody_sha256"]
-        attempt = read_live_position_locator_v1(
-            state["evidence_root"],
-            reservation_id=assessment.reservation_id,
-            intent_sha256=assessment.intent_sha256,
-            custody_sha256=custody,
-        )
-        if attempt is None:
-            attempt = find_retained_live_current_attempt_v1(
-                state["source_root"], custody_sha256=custody
+            _need(
+                fill_digest is not None and proof["entry_fills_sha256"] == fill_digest
             )
-        retained = read_live_current_positions_v1(
-            state["source_root"], attempt_id=attempt, expected_custody_sha256=custody
+        if first_proof is None:
+            first_proof = proof, sha(raw)
+    if first_proof is None:
+        return None, None, None
+    proof, proof_digest = first_proof
+    custody = proof["current_custody_sha256"]
+    attempt = read_live_position_locator_v1(
+        state["evidence_root"],
+        reservation_id=assessment.reservation_id,
+        intent_sha256=assessment.intent_sha256,
+        custody_sha256=custody,
+    )
+    if attempt is None:
+        attempt = find_retained_live_current_attempt_v1(
+            state["source_root"], custody_sha256=custody
         )
-        _check_account(state, retained)
-        completed = ClockStamp.model_validate(retained.receipt["capture_completed"])
-        _need(
-            retained.lease_binding_id != state["lease"].binding_id
-            and completed.utc_ns < state["capture_barrier"].utc_ns
-        )
-        original = _open_position(retained, state["intent"])
-        _need(original.average_price == assessment.average_price)
-        return original, custody, sha(raw)
-    return None, None, None
+    retained = read_live_current_positions_v1(
+        state["source_root"], attempt_id=attempt, expected_custody_sha256=custody
+    )
+    _check_account(state, retained)
+    completed = ClockStamp.model_validate(retained.receipt["capture_completed"])
+    _need(
+        retained.lease_binding_id != state["lease"].binding_id
+        and completed.utc_ns < state["capture_barrier"].utc_ns
+    )
+    original = _open_position(retained, state["intent"])
+    _need(original.average_price == assessment.average_price)
+    return original, custody, proof_digest
 
 
 def _current_position(state, capture):
@@ -171,6 +178,37 @@ def verify_initial_position_locator_v1(state, capture, assessment):
             state["evidence_root"], **_locator_fields(capture, assessment)
         )
         == state["capture_id"]
+    )
+
+
+def verify_renewed_position_continuity_v1(
+    original_state, renewed_state, renewed_capture, renewed_assessment
+):
+    """Bind the same-task close preflight to the already signed protected entry."""
+    original_capture = original_state["capture"]
+    original_assessment = original_state["assessed_facts"]
+    _need(
+        original_state["proof_json"] in renewed_state["journal"].proofs
+        and original_assessment.outcome
+        == renewed_assessment.outcome
+        == "FULL_FILL_PROTECTED"
+        and original_assessment.reservation_id == renewed_assessment.reservation_id
+        and original_assessment.intent_sha256 == renewed_assessment.intent_sha256
+        and original_assessment.order_id == renewed_assessment.order_id
+        and original_assessment.protection_algo_id
+        == renewed_assessment.protection_algo_id
+        and entry_fill_digest_v1(original_capture)
+        == entry_fill_digest_v1(renewed_capture)
+    )
+    original = _check_entry_position(
+        original_state, original_capture, original_assessment
+    )
+    renewed = _check_entry_position(renewed_state, renewed_capture, renewed_assessment)
+    _need(
+        renewed.pos_id == original.pos_id
+        and renewed.created_ms == original.created_ms
+        and renewed.updated_ms == original.updated_ms
+        and renewed.average_price == original.average_price
     )
 
 
@@ -286,6 +324,7 @@ def _check_entry_position(state, capture, assessment):
         position.average_price == assessment.average_price
         and position.updated_ms >= _entry_fill_latest_ms(capture)
     )
+    return position
 
 
 def _untriggered(rows):

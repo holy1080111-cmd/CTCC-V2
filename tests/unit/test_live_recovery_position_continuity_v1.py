@@ -251,6 +251,99 @@ def test_legacy_hold_reopens_only_exact_proof_digest_and_unique_locator(monkeypa
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("conflicting", (False, True), ids=("match", "conflict"))
+def test_legacy_position_still_requires_all_later_signed_entry_fill_digests(
+    monkeypatch, conflicting
+):
+    capture = _capture()
+    actual = subject.entry_fill_digest_v1(capture)
+    original = _position(updated=40, body=45)
+    current = _position()
+    oldest = _proof()
+    state, archive = _state(
+        proofs=(
+            oldest,
+            _proof(entry_fills_sha256=actual, current_custody_sha256="6" * 64),
+            _proof(
+                entry_fills_sha256="0" * 64 if conflicting else actual,
+                current_custody_sha256="7" * 64,
+            ),
+        ),
+        old=_snapshot(original, old=True),
+        current=_snapshot(current),
+    )
+    calls = _bind_readback(monkeypatch, archive)
+    monkeypatch.setattr(subject, "read_live_position_locator_v1", lambda *a, **k: _OLD)
+
+    if conflicting:
+        with pytest.raises(
+            ValueError, match="native_live_position_continuity_unavailable"
+        ):
+            subject._positions(state, capture, _Assessment(), raw.stamp(100))
+        assert not any(attempt == _CURRENT for _, attempt, _ in calls)
+    else:
+        assert subject._positions(state, capture, _Assessment(), raw.stamp(100)) == (
+            original,
+            current,
+            _OLD_CUSTODY,
+            sha(oldest),
+        )
+        assert [attempt for _, attempt, _ in calls] == [_OLD, _CURRENT]
+
+
+@pytest.mark.parametrize("change", (None, "position", "updated", "fill", "journal"))
+def test_same_task_close_renewal_requires_original_position_and_entry_fills(
+    monkeypatch, change
+):
+    original_capture, renewed_capture = _capture(), _capture()
+    proof = _proof(entry_fills_sha256=subject.entry_fill_digest_v1(original_capture))
+    original_state, _ = _state(proofs=(proof,))
+    assessment = _Assessment()
+    original_state.update(
+        capture=original_capture, assessed_facts=assessment, proof_json=proof
+    )
+    renewed_state = {**original_state, "capture_id": "8" * 32}
+    if change == "journal":
+        renewed_state["journal"] = SimpleNamespace(proofs=())
+    original_position = _position(updated=40, body=45)
+    renewed_position = _position(
+        pos_id=18 if change == "position" else 17,
+        updated=41 if change == "updated" else 40,
+    )
+    if change == "fill":
+        renewed_capture.fills = (
+            SimpleNamespace(
+                raw_body=canonical(
+                    {"code": "0", "data": [_fill("801", "303", "123", 25)]}
+                ),
+            ),
+        )
+    checked = []
+
+    def read_position(state, capture, facts):
+        assert facts == assessment
+        checked.append(capture)
+        if state is original_state:
+            assert capture is original_capture
+            return original_position
+        assert state is renewed_state and capture is renewed_capture
+        return renewed_position
+
+    monkeypatch.setattr(subject, "_check_entry_position", read_position)
+    if change is None:
+        subject.verify_renewed_position_continuity_v1(
+            original_state, renewed_state, renewed_capture, assessment
+        )
+        assert checked == [original_capture, renewed_capture]
+    else:
+        with pytest.raises(
+            ValueError, match="native_live_position_continuity_unavailable"
+        ):
+            subject.verify_renewed_position_continuity_v1(
+                original_state, renewed_state, renewed_capture, assessment
+            )
+
+
 @pytest.mark.parametrize(
     "changed",
     (
