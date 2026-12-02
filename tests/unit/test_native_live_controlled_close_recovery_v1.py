@@ -876,6 +876,115 @@ def test_signer_independently_reopens_exact_archive_inventory(monkeypatch, mutat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("changed_source", (False, True), ids=("accepted", "refused"))
+async def test_controlled_close_renewal_orders_continuity_locator_and_signed_proof(
+    monkeypatch, changed_source
+):
+    from unittest.mock import AsyncMock, Mock, call
+
+    from app.exchange.okx import live_account_config_observation_v1 as clock
+    from app.okx_live import lifecycle_custody_v1 as custody
+    from app.okx_live import owned_close_v1 as close
+    from app.okx_live import owned_lifecycle_v1 as lifecycle
+    from app.okx_live import postfill_economics_v1 as economics
+    from app.okx_live import reconciliation_facts_v1 as facts
+    from app.okx_live import recovery_position_continuity_v1 as continuity
+
+    events = Mock()
+    capture, child, evidence_root = object(), object(), object()
+    accepted_raw = canonical({"source": "synthetic_wiring_only"})
+    assessment = SimpleNamespace(outcome="FULL_FILL_PROTECTED")
+    check_economics = {"passed": True}
+    journal = SimpleNamespace(
+        reservation_state="reserved",
+        intent_recorded_at=utc_from_ns(raw.stamp(3).utc_ns),
+    )
+    read_journal = AsyncMock(return_value=journal)
+    accepted = SimpleNamespace(proofs=(accepted_raw,))
+    append = AsyncMock(return_value=accepted)
+    events.attach_mock(append, "append")
+    events.proof.return_value = accepted_raw
+    events.publish.return_value = "synthetic-proof-reference"
+    if changed_source:
+        events.continuity.side_effect = ValueError("synthetic_changed_live_source")
+
+    original = {
+        "runtime_owner": object(),
+        "key_owner": object(),
+        "repository": SimpleNamespace(
+            read_journal_v1=read_journal, append_owned_proof_v1=append
+        ),
+        "source_owner": object(),
+        "intent": raw.intent(),
+        "handoff": SimpleNamespace(policy_json=b"{}", recheck_math_json=b"{}"),
+        "evidence_root": evidence_root,
+        "report_id": "synthetic",
+        "submission_sha256": "1" * 64,
+        "submission_attempted": True,
+        "submission_started": raw.stamp(4),
+    }
+    current = {
+        **original,
+        "lease": object(),
+        "client": object(),
+        "source_root": object(),
+    }
+    state = {
+        "self": object(),
+        "key_owner": original["key_owner"],
+        "consent": SimpleNamespace(reservation_id="2" * 64),
+        "evidence_root": evidence_root,
+    }
+
+    monkeypatch.setattr(close, "_original", Mock(return_value=original))
+    monkeypatch.setattr(clock, "_stamp", Mock(return_value=raw.stamp(100)))
+    monkeypatch.setattr(lifecycle, "_new_owner", Mock(return_value=child))
+    monkeypatch.setattr(lifecycle, "_record", Mock(return_value=current))
+    monkeypatch.setattr(
+        lifecycle, "_capture_owned_live_postsubmit_v1", AsyncMock(return_value=capture)
+    )
+    monkeypatch.setattr(lifecycle, "_capture_arguments", Mock(return_value={}))
+    monkeypatch.setattr(
+        facts, "assess_live_postsubmit_facts_v1", Mock(return_value=assessment)
+    )
+    monkeypatch.setattr(
+        economics,
+        "assess_fixed_live_fill_economics_v1",
+        Mock(return_value=check_economics),
+    )
+    monkeypatch.setattr(
+        continuity, "verify_renewed_position_continuity_v1", events.continuity
+    )
+    monkeypatch.setattr(
+        continuity, "publish_initial_position_locator_v1", events.locator
+    )
+    monkeypatch.setattr(lifecycle, "_proof_document", events.proof)
+    monkeypatch.setattr(custody, "publish_live_lifecycle_blob_v1", events.publish)
+
+    ordered = [call.continuity(original, current, capture, assessment)]
+    if changed_source:
+        with pytest.raises(ValueError, match="synthetic_changed_live_source"):
+            await close._renew_protected_source(state)
+        assert "proof_json" not in current and "protected_journal" not in state
+    else:
+        assert await close._renew_protected_source(state) is current
+        assert state["protected_journal"] is accepted
+        assert current["phase"] == "source_verified"
+        ordered += [
+            call.locator(current, capture, assessment),
+            call.proof(
+                current, capture=capture, facts=assessment, economics=check_economics
+            ),
+            call.publish(evidence_root, accepted_raw, domain="proofs"),
+            call.append(child),
+        ]
+    read_journal.assert_awaited_once_with(
+        state["key_owner"], state["consent"].reservation_id
+    )
+    assert events.mock_calls == ordered
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("which", ["parent", "claim"])
 @pytest.mark.parametrize("count", [0, 1, 2])
 async def test_optional_restricted_query_distinguishes_absence_from_conflict_and_full_replay(

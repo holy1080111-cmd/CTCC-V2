@@ -543,7 +543,15 @@ async def test_actual58_original_oco_terminal_source_drives_signed_resolution_or
     assert digest == sha(raw)
     if source_case in ("complete", "missing_terminal"):
         repository = subject.NativeLiveLifecycleRepositoryV1(lab[3], lab[4])
-        monkeypatch.setattr(repository, "_key", lambda owner: dict(lab[5]))
+        key_owner = object()
+
+        def synthetic_key_record(held):
+            assert held is key_owner
+            return {
+                "state": {"reconciler_factory": lab[3], "reconciler_pins": lab[4]},
+                "document": {**lab[5], "key_hex": lab[6].hex()},
+            }
+
         original_profile = subject._profile
         read_actors = []
 
@@ -557,8 +565,9 @@ async def test_actual58_original_oco_terminal_source_drives_signed_resolution_or
             read_actors.append((actor[0], actor[1]))
 
         with monkeypatch.context() as observed:
+            observed.setattr(keys, "_record", synthetic_key_record)
             observed.setattr(subject, "_profile", trace_profile)
-            journal = await repository.read_journal_v1(object(), rid)
+            journal = await repository.read_journal_v1(key_owner, rid)
         assert journal.proofs == (protected, raw)
         assert journal.reservation_state == ("reconciled" if complete else "reserved")
         assert (
