@@ -329,17 +329,17 @@ FUNCTION_PINS = (
     (
         "app/main.py",
         "_local_analysis_router",
-        "c7cc4750fb32bdc50081b2730b9f6d59ab213d49e2b26d77432df052afda2f11",
+        "f86dfbc77dd261b48fd075eb1006c8ae2731bdab12cc32924388b797c5622853",
     ),
     (
         "app/main.py",
         "_local_dashboard_redirect",
-        "fa435863841ae498e5bc98abb1350378d154ea8be701986feea07ff1c1c60b87",
+        "4918572afe4efb087899bbf7e300e9d87346edede275e884c4d22701f4ccadbb",
     ),
     (
         "app/main.py",
         "lifespan",
-        "f0a9db13d2f48b42a09e1d8101c6bb7999892cbe00a11c105d1de56fd74d7c32",
+        "41047edaf135fc1ee9561cf4307bbec087297ca4cd6e20102727371887326155",
     ),
     (
         "app/monitoring/redis_health.py",
