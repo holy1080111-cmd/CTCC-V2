@@ -27,12 +27,12 @@ def reviewed_component_source_pins_v1(root, *, original_source56):
         expected = dict(_SOURCE57)
     elif before.actual_source_head == "0058":
         from scripts.historical0056_owner_source_on_0058_v1 import (
-            _REVIEWED_SOURCE58_FILES,
-            require_historical_owner_source58,
+            _verified_historical_owner_source58,
         )
 
-        assert require_historical_owner_source58(root) == before
-        expected = {name: _REVIEWED_SOURCE58_FILES[name] for name in _SOURCE57}
+        verified, pins = _verified_historical_owner_source58(root)
+        assert verified == before
+        expected = {name: pins[name] for name in _SOURCE57}
     else:
         raise AssertionError("unsupported_current_component_source")
     assert set(expected) == set(_SOURCE57)

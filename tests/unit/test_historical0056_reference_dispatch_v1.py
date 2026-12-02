@@ -49,7 +49,10 @@ def test_current58_component_hashes_are_separate_from_caller_legacy_pins():
     assert legacy == dict.fromkeys(_SOURCE57, "0" * 64)
     assert (
         expected["app/core/native_role_witness_0056_v1.py"]
-        == _SOURCE57["app/core/native_role_witness_0056_v1.py"]
+        == "82437c9135f76282ebb0821765553c849a3c8e56990b168077d48d56dc86c4db"
+    )
+    assert _SOURCE57["app/core/native_role_witness_0056_v1.py"] == (
+        "3f7f5c3139e2c2e0a2574779560c48b579e62c793d39ad8962ef9f3bdb3baed7"
     )
 
 

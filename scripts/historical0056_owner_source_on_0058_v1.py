@@ -14,6 +14,7 @@ from app.domain.source_primitives import canonical, sha
 from scripts import current0056_reviewed_owner_portable_v1 as previous
 from scripts import current0058_migration_pin as current
 from scripts import current_contract_source_scopes_v1 as scopes
+from scripts.evidence_json import read_evidence_json
 
 _SOURCE = Path(__file__).resolve().parents[1]
 # Explicitly reviewed source58 observer files. Runtime owner catalogs
@@ -62,6 +63,30 @@ _OWNER_READER_PAIR58_V2_MEASUREMENT = (
 )
 
 
+_REVIEWED_OWNER_READER_PAIR58_V3 = (
+    "e27ea4f7ff2577b81d3f6d920436f8054266629846549e074fed9ef1668d9a04",
+    "ccea25a760b02705c41c2f3d1c6f4beee89d3dc136abf83c0231724de3e53b42",
+)
+# Exact 5716b41c disposable TLS capture, eight read-only sessions on physical
+# DB0055/0056. The Windows broker receipt SHA256 binds its source and JUnit:
+# 8a032fea31e6b77050b424982442f64eaaf30b80398d724cc1b5513b2378822c.
+_OWNER_READER_PAIR58_V3_MEASUREMENT = (
+    "scripts/db0056_owner_reference_43465801180/source58-reader-successor-5716b41c.json",
+    "2f6bcf50947ba7e883cc5d71d0a32c258c072cdf7eb49c089e52300f033ad45f",
+)
+_V3_SOURCE_MANIFEST = "1ec4ac32855dc042f49446d8d62553ea2c360b9ed0e2a47c1985111a067cf29c"
+_V3_CHANGED_OBSERVERS = frozenset(
+    {
+        "app/core/native_role_preflight_0056_full_diagnostic_v1.py",
+        "app/core/native_role_witness_0056_v1.py",
+        "app/domain/g12_custody_catalog_0057_v1.py",
+        "app/domain/native_database_profile_v1.py",
+        "app/domain/native_protective_catalog_0058_v1.py",
+        "scripts/current0057_native_g12_acl_v1.py",
+    }
+)
+
+
 class HistoricalOwnerSource0058Error(ValueError):
     pass
 
@@ -73,15 +98,47 @@ def _need(value):
         ) from None
 
 
-def _requires_owner_reader_compatibility58(reader_hashes):
+def _owner_reader_measurement58(reader_hashes):
     original = tuple(_REVIEWED_SOURCE58_FILES[name] for name in _OWNER_READER_PATHS)
     if reader_hashes == original:
-        return False
-    _need(reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V2)
-    return True
+        return None
+    if reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V2:
+        return _OWNER_READER_PAIR58_V2_MEASUREMENT
+    _need(reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V3)
+    return _OWNER_READER_PAIR58_V3_MEASUREMENT
 
 
-def require_historical_owner_source58(source):
+def _read_owner_reader_measurement58(source, measurement):
+    name, pin = measurement
+    raw = previous._read(source, name, 8192)
+    _need(sha(raw) == pin)
+    return raw
+
+
+def _successor_observer_pins(source, reader_hashes):
+    raw = _read_owner_reader_measurement58(source, _OWNER_READER_PAIR58_V3_MEASUREMENT)
+    value = read_evidence_json(raw)
+    _need(
+        type(value) is dict
+        and canonical(value) == raw
+        and value["schema"] == "ctcc.source58.owner_reader_isolation_compatibility.v2"
+        and value["source_manifest_sha256"] == _V3_SOURCE_MANIFEST
+        and value["execution_authority"] is False
+    )
+    pins = value["reviewed_observer_sha256"]
+    _need(type(pins) is dict and pins.keys() == _REVIEWED_SOURCE58_FILES.keys())
+    _need(tuple(pins[name] for name in _OWNER_READER_PATHS) == reader_hashes)
+    _need(
+        all(
+            pins[name] == digest
+            for name, digest in _REVIEWED_SOURCE58_FILES.items()
+            if name not in _OWNER_READER_PATHS and name not in _V3_CHANGED_OBSERVERS
+        )
+    )
+    return pins
+
+
+def _verified_historical_owner_source58(source):
     _need(
         isinstance(source, Path)
         and source == _SOURCE
@@ -100,17 +157,29 @@ def require_historical_owner_source58(source):
     measured_readers = tuple(
         sha(previous._read(source, name)) for name in _OWNER_READER_PATHS
     )
-    revised = _requires_owner_reader_compatibility58(measured_readers)
+    measurement = _owner_reader_measurement58(measured_readers)
+    pins = (
+        _successor_observer_pins(source, measured_readers)
+        if measurement == _OWNER_READER_PAIR58_V3_MEASUREMENT
+        else _REVIEWED_SOURCE58_FILES
+    )
     _need(
         all(
             sha(previous._read(source, name)) == pin
-            for name, pin in _REVIEWED_SOURCE58_FILES.items()
+            for name, pin in pins.items()
             if name not in _OWNER_READER_PATHS
         )
     )
-    if revised:
-        name, pin = _OWNER_READER_PAIR58_V2_MEASUREMENT
-        _need(sha(previous._read(source, name, 8192)) == pin)
+    if measurement == _OWNER_READER_PAIR58_V2_MEASUREMENT:
+        _read_owner_reader_measurement58(source, measurement)
+    return scope, {
+        **pins,
+        **dict(zip(_OWNER_READER_PATHS, measured_readers, strict=True)),
+    }
+
+
+def require_historical_owner_source58(source):
+    scope, _pins = _verified_historical_owner_source58(source)
     return scope
 
 
