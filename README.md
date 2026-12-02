@@ -25,7 +25,7 @@ not configure an account or supply trading authorization.
 
 ## Windows analysis and Paper
 
-The installed `d847b997` candidate has completed native Windows backend start,
+The `cdc2b85c` analysis package has completed native Windows backend start,
 saved-snapshot import and owned shutdown. Manual Paper has also completed real
 local PostgreSQL 0058 connectivity, a simulated fill, persisted ledger readback
 across a restart and owned shutdown. Use the
@@ -38,9 +38,10 @@ installation. Demo and Live require their own account and runtime acceptance.
 
 The [Windows offline viewer](docs/offline_snapshot_only_windows.md) opens saved
 snapshots without Docker. The [local analysis installation](docs/local_analysis_installation.md)
-targets the persistent manual Paper ledger. Its container startup currently
-refuses service activation while complete current58 catalog and Paper actor
-admission are pending; preparation alone is not startup acceptance.
+also supports persistent manual Paper through a generated private Compose
+project. Provision a fresh PostgreSQL 0058 ledger before starting it. The
+guarded container path completed provisioning, a simulated fill and the
+same-ledger readback after restart on commit `7bc30077`.
 
 Open `/dashboard` in the local analysis installation, enter its local CTCC
 API token, and select an unmodified MarketSnapshot JSON file. A connected
@@ -494,15 +495,13 @@ tools. These native launchers keep their original loopback, account, schema,
 role, recovery and operator-approval checks. Container networking does not
 substitute for those native boundaries.
 
-The default Docker command never runs Alembic or starts the generic API. It
-requires an explicit container mode and rejects legacy or execution-enabled
-settings before importing the application or opening a database. Persistent
-Paper is the supported container target, but startup remains refused with
-`container_paper_source_admission_pending` until complete source58 catalog and
-Paper actor admission plus the existing Paper recovery context are integrated
-and independently verified. The [local analysis preparation](docs/local_analysis_installation.md)
-can verify new private configuration without starting services; it does not
-establish schema or startup readiness.
+The default Docker command requires an explicit container mode and rejects
+legacy or execution-enabled settings before importing the application or
+opening a database. To run persistent Paper, use the generated private
+Compose project from the [local analysis installation](docs/local_analysis_installation.md).
+Provisioning builds the dedicated schema. At startup, the service verifies
+the provisioned DB0058 catalog, restricted Paper actor, TLS and recovery
+profile. The published relay binds to loopback.
 
 Preserve the existing database, its original configuration and independently
 verified backups. Do not use Compose startup or a generic `alembic upgrade head`

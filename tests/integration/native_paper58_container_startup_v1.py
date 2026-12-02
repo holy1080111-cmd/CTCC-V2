@@ -405,18 +405,36 @@ async def test_actual58_paper_container_uds_restarts_on_same_ledger(
                 ).status_code == 403
                 initial, initial_state = await _runtime_state(client, authorization)
                 assert initial["recovered"] is False and not initial_state.orders
+                current_headers = {
+                    **authorization,
+                    "X-CTCC-Paper-Runtime": initial["runtime_id"],
+                }
                 filled = await client.post(
                     "/api/paper/orders",
                     json=_order("native-linux-container-paper"),
-                    headers={
-                        **authorization,
-                        "X-CTCC-Paper-Runtime": initial["runtime_id"],
-                    },
+                    headers=current_headers,
                 )
                 assert filled.status_code == 201 and filled.json()["status"] == "filled"
+                pending = await client.post(
+                    "/api/paper/orders",
+                    json=_order(
+                        "native-linux-container-paper-limit",
+                        order_type="limit",
+                        limit_price="95",
+                    ),
+                    headers=current_headers,
+                )
+                assert (
+                    pending.status_code == 201 and pending.json()["status"] == "pending"
+                )
                 first, state = await _runtime_state(client, authorization)
-                assert len(state.orders) == len(state.positions) == 1
+                assert len(state.orders) == 2 and len(state.positions) == 1
                 assert first["runtime_id"] == initial["runtime_id"]
+                position_id = state.positions[0].id
+                limit_id = pending.json()["id"]
+                cancel_path = f"/api/paper/orders/{limit_id}/cancel"
+                close_path = f"/api/paper/positions/{position_id}/close"
+                close_request = {"price": "104"}
                 checksum = state_checksum(state)
                 assert await _database_observation(
                     owner, actor, with_checksum=True
@@ -432,21 +450,23 @@ async def test_actual58_paper_container_uds_restarts_on_same_ledger(
                 assert second["installation_binding"] == first["installation_binding"]
                 assert second["recovered"] is True
                 assert state_checksum(state) == checksum
-                refused = await client.post(
-                    "/api/paper/orders",
-                    json=_order("stale-native-linux-generation"),
-                    headers={
-                        **authorization,
-                        "X-CTCC-Paper-Runtime": first["runtime_id"],
-                    },
-                )
-                assert refused.status_code == 409 and refused.json() == {
-                    "detail": "paper_runtime_changed"
+                stale_headers = {
+                    **authorization,
+                    "X-CTCC-Paper-Runtime": first["runtime_id"],
                 }
+                for request_path, payload in (
+                    ("/api/paper/orders", _order("stale-native-linux-generation")),
+                    (cancel_path, None),
+                    (close_path, close_request),
+                ):
+                    refused = await client.post(
+                        request_path, json=payload, headers=stale_headers
+                    )
+                    assert refused.status_code == 409 and refused.json() == {
+                        "detail": "paper_runtime_changed"
+                    }
                 _, unchanged = await _runtime_state(client, authorization)
-                assert (
-                    len(unchanged.orders) == 1 and state_checksum(unchanged) == checksum
-                )
+                assert state_checksum(unchanged) == checksum
                 assert await _database_observation(
                     owner, actor, with_checksum=True
                 ) == (
@@ -454,7 +474,46 @@ async def test_actual58_paper_container_uds_restarts_on_same_ledger(
                     checksum,
                 )
 
+                current_headers = {
+                    **authorization,
+                    "X-CTCC-Paper-Runtime": second["runtime_id"],
+                }
+                cancelled = await client.post(cancel_path, headers=current_headers)
+                assert cancelled.status_code == 200
+                assert cancelled.json()["id"] == limit_id
+                assert cancelled.json()["status"] == "cancelled"
+                closed = await client.post(
+                    close_path, json=close_request, headers=current_headers
+                )
+                assert closed.status_code == 200
+                assert closed.json()["id"] == str(position_id)
+                assert closed.json()["status"] == "closed"
+                _, ended = await _runtime_state(client, authorization)
+                final_checksum = state_checksum(ended)
+                assert final_checksum != checksum
+                assert await _database_observation(
+                    owner, actor, with_checksum=True
+                ) == (binding, final_checksum)
+
+            async with _paper_process(installed) as (third_pid, client):
+                third, restored = await _runtime_state(client, authorization)
+                assert third_pid not in {first_pid, second_pid}
+                assert third["runtime_id"] not in {
+                    first["runtime_id"],
+                    second["runtime_id"],
+                }
+                assert third["installation_binding"] == first["installation_binding"]
+                assert third["recovered"] is True
+                assert state_checksum(restored) == final_checksum
+                assert {str(order.id): order.status for order in restored.orders} == {
+                    filled.json()["id"]: "filled",
+                    limit_id: "cancelled",
+                }
+                assert [
+                    (position.id, position.status) for position in restored.positions
+                ] == [(position_id, "closed")]
+
     assert await _database_observation(owner, actor, with_checksum=True) == (
         binding,
-        checksum,
+        final_checksum,
     )
