@@ -148,12 +148,12 @@ def _aggregate_overlap(parent, child, parent_seconds, child_seconds):
         )
 
 
-def _frames(direction):
+def _frames(direction, *, captured_at=CAPTURED_AT):
     if type(direction) is not str or direction not in {"long", "short"}:
         raise ValueError("synthetic fixture direction must be long or short")
     frames = {}
     for timeframe, seconds in BAR_SECONDS.items():
-        elapsed = CAPTURED_AT - datetime(1970, 1, 1, tzinfo=UTC)
+        elapsed = captured_at - datetime(1970, 1, 1, tzinfo=UTC)
         epoch_seconds = elapsed.days * 86400 + elapsed.seconds
         end = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
             seconds=epoch_seconds // seconds * seconds
@@ -233,17 +233,17 @@ def _frames(direction):
     return frames
 
 
-def prefix_market(direction="long"):
+def prefix_market(direction="long", *, captured_at=CAPTURED_AT):
     """Return fresh raw OHLC only, with no analysis or caller quality assertions."""
     with localcontext(Context(prec=100)):
-        frames = _frames(direction)
+        frames = _frames(direction, captured_at=captured_at)
         price = frames["5m"][-1].close
         bid, ask = (
             (price - TICK_SIZE, price)
             if direction == "long"
             else (price, price + TICK_SIZE)
         )
-        source_at = CAPTURED_AT - timedelta(seconds=1)
+        source_at = captured_at - timedelta(seconds=1)
         return MarketSnapshot(
             symbol=SYMBOL,
             instrument_id=INSTRUMENT,
@@ -269,18 +269,20 @@ def prefix_market(direction="long"):
             ),
             mark_price=price,
             funding_rate=D(0),
-            next_funding_time=CAPTURED_AT + timedelta(hours=8),
+            next_funding_time=captured_at + timedelta(hours=8),
             open_interest_contracts=D(100),
             open_interest_currency=D(100),
             candles=frames,
             quality={},
-            received_at=CAPTURED_AT,
+            received_at=captured_at,
         )
 
 
-async def capture_prefix_source(direction="long", *, report_id=None):
+async def capture_prefix_source(
+    direction="long", *, report_id=None, captured_at=CAPTURED_AT
+):
     """Capture synthetic raw public payloads through MockTransport, never IO."""
-    market = prefix_market(direction)
+    market = prefix_market(direction, captured_at=captured_at)
     report_id = report_id or f"synthetic-prefix-fvg-{direction}"
     bid, ask, price = market.ticker.bid, market.ticker.ask, market.ticker.last
 
@@ -294,14 +296,14 @@ async def capture_prefix_source(direction="long", *, report_id=None):
         else:
             row.update(
                 fundingRate="0",
-                fundingTime=_ms(CAPTURED_AT + timedelta(hours=1)),
-                nextFundingTime=_ms(CAPTURED_AT + timedelta(hours=9)),
+                fundingTime=_ms(captured_at + timedelta(hours=1)),
+                nextFundingTime=_ms(captured_at + timedelta(hours=9)),
             )
 
     collected, _ = await capture(
         change=change,
         report=report_id,
-        clock=Clock(tuple(CAPTURED_AT + timedelta(milliseconds=i) for i in range(10))),
+        clock=Clock(tuple(captured_at + timedelta(milliseconds=i) for i in range(10))),
         policy=SYNTHETIC_MOCK_TRANSPORT_POLICY,
     )
     return SyntheticPrefixSource(
@@ -315,14 +317,17 @@ async def capture_prefix_source(direction="long", *, report_id=None):
             bid=bid,
             ask=ask,
             source_time=market.ticker.timestamp,
-            received_at=CAPTURED_AT,
+            received_at=captured_at,
         ),
+        evaluated_at=captured_at + timedelta(milliseconds=10),
     )
 
 
-def prefix_source(direction="long", *, report_id=None):
+def prefix_source(direction="long", *, report_id=None, captured_at=CAPTURED_AT):
     """Synchronous convenience for pure tests; async tests can await capture_* ."""
-    return asyncio.run(capture_prefix_source(direction, report_id=report_id))
+    return asyncio.run(
+        capture_prefix_source(direction, report_id=report_id, captured_at=captured_at)
+    )
 
 
 def qualify_data(source):

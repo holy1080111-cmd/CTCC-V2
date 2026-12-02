@@ -6,6 +6,7 @@ The seams isolate the DB transaction/role contract from unavailable venue data.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -32,9 +33,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 _live58_lab = ledger_fixture._live58_lab
 
 
-@pytest.fixture
-async def operator_lab(_live58_lab, monkeypatch):
-    owner, writer, value = _live58_lab
+@asynccontextmanager
+async def _live58_operator_resources(owner, writer):
     _, tls = _isolated_tls_database_config()
     role = "ctcc_live_operator_" + uuid4().hex[:12]
     engine = None
@@ -60,7 +60,6 @@ async def operator_lab(_live58_lab, monkeypatch):
             await connection.exec_driver_sql(
                 f'CREATE ROLE "{role}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
             )
-            created = True
             await connection.exec_driver_sql(
                 f'GRANT CONNECT ON DATABASE "{owner.url.database}" TO "{role}"'
             )
@@ -70,12 +69,7 @@ async def operator_lab(_live58_lab, monkeypatch):
                 text("SELECT oid::bigint FROM pg_catalog.pg_roles WHERE rolname=:role"),
                 {"role": role},
             )
-            await connection.execute(
-                text(
-                    "UPDATE public.native_live_controls_v1 SET armed=false,emergency_stop=true,"
-                    "arm_id=NULL,arm_expires_at=NULL,per_trade_risk_cap=0.25,portfolio_risk_cap=0.25,margin_cap=25,micro_notional_cap=25"
-                )
-            )
+        created = True
         engine = create_async_engine(
             owner.url.set(username=role),
             poolclass=NullPool,
@@ -91,6 +85,40 @@ async def operator_lab(_live58_lab, monkeypatch):
             writer.pins.writer_oid,
         )
         repository = subject.NativeLiveOperatorControlRepositoryV1(factory, pins)
+        yield repository
+    finally:
+        if engine is not None:
+            await engine.dispose()
+        if created:
+            async with owner.begin() as connection:
+                await connection.exec_driver_sql(f'DROP OWNED BY "{role}"')
+                await connection.exec_driver_sql(f'DROP ROLE "{role}"')
+
+
+@pytest.fixture
+async def _live58_unseeded_lab():
+    """Provide genuine TLS database handles before any synthetic account is declared."""
+    async with (
+        ledger_fixture._live58_writer_resources(loopback_only=True) as (
+            owner,
+            writer,
+        ),
+        _live58_operator_resources(owner, writer) as operator,
+    ):
+        yield owner, writer.factory, writer.pins, operator.factory, operator.pins
+
+
+@pytest.fixture
+async def operator_lab(_live58_lab, monkeypatch):
+    owner, writer, value = _live58_lab
+    async with _live58_operator_resources(owner, writer) as repository:
+        async with owner.begin() as connection:
+            await connection.execute(
+                text(
+                    "UPDATE public.native_live_controls_v1 SET armed=false,emergency_stop=true,"
+                    "arm_id=NULL,arm_expires_at=NULL,per_trade_risk_cap=0.25,portfolio_risk_cap=0.25,margin_cap=25,micro_notional_cap=25"
+                )
+            )
         now = datetime.now(UTC)
         # EXPLICIT synthetic request/source seams: only actual role checks,
         # PostgreSQL serialization, CAS, constraints and readback are accepted.
@@ -115,13 +143,6 @@ async def operator_lab(_live58_lab, monkeypatch):
             "a" * 64,
         )
         yield owner, repository, request
-    finally:
-        if engine is not None:
-            await engine.dispose()
-        if created:
-            async with owner.begin() as connection:
-                await connection.exec_driver_sql(f'DROP OWNED BY "{role}"')
-                await connection.exec_driver_sql(f'DROP ROLE "{role}"')
 
 
 async def test_actual_operator_clear_arm_and_separate_readback(operator_lab):

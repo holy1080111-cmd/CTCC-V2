@@ -29,6 +29,7 @@ from tests.unit.research.test_public_clock_v2 import ipc_fixture, resign, stream
 from tests.unit.research.test_public_journal_contracts import MemoryDirectory
 from tests.unit.test_qualification_one_shot import (
     CaptureHarness,
+    ms,
     synthetic_publisher,
 )
 from tests.unit.test_qualification_one_shot import (
@@ -51,6 +52,9 @@ class SyntheticClock:
         }
         self.last = utc_from_ns(value["utc_ns"])
         return value
+
+    def server_time_ms(self):
+        return ms(self.last)
 
     def health(self):
         return self._stamp_health(healthy_clock())

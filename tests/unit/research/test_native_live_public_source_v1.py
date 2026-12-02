@@ -58,7 +58,7 @@ def live_source(monkeypatch, market, tmp_path):
 
     def server(request):
         if request.url.path == "/api/v5/public/time":
-            return [{"ts": ms(clock.last)}]
+            return [{"ts": clock.server_time_ms()}]
         rows = public(request)
         if request.url.path == "/api/v5/public/funding-rate":
             rows[0].update(

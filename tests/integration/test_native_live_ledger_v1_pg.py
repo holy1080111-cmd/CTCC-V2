@@ -5,6 +5,8 @@ lab. Source acquisition is deliberately synthetic here; only PostgreSQL locks,
 caps, immutable binding, rollback and durable readback are under acceptance.
 """
 
+import socket
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -49,9 +51,24 @@ def _upgrade_actual58(connection):
     assert context.get_current_heads() == ("0058",)
 
 
-@pytest.fixture
-async def _live58_lab(monkeypatch):
+@asynccontextmanager
+async def _live58_writer_resources(*, loopback_only=False):
     url, tls = _isolated_tls_database_config()
+    if loopback_only:
+        if (
+            socket.if_nameindex() != [(1, "lo")]
+            or url.username != "ctcc"
+            or url.database != "ctcc"
+            or url.port != 5432
+        ):
+            pytest.fail(
+                "combined DB0058 proof requires the isolated native loopback lab"
+            )
+        addresses = socket.getaddrinfo(url.host, url.port, type=socket.SOCK_STREAM)
+        if {address[4] for address in addresses} != {("127.0.0.1", 5432)}:
+            pytest.fail(
+                "combined DB0058 proof requires the pinned loopback SQL endpoint"
+            )
     nonce = uuid4().hex[:12]
     database = "ctcc_live58_" + nonce
     role = "ctcc_live_ledger_" + nonce
@@ -76,7 +93,6 @@ async def _live58_lab(monkeypatch):
             await connection.exec_driver_sql(
                 f'CREATE ROLE "{role}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
             )
-            created_role = True
             await connection.exec_driver_sql(
                 f'GRANT CONNECT ON DATABASE "{database}" TO "{role}"'
             )
@@ -93,23 +109,7 @@ async def _live58_lab(monkeypatch):
                     )
                 )
             ).one()
-            value = _value(deadline=datetime.now(UTC) + timedelta(seconds=25))
-            await connection.execute(
-                text("""INSERT INTO public.native_live_controls_v1
-             (environment,account_uid,main_uid,credential_session_sha256,live_writer_oid,revision,source_revision_sha256,policy_sha256,process_sha256,
-              emergency_stop,armed,arm_id,arm_expires_at,lease_until,per_trade_risk_cap,portfolio_risk_cap,margin_cap,micro_notional_cap)
-             VALUES('live',:uid,:uid,:credential,:writer,7,:source,:policy,:process,false,true,:arm,clock_timestamp()+interval '40 seconds',
-              clock_timestamp()+interval '45 seconds',0.5,1,5,20)"""),
-                {
-                    "uid": value.account_uid,
-                    "credential": value.credential_session_sha256,
-                    "writer": writer_oid,
-                    "source": value.source_revision_sha256,
-                    "policy": value.policy_sha256,
-                    "process": value.process_sha256,
-                    "arm": value.arm_id,
-                },
-            )
+        created_role = True
         writer = create_async_engine(
             url.set(database=database, username=role),
             poolclass=NullPool,
@@ -120,17 +120,7 @@ async def _live58_lab(monkeypatch):
         repository = subject.NativeLiveLedgerDataRepositoryV1(
             factory, subject.LiveLedgerRolePinsV1(db_oid, owner_oid, writer_oid, role)
         )
-        # Declared synthetic source seam: this fixture is not Live source/Arm/qualification evidence.
-        monkeypatch.setattr(
-            subject,
-            "_source",
-            lambda *a: {
-                "current_readback": SimpleNamespace(
-                    usdt_available_equity=SimpleNamespace(available_equity=Decimal(100))
-                )
-            },
-        )
-        yield owner, repository, value
+        yield owner, repository
     finally:
         if writer is not None:
             await writer.dispose()
@@ -147,6 +137,40 @@ async def _live58_lab(monkeypatch):
                     await connection.exec_driver_sql(f'DROP ROLE "{role}"')
         finally:
             await admin.dispose()
+
+
+@pytest.fixture
+async def _live58_lab(monkeypatch):
+    async with _live58_writer_resources() as (owner, repository):
+        async with owner.begin() as connection:
+            value = _value(deadline=datetime.now(UTC) + timedelta(seconds=25))
+            await connection.execute(
+                text("""INSERT INTO public.native_live_controls_v1
+             (environment,account_uid,main_uid,credential_session_sha256,live_writer_oid,revision,source_revision_sha256,policy_sha256,process_sha256,
+              emergency_stop,armed,arm_id,arm_expires_at,lease_until,per_trade_risk_cap,portfolio_risk_cap,margin_cap,micro_notional_cap)
+             VALUES('live',:uid,:uid,:credential,:writer,7,:source,:policy,:process,false,true,:arm,clock_timestamp()+interval '40 seconds',
+              clock_timestamp()+interval '45 seconds',0.5,1,5,20)"""),
+                {
+                    "uid": value.account_uid,
+                    "credential": value.credential_session_sha256,
+                    "writer": repository.pins.writer_oid,
+                    "source": value.source_revision_sha256,
+                    "policy": value.policy_sha256,
+                    "process": value.process_sha256,
+                    "arm": value.arm_id,
+                },
+            )
+        # Declared synthetic source seam for the preexisting ledger cases.
+        monkeypatch.setattr(
+            subject,
+            "_source",
+            lambda *a: {
+                "current_readback": SimpleNamespace(
+                    usdt_available_equity=SimpleNamespace(available_equity=Decimal(100))
+                )
+            },
+        )
+        yield owner, repository, value
 
 
 async def _counts(owner):

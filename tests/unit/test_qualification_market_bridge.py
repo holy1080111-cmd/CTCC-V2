@@ -22,6 +22,7 @@ from app.trade_qualification.market_bridge import (
 )
 from tests.unit.qualification_engine_fixtures import engine_inputs, engine_source
 from tests.unit.qualification_prefix_fixtures import (
+    CAPTURED_AT,
     DATA_POLICY,
     capture_prefix_source,
     prefix_market,
@@ -310,8 +311,8 @@ def test_nested_unexpected_serializer_rejected_before_callback():
     assert calls == []
 
 
-def v2_engine_source(direction):
-    source = engine_source(direction)
+def v2_engine_source(direction, *, captured_at=CAPTURED_AT):
+    source = engine_source(direction, captured_at=captured_at)
     for rows in source.market.candles.values():
         for candle in rows:
             candle.volume_quote = candle.volume_currency * candle.close

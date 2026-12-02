@@ -234,7 +234,7 @@ class PhysicalWorkerFixture(WorkerFixture):
         assert q._instrument_identity(refreshed) == q._instrument_identity(previous)
         self.state["instrument"] = refreshed
 
-    def install_physical(self, cert, monkeypatch):
+    def install_genuine_transport(self, cert, monkeypatch):
         # Retain the ORIGINAL task/session callgraph. Only environment/settings
         # admission remains inert; a per-qualified guard count is not assumed.
         self.state.update(
@@ -246,6 +246,33 @@ class PhysicalWorkerFixture(WorkerFixture):
         monkeypatch.setattr(q, "_session", _REAL_SESSION)
         monkeypatch.setattr(q, "_settings_pin_v1", lambda _settings: b"{}")
         monkeypatch.setattr(q.source, "_configured", lambda _plan: None)
+
+        def new_gate(record):
+            gate = _REAL_NEW_GATE(record)
+            # Test trust anchor is confined to this ephemeral gate context.
+            physical._record(gate)["tls_context"].load_verify_locations(cert)
+            return gate
+
+        monkeypatch.setattr(physical, "_stamp", self.stamp)
+        monkeypatch.setattr(physical, "_new_gate", new_gate)
+        original_cache = physical._COORDINATOR_BINDINGS[0]
+        physical._COORDINATOR_BINDINGS[0] = None
+        self.stack.callback(
+            physical._COORDINATOR_BINDINGS.__setitem__, 0, original_cache
+        )
+        monkeypatch.setattr(physical, "submit_owned_live_fok_v1", _REAL_SUBMIT)
+        material = q.source._LiveCredentialMaterialV1(
+            ("synthetic-no-key", "synthetic-no-secret", "synthetic-no-passphrase"),
+            "https://openapi.okx.com",
+            "CTCC-synthetic-loopback-only",
+            10,
+        )
+        monkeypatch.setattr(
+            q.source, "_owned_live_credential_material_v1", lambda *_a, **_k: material
+        )
+
+    def install_physical(self, cert, monkeypatch):
+        self.install_genuine_transport(cert, monkeypatch)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_verify_locations(cert)
@@ -386,33 +413,10 @@ class PhysicalWorkerFixture(WorkerFixture):
                 return True
             raise AssertionError("unexpected_synthetic_sql_scalar")
 
-        def new_gate(record):
-            gate = _REAL_NEW_GATE(record)
-            # Test trust anchor is confined to this ephemeral gate context.
-            physical._record(gate)["tls_context"].load_verify_locations(cert)
-            return gate
-
         monkeypatch.setattr(q.ledger, "NativeLiveLedgerDataRepositoryV1", Ledger)
         monkeypatch.setattr(physical.ledger, "_profile", profile)
         monkeypatch.setattr(AsyncSession, "execute", execute)
         monkeypatch.setattr(AsyncSession, "scalar", scalar)
-        monkeypatch.setattr(physical, "_stamp", self.stamp)
-        monkeypatch.setattr(physical, "_new_gate", new_gate)
-        original_cache = physical._COORDINATOR_BINDINGS[0]
-        physical._COORDINATOR_BINDINGS[0] = None
-        self.stack.callback(
-            physical._COORDINATOR_BINDINGS.__setitem__, 0, original_cache
-        )
-        monkeypatch.setattr(physical, "submit_owned_live_fok_v1", _REAL_SUBMIT)
-        material = q.source._LiveCredentialMaterialV1(
-            ("synthetic-no-key", "synthetic-no-secret", "synthetic-no-passphrase"),
-            "https://openapi.okx.com",
-            "CTCC-synthetic-loopback-only",
-            10,
-        )
-        monkeypatch.setattr(
-            q.source, "_owned_live_credential_material_v1", lambda *_a, **_k: material
-        )
 
 
 class CallgraphObservation:
@@ -556,6 +560,7 @@ async def loopback_server(server_context):
             length = int(fields[b"content-length"])
             assert 0 < length <= 8192
             body = await reader.readexactly(length)
+            counts["body_sha256"] = sha(body)
             document = decode(body)
             assert document["ordType"] == "fok" and document["tdMode"] == "isolated"
             counts["local_synthetic_http_posts"] += 1

@@ -24,6 +24,7 @@ from app.trade_qualification.service import (
     QualificationPrefixPolicy,
 )
 from tests.unit.qualification_prefix_fixtures import (
+    CAPTURED_AT,
     MINIMUM_SCORE,
     SyntheticPrefixTrace,
     _aggregate_overlap,
@@ -63,9 +64,9 @@ class SyntheticEngineTrace:
     portfolio: PortfolioRiskResult
 
 
-def engine_source(direction="long", *, report_id=None):
+def engine_source(direction="long", *, report_id=None, captured_at=CAPTURED_AT):
     """Enrich historical child wicks, then rebuild each covered parent bar."""
-    source = prefix_source(direction, report_id=report_id)
+    source = prefix_source(direction, report_id=report_id, captured_at=captured_at)
     with localcontext(Context(prec=100)):
         witnesses = {
             "15m": (
