@@ -35,13 +35,14 @@ If the port is free and `--check` succeeded, start the viewer:
 & "<CTCC Python 3.12 executable>" -B -m scripts.run_offline_snapshot_only --serve "<installation_root from prepare>"
 ```
 
-If a listener already occupies the port, reuse it only after `/readiness`
-returns `OFFLINE_SNAPSHOT_ONLY`, the expected source commit, and
-`execution_authority: false`. Otherwise, prepare a separate installation
-with `--prepare --host-port <unused-port>` and leave the existing listener running.
+If the port is occupied, leave the existing listener untouched and prepare
+a separate installation with `--prepare --host-port <unused-port>`.
 
-Open the printed `http://127.0.0.1:<port>/dashboard` address while `--serve`
-is running. As the same Windows user, open the installation's private
+Wait for `VERIFIED_LOOPBACK_BOUND` in the PowerShell window that launched
+`--serve`. The launcher emits it after taking ownership of the loopback
+listener. Open the dashboard address printed by that process while it is
+still running. The public `/readiness` endpoint reports service health.
+As the same Windows user, open the installation's private
 `api_token` file and enter its contents into the page. Select an exported
 MarketSnapshot JSON file. The page sends its exact bytes to the local analysis
 route and displays the capture time, contract, price, market regime and the

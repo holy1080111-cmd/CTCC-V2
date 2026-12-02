@@ -1,6 +1,7 @@
 """Standalone localhost analysis never exposes Paper, DB or exchange routes."""
 
 import json
+import socket
 from pathlib import Path
 
 import httpx
@@ -120,7 +121,7 @@ def test_launcher_rechecks_private_token_without_printing_it(
     def refuse_listener(*args, **kwargs):
         pytest.fail("offline preflight attempted to start a listener")
 
-    monkeypatch.setattr(uvicorn, "run", refuse_listener)
+    monkeypatch.setattr(uvicorn.Server, "run", refuse_listener)
     metadata = {
         "source_commit": COMMIT,
         "host_port": 8100,
@@ -161,29 +162,69 @@ def test_launcher_rechecks_private_token_without_printing_it(
     assert TOKEN.decode() not in output
 
 
-def test_launcher_serve_pins_loopback_without_starting_service(
+def test_launcher_serve_binds_loopback_before_announcing(
     monkeypatch, tmp_path: Path, capsys
 ) -> None:
-    app = build_offline_snapshot_only_app(token=TOKEN, source_commit=COMMIT, port=8100)
-    monkeypatch.setattr(
-        launcher, "build_verified_app", lambda root: (app, COMMIT, 8100)
-    )
     import uvicorn
 
-    calls = []
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    app = build_offline_snapshot_only_app(token=TOKEN, source_commit=COMMIT, port=port)
     monkeypatch.setattr(
-        uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs))
+        launcher, "build_verified_app", lambda root: (app, COMMIT, port)
     )
+    bound_sockets = []
+
+    def observe_bound_listener(server, *, sockets):
+        (bound,) = sockets
+        assert bound.getsockname() == ("127.0.0.1", port)
+        assert bound.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
+        config = server.config
+        assert config.app is app
+        assert config.host == "127.0.0.1" and config.port == port
+        assert not config.reload and not config.access_log
+        assert config.ws == "none"
+        output = capsys.readouterr().out
+        assert TOKEN.decode() not in output
+        assert json.loads(output) == {
+            "status": "VERIFIED_LOOPBACK_BOUND",
+            "url": f"http://127.0.0.1:{port}/dashboard",
+            "execution_authority": False,
+        }
+        bound_sockets.append(bound)
+
+    monkeypatch.setattr(uvicorn.Server, "run", observe_bound_listener)
     assert launcher.main(["--serve", str(tmp_path)]) == 0
-    assert len(calls) == 1
-    assert calls[0][0] == (app,)
-    options = calls[0][1]
-    assert options["host"] == "127.0.0.1"
-    assert options["port"] == 8100
-    assert options["reload"] is False
-    assert options["access_log"] is False
-    assert options["ws"] == "none"
-    assert TOKEN.decode() not in capsys.readouterr().out
+    assert len(bound_sockets) == 1 and bound_sockets[0].fileno() == -1
+
+
+def test_launcher_occupied_port_refuses_without_announcing_url(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    import uvicorn
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as existing:
+        existing.bind(("127.0.0.1", 0))
+        existing.listen()
+        port = existing.getsockname()[1]
+        app = build_offline_snapshot_only_app(
+            token=TOKEN, source_commit=COMMIT, port=port
+        )
+        monkeypatch.setattr(
+            launcher, "build_verified_app", lambda root: (app, COMMIT, port)
+        )
+
+        def reject_run(*args, **kwargs):
+            pytest.fail("launcher tried to serve without owning the port")
+
+        monkeypatch.setattr(uvicorn.Server, "run", reject_run)
+        assert launcher.main(["--serve", str(tmp_path)]) == 1
+        assert json.loads(capsys.readouterr().out) == {
+            "status": "REFUSED",
+            "code": "offline_snapshot_bind_refused",
+        }
+        assert existing.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
 
 
 @pytest.mark.parametrize(

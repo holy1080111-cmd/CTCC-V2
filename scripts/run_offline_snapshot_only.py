@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
+import sys
 from pathlib import Path
 
 from scripts import prepare_local_analysis_installation as installation
@@ -80,21 +82,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
-    print(
-        json.dumps(
-            {
-                "status": "VERIFIED_READY_TO_BIND",
-                "url": url,
-                "execution_authority": False,
-            },
-            separators=(",", ":"),
-        ),
-        flush=True,
-    )
     try:
         import uvicorn
 
-        uvicorn.run(
+        config = uvicorn.Config(
             app,
             host="127.0.0.1",
             port=port,
@@ -108,6 +99,23 @@ def main(argv: list[str] | None = None) -> int:
             ws="none",
             timeout_keep_alive=2,
         )
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            if sys.platform == "win32":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            listener.bind(("127.0.0.1", port))
+            listener.listen(config.backlog)
+            print(
+                json.dumps(
+                    {
+                        "status": "VERIFIED_LOOPBACK_BOUND",
+                        "url": url,
+                        "execution_authority": False,
+                    },
+                    separators=(",", ":"),
+                ),
+                flush=True,
+            )
+            uvicorn.Server(config).run(sockets=[listener])
     except Exception:  # noqa: BLE001 -- fixed refusal, no private values in output
         print('{"status":"REFUSED","code":"offline_snapshot_bind_refused"}')
         return 1
