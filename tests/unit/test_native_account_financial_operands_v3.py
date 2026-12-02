@@ -92,6 +92,8 @@ async def synthetic_full_source_v3(monkeypatch, tmp_path, *, defect=None):
     lease_seconds = 60 if defect == "late_B3_at_last_coverage" else 20
     original_bootstrap_collect = bootstrap._collect_recorded
     with acquisition_fixture(monkeypatch, tmp_path) as source_io:
+        loop = asyncio.get_running_loop()
+        stalled_io_seconds = 0
         lease = source_io.args["read_session"]
         with monkeypatch.context() as current_patch:
             # This independent current fixture owns its own journal/event list.
@@ -277,6 +279,17 @@ async def synthetic_full_source_v3(monkeypatch, tmp_path, *, defect=None):
                 state["repository"] = self
 
             async def verify_deployment(self):
+                # The consumption timer is already scheduled. Scope the test
+                # clock to this synthetic database phase, after acquisition
+                # has finished its own rate-limited requests.
+                loop_epoch = loop.time() - source_io.samples.calls / 1000
+                clock_patch.setattr(
+                    loop,
+                    "time",
+                    lambda: (
+                        loop_epoch + source_io.samples.calls / 1000 + stalled_io_seconds
+                    ),
+                )
                 calls.append("partition_formal_provider")
                 if state["defect"] == "formal_gate":
                     raise partition_policy.AccountHistoryPartitionError(
@@ -284,7 +297,22 @@ async def synthetic_full_source_v3(monkeypatch, tmp_path, *, defect=None):
                     )
 
             async def read(self, scope):
+                nonlocal stalled_io_seconds
                 await asyncio.sleep(0)
+                if state["defect"] == "stalled_main_readback" and rows:
+                    calls.append("stall_main_readback")
+                    release = asyncio.Event()
+                    # Bound the fixture even if the app's timeout is removed.
+                    stall_duration = lease_seconds + 1
+                    completion = loop.call_later(stall_duration, release.set)
+                    stalled_io_seconds = stall_duration
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        calls.append("cancelled_main_readback")
+                        raise
+                    finally:
+                        completion.cancel()
                 self.reads += 1
                 calls.append("partition_read_" + str(self.reads))
                 facts = source_io.saved["facts"]
@@ -416,19 +444,20 @@ async def synthetic_full_source_v3(monkeypatch, tmp_path, *, defect=None):
             "account_native_root": tmp_path / "current-native",
         }
         initial = set(assembly._V3_OWNERS)
-        try:
-            yield SimpleNamespace(
-                args=args,
-                source=source_io,
-                calls=calls,
-                rows=rows,
-                state=state,
-                bindings=bindings,
-                owners=owners,
-            )
-        finally:
-            for owner in set(assembly._V3_OWNERS) - initial:
-                assembly._release_v3(assembly._V3_OWNERS.pop(owner))
+        with monkeypatch.context() as clock_patch:
+            try:
+                yield SimpleNamespace(
+                    args=args,
+                    source=source_io,
+                    calls=calls,
+                    rows=rows,
+                    state=state,
+                    bindings=bindings,
+                    owners=owners,
+                )
+            finally:
+                for owner in set(assembly._V3_OWNERS) - initial:
+                    assembly._release_v3(assembly._V3_OWNERS.pop(owner))
 
 
 @pytest.mark.asyncio
@@ -571,6 +600,7 @@ async def test_v3_late_acquisition_failure_releases_original_sources_and_owner(
         "formal_gate",
         "before_commit",
         "commit_unknown",
+        "stalled_main_readback",
         "wrong_readback",
         "postcommit_custody",
         "late_expiry",
@@ -582,8 +612,12 @@ async def test_v3_unknown_or_changed_source_retains_rows_and_never_retries(
 ):
     async with synthetic_full_source_v3(monkeypatch, tmp_path, defect=defect) as io:
         owner = await assembly.acquire_native_account_risk_assembly_v3(**io.args)
-        with pytest.raises(assembly.NativeAccountRiskAssemblyError):
+        with pytest.raises(assembly.NativeAccountRiskAssemblyError) as error:
             await assembly.consume_owned_native_account_financial_operands_v3(owner)
+        if defect == "stalled_main_readback":
+            assert isinstance(error.value.__context__, TimeoutError)
+            assert "cancelled_main_readback" in io.calls
+            assert io.calls.count("partition_attempt_burn") == 1
         assert io.calls.count("partition_attempt_burn") <= 1
         assert len(io.rows) == (0 if defect in {"formal_gate", "before_commit"} else 1)
         assert not io.bindings and not io.owners
