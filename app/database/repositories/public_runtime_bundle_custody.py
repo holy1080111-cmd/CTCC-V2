@@ -1421,7 +1421,7 @@ class RuntimeBundleCustodyRepository:
                 session,
                 role,
                 expected_head=migration_head,
-                report_only_0060=report_only_0060,
+                **({"report_only_0060": True} if report_only_0060 else {}),
             )
             # Actual55/56 add no direct custody FK. Reuse only this unchanged
             # physical two-FK/four-RI validator, never54 native admission.
