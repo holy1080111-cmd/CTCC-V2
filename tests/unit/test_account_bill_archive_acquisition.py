@@ -59,8 +59,10 @@ def _quarter_zip(*, row_time_ms="1782864000000"):
         f"9001,USDT,2,1,{row_time_ms},-0.01,private-row\n"
     )
     output = io.BytesIO()
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("bills.csv", csv.encode())
+    member = zipfile.ZipInfo("bills.csv", date_time=(2026, 10, 6, 1, 0, 0))
+    member.create_system = 3
+    with zipfile.ZipFile(output, "w") as archive:
+        archive.writestr(member, csv.encode(), compress_type=zipfile.ZIP_DEFLATED)
     return output.getvalue()
 
 
@@ -322,6 +324,7 @@ def test_supplied_archive_readback_rejects_rehashed_summary(field, new_value):
             "archive_download_readback_mismatch",
         ),
     ],
+    ids=("malformed_zip", "outside_quarter", "different_valid_payload"),
 )
 def test_supplied_archive_readback_requires_exact_valid_zip(zip_bytes, reason):
     raw = acquisition.encode_journal(_record_supplied_zip(_quarter_zip()))
