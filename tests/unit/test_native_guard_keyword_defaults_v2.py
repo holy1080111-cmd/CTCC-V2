@@ -1,5 +1,7 @@
 """Source metadata must reject changed defaults without foreign callbacks."""
 
+from pathlib import Path
+
 import pytest
 
 from app.trade_qualification import native_continuation_guard_v1 as subject
@@ -128,3 +130,61 @@ def test_keyword_helper_code_is_verified_before_export_default_check(
     with pytest.raises(subject.NativeSourceClosureError):
         keyword_fixture.entry()
     assert capsys.readouterr().out == ""
+
+
+def test_same_source_compiles_once_but_each_function_code_stays_bound(monkeypatch):
+    files, compiled_modules = {}, {}
+    source_path = Path(keyword_fixture.leaf.__code__.co_filename)
+    subject._function_pin(
+        keyword_fixture.leaf, files, compiled_modules=compiled_modules
+    )
+    assert tuple(compiled_modules) == (str(source_path),)
+    original_raw, compiled_code = compiled_modules[str(source_path)]
+    assert original_raw == source_path.read_bytes()
+    subject._function_pin(
+        keyword_fixture.entry, files, compiled_modules=compiled_modules
+    )
+    assert len(compiled_modules) == 1
+    assert compiled_modules[str(source_path)][1] is compiled_code
+    assert tuple(files) == (source_path.resolve(),)
+
+    def replacement(*, first=None, second=None):
+        return first, second
+
+    monkeypatch.setattr(
+        keyword_fixture.leaf,
+        "__code__",
+        replacement.__code__.replace(co_filename=str(source_path)),
+    )
+    with pytest.raises(subject.NativeSourceClosureError):
+        subject._function_pin(
+            keyword_fixture.leaf, files, compiled_modules=compiled_modules
+        )
+
+
+def test_changed_raw_at_same_path_refuses_within_one_assembly(monkeypatch):
+    files, compiled_modules = {}, {}
+    source_path = Path(keyword_fixture.leaf.__code__.co_filename)
+    subject._function_pin(
+        keyword_fixture.leaf, files, compiled_modules=compiled_modules
+    )
+    original = Path.read_bytes
+
+    def changed_source(path):
+        raw = original(path)
+        return (
+            raw + b"\n# changed during guard installation\n"
+            if path == source_path
+            else raw
+        )
+
+    with monkeypatch.context() as changed:
+        changed.setattr(Path, "read_bytes", changed_source)
+        with pytest.raises(
+            subject.NativeSourceClosureError, match="native_continuation_source_changed"
+        ):
+            subject._function_pin(
+                keyword_fixture.entry, files, compiled_modules=compiled_modules
+            )
+    assert compiled_modules[str(source_path)][0] == source_path.read_bytes()
+    assert len(compiled_modules) == len(files) == 1

@@ -100,9 +100,18 @@ def _code_fields(code):
     return encode(code, 0)
 
 
-def _source_code(value, raw, filename):
+def _source_code(value, raw, filename, compiled_modules=None):
     """Compile known pinned source as data; never execute its imports or body."""
-    pending = [compile(raw, filename, "exec", dont_inherit=True)]
+    cached = None if compiled_modules is None else compiled_modules.get(filename)
+    if cached is None:
+        module_code = compile(raw, filename, "exec", dont_inherit=True)
+        if compiled_modules is not None:
+            compiled_modules[filename] = raw, module_code
+    else:
+        original_raw, module_code = cached
+        if raw != original_raw:
+            raise NativeSourceClosureError("native_continuation_source_changed")
+    pending = [module_code]
     found = []
     while pending:
         code = pending.pop()
@@ -180,7 +189,7 @@ def _keyword_defaults_match_v2(values, pinned):
     return all(name in values and values[name] is original for name, original in pinned)
 
 
-def _function_pin(function, files, *, generated_dataclass=False):
+def _function_pin(function, files, *, generated_dataclass=False, compiled_modules=None):
     path = Path(function.__code__.co_filename)
     compiled = None
     namespace_name = function.__globals__.get("__name__")
@@ -193,9 +202,14 @@ def _function_pin(function, files, *, generated_dataclass=False):
         raise NativeSourceClosureError("native_continuation_source_changed")
     if path.is_absolute() and path.is_file():
         raw = path.read_bytes()
-        if path.resolve().is_relative_to(_ROOT):
-            compiled = _source_code(function, raw, str(path))
-            files[path.resolve()] = sha(raw)
+        resolved = path.resolve()
+        if resolved.is_relative_to(_ROOT):
+            digest = sha(raw)
+            if files.setdefault(resolved, digest) != digest:
+                raise NativeSourceClosureError("native_continuation_source_changed")
+            compiled = _source_code(
+                function, raw, str(path), compiled_modules=compiled_modules
+            )
     elif function.__code__.co_filename == "<string>" and not generated_dataclass:
         try:
             factory = _sqlalchemy_factory.capture_exact_create_engine_v1(function)
@@ -365,19 +379,23 @@ def _unique_static_function_pins_v3(pins):
     return tuple(result)
 
 
-def _namespace_pins(module, excluded, files):
+def _namespace_pins(module, excluded, files, compiled_modules):
     records, functions, class_shapes = [], [], []
     path = Path(module.__file__).resolve()
     if not path.is_relative_to(_ROOT):
         raise NativeSourceClosureError("native_continuation_source_changed")
-    files[path] = sha(path.read_bytes())
+    digest = sha(path.read_bytes())
+    if files.setdefault(path, digest) != digest:
+        raise NativeSourceClosureError("native_continuation_source_changed")
     for name, value in tuple(vars(module).items()):
         if name.startswith("__") or name in excluded or name == "_NATIVE_GUARD":
             continue
         records.append((module, name, value))
         function = _function(value)
         if function is not None:
-            functions.append(_function_pin(function, files))
+            functions.append(
+                _function_pin(function, files, compiled_modules=compiled_modules)
+            )
         elif isinstance(value, type) and value.__module__ == module.__name__:
             # Include source-defined methods and generated dataclass methods.
             for attribute, item in tuple(vars(value).items()):
@@ -402,12 +420,21 @@ def _namespace_pins(module, excluded, files):
                         }
                     )
                     functions.append(
-                        _function_pin(method, files, generated_dataclass=generated)
+                        _function_pin(
+                            method,
+                            files,
+                            generated_dataclass=generated,
+                            compiled_modules=compiled_modules,
+                        )
                     )
                 elif type(item) is property:
                     for accessor in (item.fget, item.fset, item.fdel):
                         if accessor is not None:
-                            functions.append(_function_pin(accessor, files))
+                            functions.append(
+                                _function_pin(
+                                    accessor, files, compiled_modules=compiled_modules
+                                )
+                            )
             field_attribute = "__pydantic_fields__"
             fields = vars(value).get(field_attribute)
             if type(fields) is not dict:
@@ -768,8 +795,8 @@ _GuardedCoroutine = _make_guarded_coroutine_type(
 )
 
 
-def _bind_entry(module, name, original, guard, files):
-    original_pin = _function_pin(original, files)
+def _bind_entry(module, name, original, guard, files, compiled_modules):
+    original_pin = _function_pin(original, files, compiled_modules=compiled_modules)
     snapshot = _guard_snapshot(guard)
     checked, checked_code = _check_guard, _check_guard.__code__
     check_function, check_function_code = _check_function, _check_function.__code__
@@ -821,9 +848,15 @@ def install_native_guards_v1(module, exports, *, dependencies=(), bindings=()):
         raise NativeSourceClosureError("native_continuation_source_changed")
     helper = sys.modules[__name__]
     files, records, functions, shapes = {}, [], [], []
+    # Reuse exact source bytes only while assembling this guard. Each function
+    # still has its code, namespace and defaults checked independently.
+    compiled_modules = {}
     for namespace in (helper, _sqlalchemy_factory, module, *dependencies):
         own_records, own_functions, own_shapes = _namespace_pins(
-            namespace, frozenset(exports) if namespace is module else frozenset(), files
+            namespace,
+            frozenset(exports) if namespace is module else frozenset(),
+            files,
+            compiled_modules,
         )
         records.extend(own_records)
         functions.extend(own_functions)
@@ -855,7 +888,9 @@ def install_native_guards_v1(module, exports, *, dependencies=(), bindings=()):
             raise NativeSourceClosureError("native_continuation_binding_unbound")
         records.append((owner, attribute, actual))
         if function is not None:
-            functions.append(_function_pin(function, files))
+            functions.append(
+                _function_pin(function, files, compiled_modules=compiled_modules)
+            )
     # Alias/class/file obligations are untouched. Only proven identical
     # same-function metadata predicates are represented once, in original order.
     records, functions, shapes = (
@@ -864,6 +899,8 @@ def install_native_guards_v1(module, exports, *, dependencies=(), bindings=()):
         tuple(shapes),
     )
     checker, checker_code = _check_function, _check_function.__code__
+    keyword_matcher = _keyword_defaults_match_v2
+    keyword_matcher_code = keyword_matcher.__code__
     path_type, reader, reader_code = Path, Path.read_bytes, Path.read_bytes.__code__
     path_mro = Path.__mro__
     reader_owner = next(cls for cls in path_mro if "read_bytes" in vars(cls))
@@ -873,6 +910,8 @@ def install_native_guards_v1(module, exports, *, dependencies=(), bindings=()):
             vars(module).get("_NATIVE_GUARD") is not guard
             or _check_function is not checker
             or checker.__code__ is not checker_code
+            or _keyword_defaults_match_v2 is not keyword_matcher
+            or keyword_matcher.__code__ is not keyword_matcher_code
             or Path is not path_type
             or path_type.__mro__ != path_mro
             or vars(reader_owner).get("read_bytes") is not reader
@@ -920,9 +959,13 @@ def install_native_guards_v1(module, exports, *, dependencies=(), bindings=()):
 
     # Bootstrap the checker/entry code from its exact defining source. Compiling
     # source here does not execute a source module or adopt a foreign namespace.
-    _source_code(guard, Path(__file__).read_bytes(), __file__)
+    _source_code(
+        guard, Path(__file__).read_bytes(), __file__, compiled_modules=compiled_modules
+    )
     file_pins = tuple(files.items())
     module._NATIVE_GUARD = guard
     for name, original in originals:
-        vars(module)[name] = _bind_entry(module, name, original, guard, files)
+        vars(module)[name] = _bind_entry(
+            module, name, original, guard, files, compiled_modules
+        )
     return guard
