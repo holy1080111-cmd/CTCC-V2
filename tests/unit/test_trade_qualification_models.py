@@ -354,6 +354,23 @@ def test_mixed_measurement_types_survive_json_roundtrip():
     )
 
 
+def test_decimal_gate_evidence_keeps_canonical_bytes_under_ambient_context():
+    assessment = gate(
+        QualificationGate.DATA,
+        measured_values={"small": D("1.23000E-18"), "large": D("1E+8")},
+    )
+    with localcontext(Context(prec=28, capitals=1)):
+        original = assessment.model_dump_json(round_trip=True)
+    assert '"value":"1.23000E-18"' in original
+    assert '"value":"1E+8"' in original
+
+    with localcontext(Context(prec=4, capitals=0)):
+        assert assessment.model_dump_json(round_trip=True) == original
+        restored = GateAssessment.model_validate_json(original)
+        assert restored.measured_values == assessment.measured_values
+        assert restored.model_dump_json(round_trip=True) == original
+
+
 @pytest.mark.parametrize("precision", [9, 28, 50])
 @pytest.mark.parametrize("rounding", [ROUND_UP, ROUND_DOWN])
 def test_drift_and_rr_are_independent_of_ambient_decimal_context(precision, rounding):

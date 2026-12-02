@@ -213,8 +213,9 @@ class GateAssessment(QualificationModel):
     def serialize_values(
         self, values: Mapping[str, Measurement], info: SerializationInfo
     ):
+        # Keep the historical default exponent case independent of the caller's context.
         return {
-            key: {"type": "decimal", "value": str(value)}
+            key: {"type": "decimal", "value": format(value, "G")}
             if info.mode == "json" and isinstance(value, Decimal)
             else value
             for key, value in values.items()
