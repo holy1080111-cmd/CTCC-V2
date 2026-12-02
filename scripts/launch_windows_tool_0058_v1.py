@@ -37,6 +37,33 @@ def _desktop_startup(stream):
     return value
 
 
+def _require_lifespan_shutdown(server):
+    lifespan = server.lifespan
+    package.need(
+        lifespan.startup_failed is False
+        and lifespan.shutdown_failed is False
+        and lifespan.error_occurred is False
+        and lifespan.shutdown_event.is_set()
+    )
+
+
+def _serve_foreground(server, *, require_lifespan):
+    """Uvicorn can re-raise Ctrl+C after its listeners and lifespan close."""
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        listeners = getattr(server, "servers", ())
+        package.need(
+            server.started is True
+            and server.should_exit is True
+            and server.force_exit is False
+            and bool(listeners)
+            and all(listener.is_serving() is False for listener in listeners)
+        )
+        if require_lifespan:
+            _require_lifespan_shutdown(server)
+
+
 def _serve_desktop(server, control_fd, *, require_lifespan):
     """The single retained stdin handle can only ask this server to stop."""
     owner_closed = threading.Event()
@@ -58,13 +85,7 @@ def _serve_desktop(server, control_fd, *, require_lifespan):
         owner_closed.is_set() and server.started is True and server.force_exit is False
     )
     if require_lifespan:
-        lifespan = server.lifespan
-        package.need(
-            lifespan.startup_failed is False
-            and lifespan.shutdown_failed is False
-            and lifespan.error_occurred is False
-            and lifespan.shutdown_event.is_set()
-        )
+        _require_lifespan_shutdown(server)
 
 
 class _DesktopReadiness:
@@ -347,13 +368,13 @@ def main(arguments=None):
             )
             server = uvicorn.Server(config)
             if desktop_pipe is None:
-                server.run()
+                _serve_foreground(server, require_lifespan=require_lifespan)
             else:
                 _serve_desktop(
                     server, desktop_pipe.fileno(), require_lifespan=require_lifespan
                 )
         return 0
-    except Exception:  # noqa: BLE001 -- provider/private exception text is not a UI.
+    except (Exception, KeyboardInterrupt):  # noqa: BLE001 -- keep private error text out of UI.
         print('{"status":"REFUSED","code":"windows_tool_0058_launch_refused"}')
         return 1
 

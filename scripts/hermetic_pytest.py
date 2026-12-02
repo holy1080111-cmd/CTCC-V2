@@ -56,8 +56,13 @@ def enabled_execution_authority(settings: Settings) -> tuple[str, ...]:
 
 def main(arguments: Sequence[str] | None = None) -> int:
     sanitized = build_hermetic_environment(os.environ)
-    os.environ.clear()
-    os.environ.update(sanitized)
+    # Windows can remove a variable when it is reassigned an empty string.
+    # Leave retained entries untouched so child tools still see their values.
+    for name in os.environ.keys() - sanitized.keys():
+        del os.environ[name]
+    for name, value in sanitized.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
 
     settings = Settings(_env_file=None)
     active_authority = enabled_execution_authority(settings)

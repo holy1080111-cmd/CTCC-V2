@@ -9,7 +9,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import uvicorn
@@ -21,6 +21,88 @@ from scripts import manifest
 from scripts import windows_tool_0058_v1 as tool
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _interrupted_foreground_server(**overrides):
+    shutdown_event = threading.Event()
+    shutdown_event.set()
+    server = SimpleNamespace(
+        run=Mock(side_effect=KeyboardInterrupt),
+        started=True,
+        should_exit=True,
+        force_exit=False,
+        servers=[SimpleNamespace(is_serving=lambda: False)],
+        lifespan=SimpleNamespace(
+            startup_failed=False,
+            shutdown_failed=False,
+            error_occurred=False,
+            shutdown_event=shutdown_event,
+        ),
+    )
+    vars(server).update(overrides)
+    return server
+
+
+@pytest.mark.parametrize("require_lifespan", [False, True], ids=["analysis", "managed"])
+def test_foreground_interrupt_is_silent_after_confirmed_shutdown(
+    require_lifespan, capsys
+):
+    server = _interrupted_foreground_server()
+    if not require_lifespan:
+        del server.lifespan
+
+    launcher._serve_foreground(server, require_lifespan=require_lifespan)
+
+    server.run.assert_called_once_with()
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"started": False},
+        {"should_exit": False},
+        {"force_exit": True},
+        {"servers": []},
+        {
+            "servers": [
+                SimpleNamespace(is_serving=lambda: False),
+                SimpleNamespace(is_serving=lambda: True),
+            ]
+        },
+    ],
+    ids=[
+        "not_started",
+        "exit_not_requested",
+        "forced",
+        "no_listeners",
+        "active_listener",
+    ],
+)
+def test_foreground_interrupt_refuses_unconfirmed_server_shutdown(overrides):
+    server = _interrupted_foreground_server(**overrides)
+
+    with pytest.raises(ValueError):
+        launcher._serve_foreground(server, require_lifespan=False)
+
+    server.run.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["shutdown_not_completed", "startup_failed", "shutdown_failed", "error_occurred"],
+)
+def test_foreground_interrupt_refuses_unconfirmed_lifespan_shutdown(fault):
+    server = _interrupted_foreground_server()
+    if fault == "shutdown_not_completed":
+        server.lifespan.shutdown_event.clear()
+    else:
+        setattr(server.lifespan, fault, True)
+
+    with pytest.raises(ValueError):
+        launcher._serve_foreground(server, require_lifespan=True)
+
+    server.run.assert_called_once_with()
 
 
 @pytest.mark.parametrize("failure", [None, "unexpected_pipe_data", "lifespan"])

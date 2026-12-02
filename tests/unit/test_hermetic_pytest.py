@@ -1,4 +1,5 @@
 import os
+from collections import UserDict
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from scripts.hermetic_pytest import (
     SETTING_ENVIRONMENT_NAMES,
     build_hermetic_environment,
     enabled_execution_authority,
+    main,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -77,6 +79,31 @@ def test_hermetic_environment_preserves_only_test_infrastructure_settings() -> N
     assert retained_setting_names == (
         PRESERVED_SETTING_ENVIRONMENT_NAMES | {"ENVIRONMENT", "TRADING_MODE"}
     )
+
+
+def test_launcher_preserves_inherited_empty_child_environment(monkeypatch):
+    class WindowsEnvironment(UserDict):
+        def __setitem__(self, name, value):
+            if value == "":
+                self.pop(name, None)
+            else:
+                super().__setitem__(name, value)
+
+    environment = WindowsEnvironment(
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="http.extraheader",
+        LIVE_TRADING="true",
+        PYTEST_ADDOPTS="--lf",
+    )
+    environment.data["GIT_CONFIG_VALUE_0"] = ""
+    monkeypatch.setattr(os, "environ", environment)
+    monkeypatch.setattr(pytest, "main", lambda _arguments: 0)
+
+    assert main([]) == 0
+    assert environment["GIT_CONFIG_COUNT"] == "1"
+    assert environment["GIT_CONFIG_VALUE_0"] == ""
+    assert "LIVE_TRADING" not in environment
+    assert "PYTEST_ADDOPTS" not in environment
 
 
 def test_safe_defaults_have_no_execution_authority(
