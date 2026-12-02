@@ -148,7 +148,7 @@ def _aggregate_overlap(parent, child, parent_seconds, child_seconds):
         )
 
 
-def _frames(direction, *, captured_at=CAPTURED_AT):
+def _frames(direction, *, captured_at: datetime):
     if type(direction) is not str or direction not in {"long", "short"}:
         raise ValueError("synthetic fixture direction must be long or short")
     frames = {}
@@ -233,8 +233,9 @@ def _frames(direction, *, captured_at=CAPTURED_AT):
     return frames
 
 
-def prefix_market(direction="long", *, captured_at=CAPTURED_AT):
+def prefix_market(direction="long", *, captured_at: datetime | None = None):
     """Return fresh raw OHLC only, with no analysis or caller quality assertions."""
+    captured_at = CAPTURED_AT if captured_at is None else captured_at
     with localcontext(Context(prec=100)):
         frames = _frames(direction, captured_at=captured_at)
         price = frames["5m"][-1].close
@@ -279,9 +280,10 @@ def prefix_market(direction="long", *, captured_at=CAPTURED_AT):
 
 
 async def capture_prefix_source(
-    direction="long", *, report_id=None, captured_at=CAPTURED_AT
+    direction="long", *, report_id=None, captured_at: datetime | None = None
 ):
     """Capture synthetic raw public payloads through MockTransport, never IO."""
+    captured_at = CAPTURED_AT if captured_at is None else captured_at
     market = prefix_market(direction, captured_at=captured_at)
     report_id = report_id or f"synthetic-prefix-fvg-{direction}"
     bid, ask, price = market.ticker.bid, market.ticker.ask, market.ticker.last
@@ -323,7 +325,9 @@ async def capture_prefix_source(
     )
 
 
-def prefix_source(direction="long", *, report_id=None, captured_at=CAPTURED_AT):
+def prefix_source(
+    direction="long", *, report_id=None, captured_at: datetime | None = None
+):
     """Synchronous convenience for pure tests; async tests can await capture_* ."""
     return asyncio.run(
         capture_prefix_source(direction, report_id=report_id, captured_at=captured_at)
