@@ -233,7 +233,8 @@ async def reconcile_owned_protected_history_v1(state):
         if selected[0].get("state") == "live":
             state["phase"] = "fresh_original_protected_open_inventory"
             post._need(state["target"].current_state == "uncertain")
-            await post._collect(state, state["target"])
+            # Reuse the exact GET-only inventory and position fill window.
+            await post._collect_close_preflight_v1(state, state["target"])
         else:
             post._need(selected[0].get("state") == "effective")
             state["phase"] = "fresh_original_protective_exit_inventory"

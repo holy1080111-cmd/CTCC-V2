@@ -13,13 +13,65 @@ from app.exchange.okx import native_reconciliation_observation_v1 as read
 from app.trade_qualification import native_close_contracts_v1 as clock
 from app.trade_qualification import native_protective_exit_facts_v1 as exit_facts
 from app.trade_qualification import native_reconciliation_facts_v1 as facts
+from tests.unit.test_native_close_contracts_v1 import fresh_preflight
 from tests.unit.test_native_close_final_facts_v1 import terminal
 from tests.unit.test_native_ledger_contracts_v2 import (
     synthetic as synthetic,  # noqa: PLC0414 -- pytest fixture reexport.
 )
+from tests.unit.test_native_reconciliation_facts_v1 import changed
 from tests.unit.test_native_reconciliation_facts_v1 import (
     target as target,  # noqa: PLC0414 -- pytest fixture reexport.
 )
+
+
+def protected_open(target, *, original=None):
+    """Declare a fresh open hold with the original live OCO and closed fill chains."""
+    original, current = fresh_preflight(target, original=original)
+    mark = facts.rows(current[1][1])[0]["avgPx"]
+    current = changed(current, "positions", lambda rows: rows[0].update(markPx=mark))
+    current = changed(
+        current, "account_risk", lambda rows: rows[0]["posData"][0].update(markPx=mark)
+    )
+    config = current[0][1]
+    active = next(
+        page for role, page in current if role == "algo_oco" and facts.rows(page)
+    )
+    selectors = (
+        ("protected_selector_config", config.path, {}, config.raw_body),
+        (
+            "protected_selector_algo",
+            "/api/v5/trade/order-algo",
+            {"algoId": facts.rows(active)[0]["algoId"]},
+            active.raw_body,
+        ),
+    )
+    prefix = []
+    for index, (role, path, query, raw) in enumerate(selectors):
+        offset_ms = (index - len(selectors)) * 10
+        wall_offset = timedelta(milliseconds=offset_ms)
+        monotonic_offset = offset_ms * 1_000_000
+        parameters = read.checked_query(path, query)
+        prefix.append(
+            (
+                role,
+                replace(
+                    config,
+                    path=path,
+                    parameters=parameters,
+                    request_url=target.origin
+                    + path
+                    + ("?" + urlencode(parameters) if parameters else ""),
+                    started_at=config.started_at + wall_offset,
+                    headers_at=config.headers_at + wall_offset,
+                    eof_at=config.eof_at + wall_offset,
+                    started_monotonic_ns=config.started_monotonic_ns + monotonic_offset,
+                    headers_monotonic_ns=config.headers_monotonic_ns + monotonic_offset,
+                    eof_monotonic_ns=config.eof_monotonic_ns + monotonic_offset,
+                    raw_body=raw,
+                ),
+            )
+        )
+    return original, (*prefix, *current)
 
 
 def protective_terminal(target, *, original=None):
@@ -138,6 +190,179 @@ def mutate(observations, role, key, value):
             page = replace(page, raw_body=canonical(body))
         result.append((current, page))
     return tuple(result)
+
+
+def _change_query(observations, roles, key, value):
+    updated = []
+    for role, page in observations:
+        query = dict(page.parameters)
+        if role in roles and key in query:
+            query[key] = value
+            parameters = read.checked_query(page.path, query)
+            page = replace(
+                page,
+                parameters=parameters,
+                request_url=page.request_url.partition("?")[0]
+                + "?"
+                + urlencode(parameters),
+            )
+        updated.append((role, page))
+    return tuple(updated)
+
+
+def _open_refusal(target, original, current):
+    # Each fault preserves the ordinary current fill/protection assessment.
+    core = tuple(
+        item for item in current[2:] if item[0] not in clock.POSITION_FILL_WINDOW_ROLES
+    )
+    assert facts.assess_native_reconciliation_v1(target, core).filled_and_protected
+    with pytest.raises(facts.NativeReconciliationFactsError):
+        exit_facts.assess_open_original_protection_v1(target, original, current)
+
+
+def test_original_active_oco_readback_is_data_only_and_retains_risk(target):
+    original, current = protected_open(target)
+    # Model a fresh host monotonic epoch after restart. Wall ordering and
+    # monotonic ordering within each capture are still strictly causal.
+    first_monotonic = current[0][1].started_monotonic_ns
+    restarted = tuple(
+        (
+            role,
+            replace(
+                page,
+                started_monotonic_ns=page.started_monotonic_ns - first_monotonic,
+                headers_monotonic_ns=page.headers_monotonic_ns - first_monotonic,
+                eof_monotonic_ns=page.eof_monotonic_ns - first_monotonic,
+            ),
+        )
+        for role, page in current
+    )
+    result = exit_facts.assess_open_original_protection_v1(target, original, restarted)
+    document = decode(result.receipt_json)
+    assert document["version"] == "ctcc.native_original_protected_open_data.v2"
+    assert document["classification"] == "original_position_protected_hold_retained"
+    assert document["reservation_id"] == target.reservation_id
+    assert document["risk_hold_retained"] is True
+    assert (
+        result.release_authority
+        is result.execution_authority
+        is result.order_retry_authority
+        is document["release_authority"]
+        is document["execution_authority"]
+        is document["order_retry_authority"]
+        is False
+    )
+
+
+def test_live_selector_body_cannot_substitute_a_new_algo_for_the_original(target):
+    original, current = protected_open(target)
+    current = mutate(current, "protected_selector_algo", "algoId", "8002")
+    current = mutate(current, "algo_oco", "algoId", "8002")
+    current = _change_query(current, {"algo_oco"}, "after", "8002")
+    _open_refusal(target, original, current)
+
+
+def test_open_oco_cannot_reattribute_an_internally_consistent_new_entry_order(target):
+    original, current = protected_open(target)
+    roles = {"fills_recent", "fills_history"}
+    for role in (
+        roles | clock.POSITION_FILL_WINDOW_ROLES | {"order_before", "order_after"}
+    ):
+        current = mutate(current, role, "ordId", "10009")
+    current = _change_query(current, roles, "ordId", "10009")
+    _open_refusal(target, original, current)
+
+
+def test_open_oco_cannot_shift_the_original_entry_creation_time(target):
+    original, current = protected_open(target)
+    created = int(facts.rows(original[1][1])[0]["cTime"])
+    for role in ("order_before", "order_after"):
+        current = mutate(current, role, "cTime", str(created - 1))
+    current = _change_query(
+        current, clock.POSITION_FILL_WINDOW_ROLES, "begin", str(created - 2)
+    )
+    _open_refusal(target, original, current)
+
+
+@pytest.mark.parametrize(("key", "value"), [("posId", "5002"), ("markPx", "1")])
+def test_open_oco_rejects_position_replacement_or_mark_outside_bracket(
+    target, key, value
+):
+    original, current = protected_open(target)
+    current = mutate(current, "positions", key, value)
+    current = changed(
+        current, "account_risk", lambda rows: rows[0]["posData"][0].update({key: value})
+    )
+    _open_refusal(target, original, current)
+
+
+def test_open_oco_cannot_change_original_fill_rows_even_with_matching_current_window(
+    target,
+):
+    original, current = protected_open(target)
+    for role in {"fills_recent", "fills_history"} | clock.POSITION_FILL_WINDOW_ROLES:
+        current = mutate(current, role, "tradeId", "7002")
+    _open_refusal(target, original, current)
+
+
+def test_active_oco_with_triggered_child_cannot_be_read_back_as_original_hold(target):
+    original, current = protected_open(target)
+    current = mutate(current, "protected_selector_algo", "ordIdList", ["10002"])
+    current = mutate(current, "algo_oco", "ordIdList", ["10002"])
+    _open_refusal(target, original, current)
+
+
+def test_open_oco_rejects_overlapping_original_and_current_capture_waves(target):
+    original, current = protected_open(target)
+    offset = (
+        current[0][1].started_at - original[-1][1].eof_at + timedelta(milliseconds=1)
+    )
+    original = tuple(
+        (
+            role,
+            replace(
+                page,
+                started_at=page.started_at + offset,
+                headers_at=page.headers_at + offset,
+                eof_at=page.eof_at + offset,
+            ),
+        )
+        for role, page in original
+    )
+    assert facts.assess_native_reconciliation_v1(target, original).filled_and_protected
+    _open_refusal(target, original, current)
+
+
+@pytest.mark.parametrize(
+    "roles", ({"protected_selector_algo"}, None), ids=("mixed_session", "old_session")
+)
+def test_open_oco_requires_one_fresh_session_for_the_entire_wave(target, roles):
+    original, current = protected_open(target)
+    original_session = original[0][1].read_session_id
+    changed_session = tuple(
+        (
+            role,
+            replace(page, read_session_id=original_session)
+            if roles is None or role in roles
+            else page,
+        )
+        for role, page in current
+    )
+    _open_refusal(target, original, changed_session)
+
+
+def test_open_oco_does_not_ignore_foreign_fills_or_incomplete_window(target):
+    original, current = protected_open(target)
+    foreign = current
+    for role in clock.POSITION_FILL_WINDOW_ROLES:
+        foreign = mutate(foreign, role, "ordId", "10009")
+    incomplete = tuple(
+        (role, page)
+        for role, page in current
+        if role != "close_fills_history_all" or facts.rows(page)
+    )
+    for bad in (foreign, incomplete):
+        _open_refusal(target, original, bad)
 
 
 def test_original_oco_child_fill_is_data_and_preserves_unknown_metrics(target):

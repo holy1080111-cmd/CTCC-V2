@@ -44,22 +44,36 @@ def original_protection(target, original):
 
 
 def assess_open_original_protection_v1(target, original, observations):
-    """NEW current full account, with explicit selector probes retained too."""
-    _expected, inner, old = original_protection(target, original)
-    _need(type(observations) is tuple and len(observations) > 2)
+    """Verify the same still-open position from new DATA after a stopped restart."""
+    expected, _, old = original_protection(target, original)
     _need(
-        tuple(role for role, _ in observations[:2])
+        type(observations) is tuple
+        and 2 < len(observations) <= facts.read.MAX_REQUESTS
+        and tuple(role for role, _ in observations[:2])
         == ("protected_selector_config", "protected_selector_algo")
     )
     chronology._chronology(target, observations)
+    facts._source_clocks(observations[:2])
+    # Historical and fresh monotonic values may come from different boot epochs.
+    first = observations[0][1]
+    _need(
+        original[-1][1].eof_at < first.started_at
+        and all(page.read_session_id != first.read_session_id for _, page in original)
+        and all(
+            page.read_session_id == first.read_session_id for _, page in observations
+        )
+    )
     config = _one(
         observations, "protected_selector_config", "/api/v5/account/config", {}
     )
+    current = observations[2:]
+    core = tuple(
+        item for item in current if item[0] not in chronology.POSITION_FILL_WINDOW_ROLES
+    )
+    actual = facts.assess_native_reconciliation_v1(target, core)
     _need(
-        config.get("uid") == target.request.scope.account_id
-        and config.get("mainUid") == target.main_uid
-        and config.get("acctLv") == "2"
-        and config.get("posMode") == inner["execution_binding"]["position_mode"]
+        actual.filled_and_protected is True
+        and config == _one(core, "config_before", "/api/v5/account/config", {})
     )
     probe = _one(
         observations,
@@ -67,23 +81,59 @@ def assess_open_original_protection_v1(target, original, observations):
         "/api/v5/trade/order-algo",
         {"algoId": old["algoId"]},
     )
-    current = observations[2:]
-    actual = facts.assess_native_reconciliation_v1(target, current)
-    _need(actual.filled_and_protected is True)
     active = facts.chain(
-        current,
+        core,
         "algo_oco",
         "/api/v5/trade/orders-algo-pending",
         {"ordType": "oco"},
         "algoId",
     )
-    _need(len(active) == 1 and probe == active[0] and probe.get("state") == "live")
+    _need(
+        len(active) == 1
+        and probe == active[0]
+        and probe.get("algoId") == old["algoId"]
+        and probe.get("cTime") == old["cTime"]
+        and probe.get("state") == "live"
+        and probe.get("closeFraction") in (None, "")
+        and probe.get("ordId") in (None, "")
+        and probe.get("ordIdList") in (None, [])
+        and probe.get("subAlgoIdList") in (None, [])
+        and probe.get("triggerTime") in (None, "", "0")
+        and probe.get("actualSide") in (None, "")
+        and probe.get("actualSz") in (None, "", "0")
+        and probe.get("failCode") in (None, "", "0")
+    )
+    order, position, begin, end, open_fills = (
+        chronology.check_open_position_continuity_v1(
+            target, expected, original, core, current
+        )
+    )
+    _need(
+        open_fills
+        == chronology.entry_fill_rows_v1(original, expected["instId"], order["ordId"])
+    )
+    mark = facts.number(position.get("markPx"), positive=True)
+    stop, take_profit = (
+        facts.number(probe[field], positive=True)
+        for field in ("slTriggerPx", "tpTriggerPx")
+    )
+    _need(
+        stop < mark < take_profit
+        if expected["side"] == "buy"
+        else take_profit < mark < stop
+    )
     return NativeProtectiveExitAssessmentV1(
         canonical(
             {
-                "version": "ctcc.native_original_protected_open_data.v1",
+                "version": "ctcc.native_original_protected_open_data.v2",
                 "reservation_id": target.reservation_id,
                 "classification": "original_position_protected_hold_retained",
+                "original_intent_sha256": target.intent_sha256,
+                "original_protection_algo_id": old["algoId"],
+                "position_id": position["posId"],
+                "entry_order_id": order["ordId"],
+                "fill_generation_window": {"begin_ms": begin, "end_ms": end},
+                "entry_fill_rows_sha256": sha(canonical(open_fills)),
                 "current_assessment_json": actual.receipt_json.decode(),
                 "selector_config_sha256": sha(observations[0][1].raw_body),
                 "selector_algo_sha256": sha(observations[1][1].raw_body),

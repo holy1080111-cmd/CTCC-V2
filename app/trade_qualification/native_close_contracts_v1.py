@@ -13,6 +13,7 @@ from app.domain.source_primitives import canonical, decode, sha
 from app.trade_qualification import native_reconciliation_facts_v1 as facts
 
 _EXTRA = frozenset({"close_fills_recent_all", "close_fills_history_all"})
+POSITION_FILL_WINDOW_ROLES = _EXTRA
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -60,54 +61,45 @@ def _chronology(target, observations):
         previous = page
 
 
-def assess_native_close_preflight_v1(target, original_observations, observations):
-    """Only an unchanged, actually owned fully protected position is planned.
+def entry_fill_rows_v1(observations, instrument, order_id):
+    """Reconstruct the order's complete, overlap-consistent fill rows by billId."""
+    query = {"instType": "SWAP", "instId": instrument, "ordId": order_id}
+    fills = {}
+    for role, path in (
+        ("fills_recent", "/api/v5/trade/fills"),
+        ("fills_history", "/api/v5/trade/fills-history"),
+    ):
+        for item in facts.chain(observations, role, path, query, "billId"):
+            _need(item["billId"] not in fills or fills[item["billId"]] == item)
+            fills[item["billId"]] = item
+    return fills
 
-    Other exit/foreign/manual activity is retained and unresolved. This finite
-    first-close branch does not relabel a partial or already closed position.
-    """
-    _need(
-        type(target) is facts.NativeReconciliationTargetV1
-        and type(original_observations) is tuple
-        and type(observations) is tuple
-        and 1 <= len(observations) <= facts.read.MAX_REQUESTS
-    )
-    initial = facts.assess_native_reconciliation_v1(target, original_observations)
-    _need(
-        initial.filled_and_protected is True
-        and initial.terminal_zero_fill_flat is False
-    )
-    _chronology(target, observations)
-    _need(
-        original_observations[-1][1].eof_at < observations[0][1].started_at
-        and original_observations[-1][1].eof_monotonic_ns
-        < observations[0][1].started_monotonic_ns
-    )
-    core = tuple((role, page) for role, page in observations if role not in _EXTRA)
-    current = facts.assess_native_reconciliation_v1(target, core)
-    _need(current.filled_and_protected is True)
-    outer = decode(target.intent_json.encode(), facts.wire.MAX_NATIVE_BYTES)
-    intent = decode(outer["intent_json"].encode(), facts.wire.MAX_NATIVE_BYTES)
-    expected = intent["exact_order"]
+
+def check_open_position_continuity_v1(target, expected, original, core, observations):
+    """Join validated readsets to the same order, position and observed fill window."""
     order_query = {"instId": expected["instId"], "clOrdId": expected["clOrdId"]}
-    old_order = facts.one(
-        original_observations, "order_after", "/api/v5/trade/order", order_query
-    )[0]
+    old_order = facts.one(original, "order_after", "/api/v5/trade/order", order_query)[
+        0
+    ]
     order = facts.one(core, "order_after", "/api/v5/trade/order", order_query)[0]
     _need(
         old_order["ordId"] == order["ordId"]
         and old_order["cTime"] == order["cTime"]
         and facts.number(old_order["accFillSz"]) == facts.number(order["accFillSz"])
     )
-    previous = facts._balance_and_risk(original_observations, target.request)[0]
+    previous = facts._balance_and_risk(original, target.request)[0]
     position = facts._balance_and_risk(core, target.request)[0]
     _need(
         type(previous.get("posId")) is str
         and facts._ID.fullmatch(previous["posId"]) is not None
         and position.get("posId") == previous["posId"]
     )
-    extra = [(role, page) for role, page in observations if role in _EXTRA]
-    _need(extra and {role for role, _ in extra} == _EXTRA)
+    extra = [
+        (role, page)
+        for role, page in observations
+        if role in POSITION_FILL_WINDOW_ROLES
+    ]
+    _need(extra and {role for role, _ in extra} == POSITION_FILL_WINDOW_ROLES)
     first_query = dict(extra[0][1].parameters)
     begin, end = first_query.get("begin"), first_query.get("end")
     _need(
@@ -118,7 +110,7 @@ def assess_native_close_preflight_v1(target, original_observations, observations
         and begin.isdigit()
         and end.isdigit()
         and int(begin) == int(order["cTime"]) - 1 > 0
-        and _milliseconds(original_observations[-1][1].eof_at) < int(end)
+        and _milliseconds(original[-1][1].eof_at) < int(end)
         and int(end) <= _milliseconds(extra[0][1].started_at)
         and int(position["uTime"]) < int(end)
     )
@@ -163,20 +155,47 @@ def assess_native_close_preflight_v1(target, original_observations, observations
         relevant
         and all(item.get("ordId") == order["ordId"] for item in relevant.values())
     )
-    owned = {}
-    fills_query = {
-        "instType": "SWAP",
-        "instId": expected["instId"],
-        "ordId": order["ordId"],
-    }
-    for role, path in (
-        ("fills_recent", "/api/v5/trade/fills"),
-        ("fills_history", "/api/v5/trade/fills-history"),
-    ):
-        for item in facts.chain(core, role, path, fills_query, "billId"):
-            _need(item["billId"] not in owned or owned[item["billId"]] == item)
-            owned[item["billId"]] = item
+    owned = entry_fill_rows_v1(core, expected["instId"], order["ordId"])
     _need(relevant == owned)
+    return order, position, begin, end, owned
+
+
+def assess_native_close_preflight_v1(target, original_observations, observations):
+    """Only an unchanged, actually owned fully protected position is planned.
+
+    Other exit/foreign/manual activity is retained and unresolved. This finite
+    first-close branch does not relabel a partial or already closed position.
+    """
+    _need(
+        type(target) is facts.NativeReconciliationTargetV1
+        and type(original_observations) is tuple
+        and type(observations) is tuple
+        and 1 <= len(observations) <= facts.read.MAX_REQUESTS
+    )
+    initial = facts.assess_native_reconciliation_v1(target, original_observations)
+    _need(
+        initial.filled_and_protected is True
+        and initial.terminal_zero_fill_flat is False
+    )
+    _chronology(target, observations)
+    _need(
+        original_observations[-1][1].eof_at < observations[0][1].started_at
+        and original_observations[-1][1].eof_monotonic_ns
+        < observations[0][1].started_monotonic_ns
+    )
+    core = tuple(
+        (role, page)
+        for role, page in observations
+        if role not in POSITION_FILL_WINDOW_ROLES
+    )
+    current = facts.assess_native_reconciliation_v1(target, core)
+    _need(current.filled_and_protected is True)
+    outer = decode(target.intent_json.encode(), facts.wire.MAX_NATIVE_BYTES)
+    intent = decode(outer["intent_json"].encode(), facts.wire.MAX_NATIVE_BYTES)
+    expected = intent["exact_order"]
+    order, position, begin, end, _ = check_open_position_continuity_v1(
+        target, expected, original_observations, core, observations
+    )
     mode = intent["execution_binding"]["position_mode"]
     side = "sell" if expected["side"] == "buy" else "buy"
     payload = {

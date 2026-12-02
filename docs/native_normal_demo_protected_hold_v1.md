@@ -27,9 +27,24 @@ performs its original controlled close after a protected fill. It must not be
 described as normal holding.
 
 `POST /api/demo-automation/native/reconcile` selects the original reservation and
-opens a new bounded DATA-only source. An exact still-active original protection
-produces a durable open-position readback, closes the new read resources and
-retains risk. It never recreates Arm, resubmits an entry or cancels protection.
+opens a new bounded DATA-only source. Open-position readback requires a distinct
+fresh read session after the retained capture. It binds the fresh parent order
+and position IDs to the original fill and requires the detail and pending
+inventories to agree on the original exchange OCO ID, unchanged mark-price
+triggers, covered size and untriggered state. Complete recent and historical
+same-instrument fill pages through the observed cutoff must replay the original
+entry fills without foreign fills. The cutoff uses the fill record-generation
+timestamp. Current position mark must still lie inside the bracket.
+
+An admitted readback is written and independently replayed from the SQL journal.
+Risk and the stop remain in force. An incomplete chain, changed identity or
+ambiguous position remains unresolved. The general account inventory only
+reports structural bracket observations until the original reservation is
+verified through this route. This route never recreates Arm, resubmits an entry
+or cancels protection.
+[OKX order details](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-order-details)
+[OKX recent fills](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-transaction-details-last-3-days)
+[OKX historical fills](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-transaction-details-last-3-months)
 
 For a terminal original OCO, the new collector retains the exact algo details,
 one child order, original entry order, full entry/exit fills, all-account fill

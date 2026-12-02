@@ -56,6 +56,12 @@ from tests.integration.test_native_demo_profile_0058_pg import (
 from tests.integration.test_native_protective_hold_schema_v58_pg import _upgrade
 from tests.unit import test_native_ledger_contracts_v2 as wire_fixture
 from tests.unit import test_native_reconciliation_facts_v1 as target_fixture
+from tests.unit.test_native_protective_exit_facts_v1 import (
+    mutate as mutate_protected_open,
+)
+from tests.unit.test_native_protective_exit_facts_v1 import (
+    protected_open,
+)
 from tests.unit.test_native_retrospective_oco_facts_v1 import (
     declared_retrospective_records,
 )
@@ -384,6 +390,103 @@ async def test_actual0058_normal_filled_data_and_hold_commit_together_and_replay
             assert replay.hold_outcome_id == held_id
             assert replay.original_assessment_sha256 == sha(assessment.receipt_json)
             assert replay.read_metadata[8] != reader_xid
+            if restart:
+                # The venue pages remain declared synthetic. The original
+                # HOLD, raw-page append, independent replay and selected
+                # DB0058 SQL transactions below are production code.
+                _, open_pages = protected_open(journal.target, original=original)
+                open_pages = _sessions(open_pages, "normal58-open")
+                await wait_until(open_pages[-1][1].eof_at)
+                state["observations"] = list(open_pages)
+                raw_manifest_id = await postsubmit.retain_native_readback_v1(binding)
+                assert state["durable_raw_manifest_id"] == raw_manifest_id
+                opened = await protected.append_owned_protected_open_readback_v1(
+                    binding
+                )
+                assert (
+                    opened.classification == "original_position_protected_hold_retained"
+                )
+                assert opened.risk_hold_retained is True
+                assert (
+                    opened.execution_authority is opened.order_retry_authority is False
+                )
+                verified = state["verified_normal_protected_recovery"]
+                assert verified[0] is opened
+                assert verified[2] == open_pages
+                assert verified[3][8] != replay.read_metadata[8]
+                opened_data = decode(verified[1].receipt_json)
+                original_algo = facts.chain(
+                    original,
+                    "algo_oco",
+                    "/api/v5/trade/orders-algo-pending",
+                    {"ordType": "oco"},
+                    "algoId",
+                )
+                current_position = facts.one(
+                    open_pages[2:], "positions", "/api/v5/account/positions", {}
+                )
+                assert len(original_algo) == len(current_position) == 1
+                assert (
+                    opened_data["version"]
+                    == "ctcc.native_original_protected_open_data.v2"
+                )
+                assert (
+                    opened_data["original_intent_sha256"]
+                    == journal.target.intent_sha256
+                )
+                assert (
+                    opened_data["original_protection_algo_id"]
+                    == original_algo[0]["algoId"]
+                )
+                assert opened_data["position_id"] == current_position[0]["posId"]
+                assert opened_data["risk_hold_retained"] is True
+                assert opened_data["release_authority"] is False
+                async with postsubmit._transaction(binding) as parts:
+                    durable = await postsubmit._outcomes(parts[3], state["target"])
+                    versions = [
+                        decode(row.capture_json.encode(), 140000)["version"]
+                        for row in durable
+                    ]
+                    assert versions.count("ctcc.native_protected_open_readback.v1") == 1
+                    assert hold_schema.HOLD_VERSION in versions
+                    assert hold_schema.TERMINAL_VERSION not in versions
+                    assert "ctcc.native_controlled_close_intent.v1" not in versions
+                    assert (
+                        await parts[3].scalar(
+                            text(
+                                "SELECT count(*) FROM "
+                                "public.qualification_report_spool "
+                                "WHERE reservation_id=:rid"
+                            ),
+                            {"rid": journal.target.reservation_id},
+                        )
+                        == 0
+                    )
+                    current_target = await postsubmit._target_locked(
+                        binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+                    )
+                    assert (
+                        current_target.current_state,
+                        current_target.current_state_revision,
+                    ) == ("uncertain", 3)
+                    count_before_tamper = len(durable)
+                # A changed signed selector body must fail before any second
+                # DATA append or release; retain the original raw manifest.
+                state["durable_observations"] = mutate_protected_open(
+                    open_pages, "protected_selector_algo", "slTriggerPx", "1"
+                )
+                with pytest.raises(ValueError):
+                    await protected.append_owned_protected_open_readback_v1(binding)
+                async with postsubmit._transaction(binding) as parts:
+                    durable = await postsubmit._outcomes(parts[3], state["target"])
+                    assert len(durable) == count_before_tamper
+                    current_target = await postsubmit._target_locked(
+                        binding, parts[1], parts[2], parts[3], parts[4], parts[-1]
+                    )
+                    assert (
+                        current_target.current_state,
+                        current_target.current_state_revision,
+                    ) == ("uncertain", 3)
             assert await _guards(owner) == before
         finally:
             postsubmit._RECOVERY_HISTORY_BUFFERS_V1.pop(binding, None)
