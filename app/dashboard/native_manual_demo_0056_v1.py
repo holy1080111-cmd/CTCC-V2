@@ -58,7 +58,7 @@ _SCRIPT = r"""
   let safetyBusy = false;
   let uncertain = false;
   let protectedReservation = null;
-  let exposureRevision = 0;
+  let journalRevision = 0;
   let statusRevision = 0;
   let journalPending = null;
   const journalBlocked = () => journalPending === 'unknown' || journalPending > 0;
@@ -141,7 +141,12 @@ _SCRIPT = r"""
   function renderJournal(value) {
     const states = {reserved:'已預留，尚待核對',consumed:'已建立送出意圖',uncertain:'持倉或結果待核對',reconciled_flat:'本機已完成平倉對帳'};
     const expectedHeads = config.recovery_only ? ['0059'] : ['0056','0057','0058'];
-    if (!value || value.schema_version !== 'ctcc.native_journal_readout.v1' || !expectedHeads.includes(value.database_head) || !/^[a-f0-9]{64}$/.test(value.account_binding_sha256) || value.execution_authority !== false || value.order_retry_authority !== false || value.account_complete !== false || !Array.isArray(value.entries) || !Number.isInteger(value.limit) || value.limit < 1 || value.limit > 100 || ![value.total_native,value.unresolved_native,value.unresolved_other].every(n => Number.isSafeInteger(n) && n >= 0) || value.unresolved_native > value.total_native || value.entries.length !== Math.min(value.limit,value.total_native) || value.truncated !== (value.total_native > value.limit)) throw Error('本機紀錄回覆不完整，待處理狀態維持未知。');
+    if (!value || value.schema_version !== 'ctcc.native_journal_readout.v2' || !expectedHeads.includes(value.database_head) || !/^[a-f0-9]{64}$/.test(value.account_binding_sha256) || value.execution_authority !== false || value.order_retry_authority !== false || value.account_complete !== false || !Array.isArray(value.entries) || !Number.isInteger(value.limit) || value.limit < 1 || value.limit > 100 || ![value.total_native,value.unresolved_native,value.unresolved_other].every(n => Number.isSafeInteger(n) && n >= 0) || value.unresolved_native > value.total_native || value.entries.length !== Math.min(value.limit,value.total_native) || value.truncated !== (value.total_native > value.limit)) throw Error('本機紀錄回覆不完整，待處理狀態維持未知。');
+    const phases = {prepared:'意圖已保存',attempted:'送出嘗試已保存',verified:'回應已核對，待結案',unknown:'交易所結果不確定'};
+    const pending = value.pending_leverage_configurations;
+    if (!Array.isArray(pending) || pending.length > 1 || pending.length > value.unresolved_other) throw Error('槓桿設定紀錄不完整，請保持停止。');
+    const configuration = pending[0];
+    if (pending.length && (!configuration || !/^[a-f0-9]{64}$/.test(configuration.intent_id) || !/^[A-Z0-9]{1,16}-USDT-SWAP$/.test(configuration.instrument_id) || !Object.hasOwn(phases,configuration.phase))) throw Error('槓桿設定紀錄無法核對，請保持停止。');
     const seen = new Set();
     const options = [];
     const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = '請選擇要對帳的交易'; options.push(placeholder);
@@ -153,9 +158,23 @@ _SCRIPT = r"""
       options.push(option);
     }
     el('journalSelection').replaceChildren(...options);
+    el('configurationJournal').hidden = !configuration;
+    el('configurationJournalState').textContent = configuration ? configuration.instrument_id + '｜' + phases[configuration.phase] : '';
+    el('configurationJournalId').textContent = configuration ? configuration.intent_id : '';
     journalPending = value.unresolved_native + value.unresolved_other;
     el('journalMessage').textContent = '本機待對帳 ' + journalPending + ' 筆。' + (value.unresolved_other ? '另含其他本機待處理紀錄，可能是舊流程或槓桿設定。請保留停止。' : '') + (value.truncated ? '目前顯示最新 ' + value.limit + ' 筆，待處理紀錄優先。' : '') + ' 保護與交易所持倉須另按對帳確認。';
     update();
+  }
+  function clearJournal(message) {
+    journalRevision++;
+    el('journalMessage').textContent = message;
+    el('configurationJournal').hidden = true;
+    el('configurationJournalState').textContent = '';
+    el('configurationJournalId').textContent = '';
+    const selection = el('journalSelection');
+    if (selection.value && selection.value === el('reservation').value) el('reservation').value = '';
+    const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = '請先查找本機交易紀錄';
+    selection.replaceChildren(placeholder);
   }
   function baseOrder() {
     const instrument_id = el('instrument').value;
@@ -209,7 +228,8 @@ _SCRIPT = r"""
     let body;
     try { body = makeBody(); }
     catch (error) { el('resultMessage').textContent = error.message; return; }
-    const changesExposure = ['arm-execute','entry-hold','reconcile'].includes(name);
+    const changesJournal = ['arm-execute','entry-hold','configure-leverage','reconcile'].includes(name);
+    if (changesJournal) journalRevision++;
     busy = true; update();
     el('resultMessage').textContent = '已送出一次操作，等待伺服器回覆；不會自動重試。';
     try {
@@ -221,13 +241,12 @@ _SCRIPT = r"""
       } else {
         el('resultMessage').textContent = protectedReservation !== null ? '已保留原 TP／SL 保護持倉，進場權限已撤銷。請追蹤原預留 ID ' + protectedReservation + '；不會自動平倉或加單。' : name === 'reconcile' ? '已取得對帳回覆。此頁不會據此自動解除不確定鎖定或重送。' : '已收到伺服器確認回覆。繼續操作前請重新讀取狀態。';
       }
-      if (!changesExposure) forgetStatus();
+      if (!changesJournal) forgetStatus();
     } catch (error) { el('resultMessage').textContent = error.message; }
     finally {
-      if (changesExposure) {
-        exposureRevision++;
+      if (changesJournal) {
         journalPending = 'unknown';
-        el('journalMessage').textContent = '請重新讀取本機紀錄與目前狀態。';
+        clearJournal('請重新讀取本機紀錄與目前狀態。');
         forgetStatus();
       }
       busy = false; update();
@@ -255,8 +274,12 @@ _SCRIPT = r"""
       update();
     }
   }
-  el('token').addEventListener('input',forgetStatus);
-  el('forget').addEventListener('click',() => { el('token').value = ''; forgetStatus(); });
+  function credentialsChanged() {
+    clearJournal('尚未讀取本機紀錄，待處理數量未知。');
+    forgetStatus();
+  }
+  el('token').addEventListener('input',credentialsChanged);
+  el('forget').addEventListener('click',() => { el('token').value = ''; credentialsChanged(); });
   el('reservation').addEventListener('input',update);
   el('refresh').addEventListener('click',async () => {
     const revision = statusRevision;
@@ -270,13 +293,13 @@ _SCRIPT = r"""
   });
   el('loadJournal').addEventListener('click',async () => {
     if (busy) return;
-    const revision = exposureRevision;
+    const revision = ++journalRevision;
     try {
-      const value = await request('/api/demo-automation/native/journal?limit=100');
-      if (revision === exposureRevision) renderJournal(value);
+      const value = await request('/api/demo-automation/native/journal?limit=100&version=2');
+      if (revision === journalRevision) renderJournal(value);
     }
     catch (error) {
-      if (revision === exposureRevision) { journalPending = 'unknown'; el('journalMessage').textContent = error.message; update(); }
+      if (revision === journalRevision) { journalPending = 'unknown'; clearJournal(error.message); update(); }
     }
   });
   el('journalSelection').addEventListener('change',() => {
@@ -415,7 +438,7 @@ def render_manual_demo_dashboard_0056_v1(settings, *, recovery_only=False):
 <div class="grid">{initialization}
 <section class="card safety"><h2>安全控制</h2><p class="note">長時間執行中仍可操作。停止不會靜默平倉或取消既有保護。</p><button id="stop" class="secondary" disabled>停止並撤銷本機 Arm</button><div class="separator"></div>{_phrase("緊急停止", "emergencyPhrase", EMERGENCY_STOP_PHRASE)}<button id="emergencyStop" class="danger" disabled>緊急停止</button><p id="safetyMessage" class="note" role="status"></p><details><summary>查看停止回覆</summary><pre id="safetyResult"></pre></details></section>
 {entry_controls}
-<section class="card"><h2>未決結果對帳</h2><p class="note">送出後斷線或重新啟動，可先從本機找回交易，再讀取交易所核對。查詢與對帳不會重新送單。</p><button id="loadJournal" class="secondary" disabled>查找本機交易紀錄</button><p id="journalMessage" class="note" role="status">尚未讀取本機紀錄，待處理數量未知。</p><label>選取交易<select id="journalSelection" disabled><option value="">請先查找本機交易紀錄</option></select></label><label>預留 ID<input id="reservation" class="phrase" autocomplete="off" spellcheck="false" maxlength="64" placeholder="請從原操作紀錄複製完整 64 字元 ID"></label><button id="reconcile" disabled>對帳此預留紀錄</button><p class="note">若查詢失敗，請保持停止；不可將無法讀取當成沒有持倉或未曾送出。</p></section>
+<section class="card"><h2>未決結果對帳</h2><p class="note">送出後斷線或重新啟動，可先從本機找回交易，再讀取交易所核對。查詢與對帳不會重新送單。</p><button id="loadJournal" class="secondary" disabled>查找本機交易紀錄</button><p id="journalMessage" class="note" role="status">尚未讀取本機紀錄，待處理數量未知。</p><div id="configurationJournal" class="warning" hidden><strong>待復原的槓桿設定</strong><p id="configurationJournalState"></p><code id="configurationJournalId"></code><p>請保持停止並保留此設定意圖 ID。</p></div><label>選取交易<select id="journalSelection" disabled><option value="">請先查找本機交易紀錄</option></select></label><label>預留 ID<input id="reservation" class="phrase" autocomplete="off" spellcheck="false" maxlength="64" placeholder="請從原操作紀錄複製完整 64 字元 ID"></label><button id="reconcile" disabled>對帳此預留紀錄</button><p class="note">若查詢失敗，請保持停止；不可將無法讀取當成沒有持倉或未曾送出。</p></section>
 <section class="card wide"><h2>操作結果</h2><p id="resultMessage" role="status">尚未送出操作。</p><pre id="result" aria-label="操作回覆"></pre></section></div></main><script>{script}</script></body></html>"""
     digest = lambda text: base64.b64encode(
         hashlib.sha256(text.encode("utf-8")).digest()

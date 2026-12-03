@@ -259,7 +259,7 @@ function get(id) {
   return controls.get(id);
 }
 const root = '/api/demo-automation';
-const journalRoute = root + '/native/journal?limit=100';
+const journalRoute = root + '/native/journal?limit=100&version=2';
 const statusRoute = root + '/status';
 const reconcileRoute = root + '/native/reconcile';
 const replies = [];
@@ -289,7 +289,7 @@ function defer() {
 }
 const status = {recovered: true, armed: false, emergency_stop: false, locked: false};
 const journal = {
-  schema_version: 'ctcc.native_journal_readout.v1',
+  schema_version: 'ctcc.native_journal_readout.v2',
   database_head: '0058',
   account_binding_sha256: 'd'.repeat(64),
   execution_authority: false,
@@ -302,6 +302,7 @@ const journal = {
     local_state: 'reconciled_flat',
     protection_status: 'NOT_RECHECKED'
   }],
+  pending_leverage_configurations: [],
   total_native: 1, unresolved_native: 0, unresolved_other: 0, truncated: false, limit: 100
 };
 function assertPositiveBlocked() {
@@ -319,9 +320,27 @@ function assertBlocked() {
   get('token').value = 't'.repeat(31) + '1';
   get('token').events.input();
   await click('refresh', statusRoute, status);
-  await click('loadJournal', journalRoute, {...journal, unresolved_other: 1});
+  const pendingConfiguration = {
+    ...journal,
+    unresolved_other: 1,
+    pending_leverage_configurations: [{intent_id:'c'.repeat(64), instrument_id:config.symbols[0], phase:'attempted'}]
+  };
+  await click('loadJournal', journalRoute, pendingConfiguration);
   assertBlocked();
   assert.ok(get('journalMessage').textContent.includes('槓桿設定'));
+  assert.equal(get('configurationJournal').hidden, false);
+  assert.equal(get('configurationJournalId').textContent, 'c'.repeat(64));
+  assert.equal(get('reservation').value, '');
+  const stale = defer();
+  const staleRead = click('loadJournal', journalRoute, stale.promise);
+  get('token').value = 't'.repeat(31) + '2';
+  get('token').events.input();
+  stale.resolve(pendingConfiguration);
+  await staleRead;
+  assert.equal(get('configurationJournal').hidden, true);
+  assert.equal(get('configurationJournalId').textContent, '');
+  await click('refresh', statusRoute, status);
+  assertBlocked();
   await click('loadJournal', journalRoute, journal);
   get('instrument').value = config.symbols[0];
   get('strategy').value = config.strategies[0];

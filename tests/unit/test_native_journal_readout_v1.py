@@ -56,8 +56,71 @@ def test_journal_summary_counts_all_active_leverage_configurations_for_the_exact
     assert (
         "FROM public.qualification_leverage_configuration_intents_v1 "
         "WHERE environment='demo' AND account_id=:uid "
-        f"AND phase IN ({expected})) AS unresolved_other"
+        f"AND phase IN ({expected})"
     ) in statement
+    assert (
+        "(SELECT count(*) FROM pending_configuration) AS unresolved_other" in statement
+    )
+    assert "jsonb_agg(to_jsonb(pending_configuration))" in statement
+
+
+def _configuration(phase):
+    return {
+        "intent_id": "e" * 64,
+        "instrument_id": "BTC-USDT-SWAP",
+        "phase": phase,
+        "recorded_at": (NOW - timedelta(seconds=15)).isoformat(),
+        "original_expires_at": (NOW - timedelta(seconds=5)).isoformat(),
+    }
+
+
+@pytest.mark.parametrize("phase", ACTIVE_PHASES)
+def test_v2_exposes_only_the_local_pending_configuration_and_preserves_expired_rows(
+    phase,
+):
+    data = {
+        **empty(),
+        "unresolved_other": 1,
+        "pending_leverage_configurations": [_configuration(phase)],
+    }
+    result = journal._readout(data, uid="730058", head="0058", limit=20, version="2")
+    assert result.schema_version == "ctcc.native_journal_readout.v2"
+    [pending] = result.pending_leverage_configurations
+    assert pending.phase == phase
+    assert pending.intent_id == "e" * 64
+    assert pending.original_expires_at < result.observed_at
+    assert result.entries == ()
+    assert not result.execution_authority and not result.order_retry_authority
+    assert "730058" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "pending,count",
+    (
+        (None, 0),
+        ([_configuration("prepared")], 0),
+        ([_configuration("prepared"), _configuration("verified")], 2),
+        ([_configuration("not_sent")], 1),
+        (
+            [
+                {
+                    **_configuration("prepared"),
+                    "recorded_at": (NOW + timedelta(seconds=1)).isoformat(),
+                }
+            ],
+            1,
+        ),
+        ([{**_configuration("prepared"), "account_id": "730058"}], 1),
+    ),
+)
+def test_v2_rejects_inconsistent_configuration_projection(pending, count):
+    data = {
+        **empty(),
+        "unresolved_other": count,
+        "pending_leverage_configurations": pending,
+    }
+    with pytest.raises((DemoAutomationSafetyError, ValidationError)):
+        journal._readout(data, uid="730058", head="0058", limit=20, version="2")
 
 
 def test_other_unresolved_journal_work_is_not_hidden_by_native_only_listing():

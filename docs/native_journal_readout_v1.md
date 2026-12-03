@@ -12,10 +12,17 @@ roles. One bounded scoped SQL statement then reads local reservations. Unknown
 identity, unreadable data or an unexpected catalog returns a refusal, never an
 empty successful list. No owner database connection or new grants are used.
 
-Native reservations are listed with unresolved records first. The response also
-counts unresolved older-contract records in the same exact account/currency;
-they cannot disappear just because the native list is empty. Truncation is
-explicit. The API exposes neither raw UID nor credential/session values.
+Native reservations are listed with unresolved records first. The response counts
+unresolved older-contract records in the exact account and settlement currency
+and pending leverage configurations for the exact account. Truncation is
+explicit. The API response omits raw UID and credential/session values.
+
+The default response remains v1. The dashboard requests `version=2` to show
+the active leverage configuration's instrument, intent ID and durable phase.
+One SQL snapshot covers the reservation page, both counts and the configuration
+projection. The phase can remain visible after the original execution expiry.
+Keep Stop active and retain the configuration intent ID for recovery. Use a
+trade reservation ID in the reservation reconciliation field.
 
 This is a local journal, not a fresh position/protection reconciliation. Every
 row therefore says `protection_status=NOT_RECHECKED`; account completeness and

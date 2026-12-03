@@ -1,6 +1,7 @@
 """Offline only: no Control owner, live database or OKX I/O."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -20,7 +21,7 @@ from app.demo_automation.native_requests_v2 import (
     NativeDemoConfigureLeverageRequestV1,
     NativeDemoConfigureLeverageResultV1,
 )
-from app.domain.source_primitives import canonical, sha
+from app.domain.source_primitives import PublicReceiptError, canonical, decode, sha
 from tests.unit.native_function_primitive_fixture_v1 import foreign_primitive_v1
 
 
@@ -486,3 +487,60 @@ async def test_configuration_root_holds_transaction_through_tls_bytes_and_cleanu
     finally:
         session.sync_session.close()
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "echo,s_code,accepted",
+    (
+        ("5.0", "0", True),
+        ("5", "0", True),
+        ("5.00000001", "0", False),
+        ("NaN", "0", False),
+        ("5e0", "0", False),
+        (5.0, "0", False),
+        ("5.0", 0, False),
+    ),
+)
+def test_native_leverage_raw_ack_uses_the_same_exact_decimal_echo(
+    echo, s_code, accepted
+):
+    from app.exchange.okx.native_demo_transport_v2 import _ResponseDataJournalV2
+    from app.trade_qualification import native_leverage_configuration_v1 as actor
+
+    journal = _ResponseDataJournalV2()
+    request = {"instId": "BTC-USDT-SWAP", "lever": "5", "mgnMode": "isolated"}
+    row = {**request, "lever": echo, "posSide": "net", "sCode": s_code}
+    raw = json.dumps({"code": "0", "data": [row]}).encode("utf-8")
+    journal.retain_headers(200, ((b"content-type", b"application/json"),))
+    journal.retain_body(raw)
+    journal.retain_eof()
+    binding, transport, observation = object(), object(), object()
+    transport_state = {"observed": observation}
+    state = {
+        "binding": binding,
+        "view": transport,
+        "transport": transport_state,
+        "request_json": canonical(request),
+        "intent_id": "b" * 64,
+    }
+    response = actor.contracts.NativeLeverageConfigurationResponseViewV1(
+        binding, transport, object(), observation, journal, transport_state
+    )
+    scanned = []
+    receipt = foreign_primitive_v1(
+        actor._response_receipt_v1,
+        {"_source_scan": lambda original, body: scanned.append(body)},
+    )
+    if not accepted:
+        with pytest.raises(
+            (actor.NativeLeverageConfigurationError, PublicReceiptError)
+        ):
+            receipt(state, response)
+        assert scanned == []
+        return
+    recorded = receipt(state, response)
+    assert scanned == [recorded]
+    evidence = decode(recorded)
+    assert evidence["body_sha256"] == sha(raw)
+    assert evidence["body_json"].encode("utf-8") == raw
+    assert evidence["execution_authority"] is evidence["order_retry_authority"] is False

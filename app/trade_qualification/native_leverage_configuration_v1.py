@@ -963,22 +963,22 @@ def _response_receipt_v1(state, view):
         and type(value.get("data")) is list
         and len(value["data"]) == 1
     )
-    member, request = value["data"][0], decode(state["request_json"])
+    request = decode(state["request_json"])
     _need(
-        type(member) is dict
-        and type(member.get("lever")) is str
-        and member["lever"] == request["lever"]
-        and member.get("mgnMode") == "isolated"
-        and member.get("instId") == request["instId"]
-        and ("sCode" not in member or member["sCode"] == "0")
+        type(value["data"][0]) is dict
+        and type(request) is dict
+        and request.get("mgnMode") == "isolated"
     )
-    if "posSide" in request:
-        _need(member.get("posSide") == request["posSide"])
-    else:
-        _need(
-            "posSide" not in member
-            or (type(member["posSide"]) is str and member["posSide"] in ("", "net"))
+    try:
+        private_rest._project_successful_write_data(
+            path="/api/v5/account/set-leverage",
+            signed_body_text=state["request_json"].decode("utf-8"),
+            data=value["data"],
         )
+    except private_rest.OkxPrivateApiError:
+        raise NativeLeverageConfigurationError(
+            "native_leverage_configuration_unavailable"
+        ) from None
     _need(
         type(journal.headers) is tuple
         and len(journal.headers) <= 256

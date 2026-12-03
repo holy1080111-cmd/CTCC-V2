@@ -9,7 +9,10 @@ from fastapi import FastAPI
 
 from app.api import security
 from app.api.routers import demo_automation as routes
-from app.demo_automation.native_journal_models_v1 import NativeJournalReadoutV1
+from app.demo_automation.native_journal_models_v1 import (
+    NativeJournalReadoutV1,
+    NativeJournalReadoutV2,
+)
 
 TOKEN = "declared-synthetic-local-journal-token-000000000000"
 
@@ -81,6 +84,8 @@ async def test_authenticated_get_passes_exact_header_and_bounded_limit_only(
         assert result.status_code == 200
         value = result.json()
         assert value["entries"] == [] and value["account_complete"] is False
+        assert value["schema_version"] == "ctcc.native_journal_readout.v1"
+        assert "pending_leverage_configurations" not in value
         assert value["execution_authority"] is value["order_retry_authority"] is False
         assert TOKEN not in result.text
     assert calls == [{"limit": 20, "operator_token": TOKEN}]
@@ -125,3 +130,28 @@ async def test_source_failure_is_unknown_and_private_details_never_reach_ui(
         )
         assert result.status_code == 409
         assert result.json() == {"detail": "native_demo_journal_unavailable"}
+
+
+@pytest.mark.asyncio
+async def test_version_two_journal_is_explicit_and_authenticated(app, monkeypatch):
+    calls = []
+
+    async def data_only(**kwargs):
+        calls.append(kwargs)
+        row = response().model_dump(exclude={"schema_version"})
+        return NativeJournalReadoutV2(**row, pending_leverage_configurations=())
+
+    monkeypatch.setattr(routes.safe_demo_automation, "native_journal_v1", data_only)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        path = "/api/demo-automation/native/journal?limit=20&version="
+        assert (await client.get(path + "2")).status_code == 401
+        headers = {"X-CTCC-Token": TOKEN}
+        assert (await client.get(path + "3", headers=headers)).status_code == 422
+        response_v2 = await client.get(path + "2", headers=headers)
+        assert response_v2.status_code == 200
+        assert response_v2.json()["schema_version"] == "ctcc.native_journal_readout.v2"
+        assert response_v2.json()["pending_leverage_configurations"] == []
+        assert TOKEN not in response_v2.text
+    assert calls == [{"limit": 20, "operator_token": TOKEN, "version": "2"}]

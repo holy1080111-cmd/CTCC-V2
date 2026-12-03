@@ -10,7 +10,10 @@ from app.database.repositories import native_closed_reporting_0056_v1 as databas
 from app.demo_automation import DemoAutomationBusyError, DemoAutomationSafetyError
 from app.demo_automation import native_caller_v2 as caller
 from app.demo_automation import native_server_selectors_v2 as selectors
-from app.demo_automation.native_journal_models_v1 import NativeJournalReadoutV1
+from app.demo_automation.native_journal_models_v1 import (
+    NativeJournalReadoutV1,
+    NativeJournalReadoutV2,
+)
 from app.domain import native_database_profile_v1 as profiles
 from app.domain.source_primitives import canonical, sha
 from app.exchange.okx.private_rest import OkxDemoPrivateRestClient
@@ -31,15 +34,20 @@ WITH scoped AS MATERIALIZED (
  SELECT * FROM native_rows
  ORDER BY (local_state='reconciled_flat'),created_at DESC,reservation_id
  LIMIT :limit
+), pending_configuration AS MATERIALIZED (
+ SELECT intent_id, request_json::jsonb->>'instId' AS instrument_id, phase,
+        db_recorded_at AS recorded_at, original_expires_at
+ FROM public.qualification_leverage_configuration_intents_v1
+ WHERE environment='demo' AND account_id=:uid
+   AND phase IN ('prepared','attempted','verified','unknown')
 )
 SELECT pg_catalog.clock_timestamp() AS observed_at,
        (SELECT count(*) FROM native_rows) AS total_native,
        (SELECT count(*) FROM native_rows WHERE local_state<>'reconciled_flat') AS unresolved_native,
        (SELECT count(*) FROM scoped WHERE local_state<>'reconciled_flat'
           AND contract_version IS DISTINCT FROM 'ctcc-reservation-request-native-v4')
-       + (SELECT count(*) FROM public.qualification_leverage_configuration_intents_v1
-            WHERE environment='demo' AND account_id=:uid
-              AND phase IN ('prepared','attempted','verified','unknown')) AS unresolved_other,
+       + (SELECT count(*) FROM pending_configuration) AS unresolved_other,
+       COALESCE((SELECT jsonb_agg(to_jsonb(pending_configuration)) FROM pending_configuration),'[]'::jsonb) AS pending_leverage_configurations,
        COALESCE((SELECT jsonb_agg(to_jsonb(page) ORDER BY (local_state='reconciled_flat'),created_at DESC,reservation_id) FROM page),'[]'::jsonb) AS entries
 """)
 
@@ -49,19 +57,21 @@ def _need(value):
         raise DemoAutomationSafetyError("native_journal_readout_unavailable")
 
 
-def _readout(raw, *, uid, head, limit):
+def _readout(raw, *, uid, head, limit, version="1"):
     """Strict DATA projection only. No caller-supplied success flag is read."""
-    _need(
-        type(raw) is dict
-        and set(raw)
-        == {
-            "observed_at",
-            "total_native",
-            "unresolved_native",
-            "unresolved_other",
-            "entries",
-        }
-    )
+    _need(version in ("1", "2"))
+    fields = {
+        "observed_at",
+        "total_native",
+        "unresolved_native",
+        "unresolved_other",
+        "entries",
+    }
+    if version == "2":
+        fields.add("pending_leverage_configurations")
+    _need(type(raw) is dict and set(raw) == fields)
+    if version == "2":
+        _need(type(raw["pending_leverage_configurations"]) is list)
     _need(type(raw["entries"]) is list and len(raw["entries"]) <= limit)
     _need(
         all(
@@ -79,7 +89,8 @@ def _readout(raw, *, uid, head, limit):
         "limit": limit,
         "truncated": raw["total_native"] > limit,
     }
-    return NativeJournalReadoutV1.model_validate_json(canonical(value), strict=True)
+    model = NativeJournalReadoutV2 if version == "2" else NativeJournalReadoutV1
+    return model.model_validate_json(canonical(value), strict=True)
 
 
 def _local_writer_pins_v1(factories):
@@ -89,7 +100,9 @@ def _local_writer_pins_v1(factories):
     return factory, engine, names, route
 
 
-async def read_native_journal_for_service_v1(service, *, limit, operator_token):
+async def read_native_journal_for_service_v1(
+    service, *, limit, operator_token, version="1"
+):
     """One operator-requested signed GET, then bounded scoped local SELECT only.
 
     Neither Arm nor order-write enablement is needed to find a lost operation.
@@ -99,7 +112,7 @@ async def read_native_journal_for_service_v1(service, *, limit, operator_token):
     _NATIVE_GUARD()
     await require_ctcc_token(operator_token)
     settings = caller._service(service)
-    _need(type(limit) is int and 1 <= limit <= 100)
+    _need(type(limit) is int and 1 <= limit <= 100 and version in ("1", "2"))
     _need(service._recovered is True and service.repository is not None)
     _need(
         settings.trading_mode == "okx_demo"
@@ -152,7 +165,12 @@ async def read_native_journal_for_service_v1(service, *, limit, operator_token):
                         .one()
                     )
                     _need(selectors._record(selection) is selected)
-                    result = _readout(raw, uid=uid, head=head, limit=limit)
+                    _need("pending_leverage_configurations" in raw)
+                    if version == "1":
+                        raw.pop("pending_leverage_configurations")
+                    result = _readout(
+                        raw, uid=uid, head=head, limit=limit, version=version
+                    )
                 _need(selectors._record(selection) is selected)
         finally:
             if selection is not None:

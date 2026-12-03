@@ -1,8 +1,13 @@
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 
 from app.api.security import require_ctcc_token
 from app.demo_automation import DemoAutomationBusyError, DemoAutomationSafetyError
-from app.demo_automation.native_journal_models_v1 import NativeJournalReadoutV1
+from app.demo_automation.native_journal_models_v1 import (
+    NativeJournalReadoutV1,
+    NativeJournalReadoutV2,
+)
 from app.demo_automation.native_requests_v2 import (
     NativeDemoActionResultV2,
     NativeDemoArmExecuteRequestV2,
@@ -63,14 +68,21 @@ async def automation_history(
     return await safe_demo_automation.history(limit)
 
 
-@router.get("/native/journal", response_model=NativeJournalReadoutV1)
+@router.get(
+    "/native/journal", response_model=NativeJournalReadoutV1 | NativeJournalReadoutV2
+)
 async def native_journal(
     limit: int = Query(default=20, ge=1, le=100),
+    version: Literal["1", "2"] = Query(default="1"),
     operator_token: str | None = Header(default=None, alias="X-CTCC-Token"),
     _: None = Depends(require_ctcc_token),
-) -> NativeJournalReadoutV1:
+) -> NativeJournalReadoutV1 | NativeJournalReadoutV2:
     await require_ctcc_token(operator_token)
     try:
+        if version == "2":
+            return await safe_demo_automation.native_journal_v1(
+                limit=limit, operator_token=operator_token, version=version
+            )
         return await safe_demo_automation.native_journal_v1(
             limit=limit, operator_token=operator_token
         )

@@ -5,7 +5,9 @@ It creates a UUID-named disposable database and three roles, grants the unchange
 44-statement Demo plan, and proves the real successor graph and held Control.
 """
 
+import asyncio
 import json
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from app.database.repositories import qualification_native_checkpoint_v2 as chec
 from app.database.repositories.account_capture_journal import (
     AccountCaptureJournalRepository,
 )
+from app.database.repositories.demo_automation import DemoAutomationRepository
 from app.database.repositories.demo_control import DemoControlRepository
 from app.database.repositories.demo_control_current56_v1 import (
     DemoControlRepository0056V1,
@@ -35,6 +38,7 @@ from app.database.repositories.public_runtime_bundle_custody import (
     RuntimeBundleCustodyRepository,
 )
 from app.database.repositories.qualification_ledger import QualificationLedgerRepository
+from app.demo_automation import native_journal_readout_v1 as journal_readout
 from app.demo_automation.native_server_selectors_v2 import (
     ConfiguredNativeDemoFactoriesV2,
 )
@@ -42,6 +46,11 @@ from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_leverage_configuration_schema_v55 as configuration_schema
 from app.domain import native_protective_hold_schema_v58 as hold
 from app.domain.source_primitives import canonical, decode, sha
+from app.exchange.okx import (
+    native_demo_leverage_configuration_transport_v1 as root_configuration,
+)
+from app.exchange.okx import native_demo_transport_v2 as transport
+from app.exchange.okx import native_demo_write_v2 as root
 from app.trade_qualification import account_current_source_verifier as current
 from app.trade_qualification import account_observation_index as observed
 from app.trade_qualification import captured_execution_mode_v1 as execution_mode
@@ -59,6 +68,7 @@ from tests.integration.test_gate3_fitted_candidate_custody_pg import (
     _isolated_tls_database_config,
 )
 from tests.integration.test_native_protective_hold_schema_v58_pg import _upgrade
+from tests.unit.native_function_primitive_fixture_v1 import foreign_primitive_v1
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 ROOT = Path(__file__).resolve().parents[2]
@@ -215,6 +225,7 @@ async def test_actual0058_restricted_demo_profile_retains_full_graph_and_protect
             .mappings()
             .one()
         )
+        assert raw.pop("pending_leverage_configurations") == []
         view = journal._readout(raw, uid=scope.account_id, head="0058", limit=20)
         assert view.total_native == view.unresolved_native == view.unresolved_other == 0
         assert (
@@ -323,7 +334,7 @@ async def _flat_configuration_lineage(monkeypatch, owner, selected):
         )
         session.add_all(
             [
-                DemoAutomationState(id=1, session_date=now.date()),
+                DemoAutomationState(id=1, session_date=now.date(), control_revision=1),
                 OkxDemoSyncCheckpoint(
                     id=1,
                     status="reconciled",
@@ -350,7 +361,7 @@ async def _flat_configuration_lineage(monkeypatch, owner, selected):
     return item, owner_token
 
 
-async def _flat_configuration_context(selected, roles, lineage):
+async def _flat_configuration_context(selected, roles, lineage, *, target=3):
     scope = lineage.scope
     factory = selected.writer_factory
     ledger = QualificationLedgerRepository(factory, clock=lambda: datetime.now(UTC))
@@ -411,13 +422,17 @@ async def _flat_configuration_context(selected, roles, lineage):
         expected_plan_sha256=reference.plan_sha256,
         expected_packet_sha256=reference.packet_sha256,
     )
-    instrument, target = "BTC-USDT-SWAP", 3
+    instrument, configured = "BTC-USDT-SWAP", 3
     execution = execution_mode.select_captured_isolated_execution_v1(
-        captured, instrument_id=instrument, direction="long", requested_leverage=target
+        captured,
+        instrument_id=instrument,
+        direction="long",
+        requested_leverage=configured,
     )
     assert execution.position_mode == "net_mode"
     assert (
-        execution.observation.margin_mode == "isolated" and execution.leverage == target
+        execution.observation.margin_mode == "isolated"
+        and execution.leverage == configured
     )
 
     request = canonical(
@@ -428,7 +443,7 @@ async def _flat_configuration_context(selected, roles, lineage):
     plan = canonical(
         {
             "schema_version": "ctcc.native_flat_leverage_configuration.plan.v1",
-            "action": "NO_CHANGE",
+            "action": "NO_CHANGE" if target == configured else "SET_LEVERAGE",
             "position_mode": execution.position_mode,
             "configured_leverage": int(execution.leverage),
             "target_leverage": target,
@@ -579,6 +594,308 @@ async def _flat_configuration_release(monkeypatch, context, owner_token):
     return released, clearance
 
 
+async def _set_leverage_through_held_fixture(binding, context):
+    """Use real held SQL and Root lock/response primitives with an in-memory venue."""
+    source = context.source_view
+    method, path = "POST", "/api/v5/account/set-leverage"
+    transport_key = root._LEVERAGE_CONFIGURATION_KEY_V1
+    response_key = actor._ROOT_RESPONSE_KEY_V1
+    scope = source.control_state.scope
+    root_context = actor.contracts.NativeLeverageConfigurationTransportContextV1(
+        None,
+        source.scope,
+        source.session_factory,
+        None,
+        "fixture",
+        source.control_state.pins.credential_session_sha256,
+        source.original_expires_at,
+        0,
+        None,
+        context.intent_id,
+    )
+    view = actor.contracts.NativeLeverageConfigurationTransportViewV1(
+        binding,
+        root_context,
+        context.intent_id,
+        context.attempt_id,
+        source.plan.request_json,
+        sha(source.plan.request_json),
+        context.intent_row_json,
+        context.attempt_row_json,
+        source.source_receipt_json,
+        source.plan.receipt_json,
+        context.scope_json,
+        object(),
+    )
+    snapshot = {
+        "control": {
+            "scope": scope,
+            "observation": SimpleNamespace(
+                state=source.control_state,
+                event_sha256=source.control_event_sha256,
+            ),
+        }
+    }
+    source.source_state = snapshot
+    state = {
+        "binding": binding,
+        "view": view,
+        "source": source,
+        "transport": {"root_phase": "ROOT_RETAINED"},
+        "phase": "MOVED",
+        "lock": None,
+        "owned_database": context.owned_database,
+        "scope_json": context.scope_json,
+        "intent_id": context.intent_id,
+        "intent_row_json": context.intent_row_json,
+        "attempt_row_json": context.attempt_row_json,
+        "result_row_json": context.result_row_json,
+        "request_json": view.request_json,
+    }
+    receipts, observed, requests = {}, {}, []
+
+    def check(actual):
+        assert actual is binding and state["phase"] == "MOVED"
+        assert datetime.now(UTC) < source.original_expires_at
+        return state
+
+    def check_source(actual):
+        assert actual is snapshot and state["source"] is source
+        check(binding)
+        return native._stamp_v6()
+
+    # Foreign namespaces exercise the original code without registering a fake
+    # Source capability or patching any installed native transport guard.
+    source_holder = foreign_primitive_v1(
+        flat._held_configuration_checkpoint.__wrapped__, {"_check": check_source}
+    )
+    source_api = SimpleNamespace(
+        _check=check_source,
+        _held_configuration_checkpoint=asynccontextmanager(source_holder),
+    )
+    prepare = foreign_primitive_v1(
+        actor._prepare_configuration_transport_transaction, {"_check": check}
+    )
+    physical = foreign_primitive_v1(
+        actor._check_native_leverage_configuration_physical_v1, {"_check": check}
+    )
+    driver_globals = {
+        "_check": check,
+        "source": source_api,
+        "_prepare_configuration_transport_transaction": prepare,
+        "_NATIVE_GUARD": lambda: check(binding),
+        "_check_native_leverage_configuration_physical_v1": physical,
+    }
+    held_transport = asynccontextmanager(
+        foreign_primitive_v1(
+            actor._hold_native_leverage_configuration_transport_v1, driver_globals
+        )
+    )
+    lock = foreign_primitive_v1(
+        actor._lock_native_leverage_configuration_v1, driver_globals
+    )
+    functions = {
+        "_lock_native_leverage_configuration_v1": lock,
+        "_check_native_leverage_configuration_physical_v1": physical,
+    }
+
+    def fixture_record(actual):
+        assert actual is record and state["binding"] is binding
+        return actual
+
+    root_globals = {
+        "_root": lambda: root,
+        "_function": functions.__getitem__,
+        "_context": fixture_record,
+        "live_v1": lambda actual: (
+            check(actual["binding"])["view"],
+            root_context,
+            None,
+        ),
+        "_api": lambda: (None, None, (None, response_key)),
+        "_OBSERVED": observed,
+        "_RESPONSES": receipts,
+    }
+    require_lock = foreign_primitive_v1(
+        root_configuration.require_lock_v1, root_globals
+    )
+    root_globals["require_lock_v1"] = require_lock
+    accept = foreign_primitive_v1(root_configuration._accept_lock_v1, root_globals)
+    root_globals["_accept_lock_v1"] = accept
+    final_lock = foreign_primitive_v1(
+        root_configuration.lock_after_tls_v1, root_globals
+    )
+    capture_response = foreign_primitive_v1(
+        root_configuration._mint_response_v1, root_globals
+    )
+    require_response = foreign_primitive_v1(
+        root_configuration._response_v1, root_globals
+    )
+    root_globals["_response_v1"] = require_response
+    take_response = foreign_primitive_v1(
+        root_configuration._take_native_leverage_configuration_response_v1, root_globals
+    )
+    response_scan = foreign_primitive_v1(
+        actor._response_receipt_v1, {"_source_scan": lambda _state, _body: None}
+    )
+    journal = transport._ResponseDataJournalV2()
+    async with source.session_factory() as session, session.begin():
+        record = {
+            "binding": binding,
+            "state": state["transport"],
+            "view": view,
+            "received": journal,
+            "session": session,
+        }
+        async with held_transport(binding, session, key=transport_key):
+            first = await lock(binding, session, key=transport_key)
+            accept(record, first, None)
+            own_journal = await _read_local_configuration_journal(
+                session, scope.account_id
+            )
+            (pending,) = own_journal.pending_leverage_configurations
+            assert (
+                own_journal.unresolved_other == 1
+                and own_journal.execution_authority is False
+            )
+            assert (pending.intent_id, pending.phase, pending.instrument_id) == (
+                context.intent_id,
+                "attempted",
+                "BTC-USDT-SWAP",
+            )
+            assert pending.original_expires_at == source.original_expires_at
+            foreign_journal = await _read_local_configuration_journal(session, "730459")
+            assert foreign_journal.pending_leverage_configurations == ()
+            assert foreign_journal.unresolved_other == 0
+            # Mock TLS terminates here. The second lock and negative shared
+            # control read are the real SQL checks before the one mock send.
+            await final_lock(record)
+            last = record["configuration_locked"]
+            assert last.database_metadata[:9] == first.database_metadata[:9]
+            assert last.database_metadata[8] not in (
+                decode(view.intent_row_json)["db_transaction_id"],
+                decode(view.attempt_row_json)["db_transaction_id"],
+            )
+            assert (
+                await DemoAutomationRepository.read_native_write_control_in_transaction(
+                    session, expected_revision=1
+                )
+                == 1
+            )
+            assert require_lock(record) is view
+            request = root_configuration._request_document(view)
+            assert (method, path) == ("POST", root_configuration.PATH)
+            assert request == {
+                "instId": "BTC-USDT-SWAP",
+                "lever": "5",
+                "mgnMode": "isolated",
+            }
+            requests.append((method, path, canonical(request)))
+            returned = canonical(
+                {"code": "0", "data": [{**request, "lever": "5.0", "posSide": "net"}]}
+            )
+            journal.retain_headers(200, ((b"content-type", b"application/json"),))
+            journal.retain_body(returned)
+            journal.retain_eof()
+            assert require_lock(record) is view
+
+    assert requests == [(method, path, view.request_json)]
+    assert not session.in_transaction() and not last.root_transaction.is_active
+    assert last.connection.get_transaction() is None
+    record.update(driver_finished=True, unlocked=True)
+    response = capture_response(record)
+    receipt = take_response(response, key=response_key)
+    with pytest.raises(
+        ValueError, match="native_leverage_configuration_transport_unavailable"
+    ):
+        take_response(response, key=response_key)
+    assert response.exchange_code == "0" and response.response_sha256 == sha(returned)
+    assert response.execution_authority is response.order_retry_authority is False
+    return response_scan(state, receipt), datetime.now(UTC)
+
+
+async def _read_local_configuration_journal(session, uid):
+    raw = dict(
+        (await session.execute(journal_readout._QUERY, {"uid": uid, "limit": 20}))
+        .mappings()
+        .one()
+    )
+    return journal_readout._readout(raw, uid=uid, head="0058", limit=20, version="2")
+
+
+async def _fresh_set_leverage_readback(monkeypatch, source, ack_at):
+    """Replay a distinct V7 account read with only the isolated leverage changed."""
+    seed = lineage_fixture.seed
+    wire = seed.wire_fixture
+    stamp = datetime.now(UTC) + timedelta(milliseconds=1)
+    anchor = stamp.replace(microsecond=stamp.microsecond // 1000 * 1000)
+    assert anchor >= ack_at
+    offset = int((anchor - seed.NOW).total_seconds() * 1000)
+    pages = seed._shift_declared_source(wire.empty_v7_pages(), offset)
+    pages["leverage_isolated"] = [[wire.row("leverage_isolated", lever="5")]]
+    original = decode(source.source_receipt_json)["current_reference"]
+    with monkeypatch.context() as ingress:
+        ingress.setattr(wire, "NOW", anchor)
+        chain, harness = await wire.recorded_v7(
+            ingress,
+            pages=pages,
+            offset_seconds=0,
+            plan_changes={
+                "plan_id": "configuration-readback-" + uuid4().hex,
+                "created_at": anchor,
+                "history_start": anchor - timedelta(days=7),
+                "history_end": anchor - timedelta(seconds=1),
+                "session_binding_id": "c" * 64,
+            },
+        )
+    assert harness.requests and all(
+        request.method == "GET" for request in harness.requests
+    )
+    reference = observed.source_reference(chain)
+    assert reference.capture_id != original["capture_id"]
+    assert reference.session_binding_sha256 == original["session_binding_sha256"]
+    packet = seed.lifecycle._packet(chain, reference)
+    assert packet.observations[0].request_started_at >= ack_at
+    cutoff = max(packet.completed_at, *(entry.readback_at for entry in chain))
+    wait = (cutoff - datetime.now(UTC)).total_seconds()
+    assert wait < 1
+    if wait > 0:
+        await asyncio.sleep(wait)
+    replay = current.verify_current_account_sources(
+        chain,
+        reference=reference,
+        scope=source.scope,
+        validated_at=datetime.now(UTC),
+        expected_policy_sha256=current.V7_POLICY_SHA256,
+    )
+    assert decode(replay.receipt_json)["observed_flat"] is True
+    captured = execution_mode.derive_captured_execution_mode_v1(
+        packet,
+        expected_plan_sha256=reference.plan_sha256,
+        expected_packet_sha256=reference.packet_sha256,
+    )
+    selected = execution_mode.select_captured_isolated_execution_v1(
+        captured,
+        instrument_id="BTC-USDT-SWAP",
+        direction="long",
+        requested_leverage=5,
+    )
+    assert selected.position_mode == "net_mode" and selected.leverage == 5
+    return canonical(
+        {
+            "component": "ctcc.actual0058_configuration_v7_get_fixture.v1",
+            "original_source_receipt_sha256": sha(source.source_receipt_json),
+            "current_reference": observed.reference_document(reference),
+            "current_receipt_json": replay.receipt_json.decode("utf-8"),
+            "selected_execution_receipt_sha256": selected.receipt_sha256,
+            "request_sha256": sha(source.plan.request_json),
+            "target_leverage": 5,
+            "execution_authority": False,
+            "order_retry_authority": False,
+        }
+    )
+
+
 async def test_actual0058_no_change_configuration_commit_and_negative_cleanup(
     _actual58_demo_lab, monkeypatch
 ):
@@ -690,8 +1007,218 @@ async def test_actual0058_no_change_configuration_commit_and_negative_cleanup(
         == 5
     )
     assert lineage_fixture.seed._now() >= transactions[-1][9] >= transactions[0][9]
+    await _assert_flat_configuration_after_commit(
+        selected,
+        roles,
+        lineage.scope,
+        released,
+        ledger_revision=2,
+        attempts=0,
+        results=1,
+    )
 
-    scope = lineage.scope
+
+async def test_actual0058_set_leverage_commit_attempt_verified_and_settled(
+    _actual58_demo_lab, monkeypatch
+):
+    """Exercise SET_LEVERAGE durability against isolated PG and a mock venue."""
+    owner, selected, names = _actual58_demo_lab
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0058
+    )
+    assert native._source_bootstrap_marker_v6() is None
+    lineage, owner_token = await _flat_configuration_lineage(
+        monkeypatch, owner, selected
+    )
+    context, intent, lineage_data = await _flat_configuration_context(
+        selected, roles, lineage, target=5
+    )
+    binding = object()
+    key = actor._REPOSITORY_KEY_V1
+    commits, readbacks = [], []
+
+    def replay_repository(actual, *, key):
+        assert actual is binding and key is configuration._SOURCE_KEY_V1
+        context.sampled_at = datetime.now(UTC)
+        return context
+
+    async def persist(insert, raw, *, phase, ledger_revision):
+        capability = await insert(binding, raw, key=key)
+        readback = await configuration.read_configuration_commit_v1(capability, key=key)
+        assert configuration._replay_configuration_readback_v1(readback, key=key) == (
+            binding,
+            readback,
+        )
+        saved_intent, scope = (
+            decode(readback.intent_row_json),
+            decode(readback.scope_json),
+        )
+        assert saved_intent["phase"] == phase and saved_intent["intent_id"] == sha(
+            intent
+        )
+        assert saved_intent["core_json"].encode("utf-8") == intent
+        assert (
+            saved_intent["request_json"].encode("utf-8")
+            == context.source_view.plan.request_json
+        )
+        assert (
+            saved_intent["source_json"].encode("utf-8")
+            == context.source_view.source_receipt_json
+        )
+        assert (
+            scope["account_revision"] == 0
+            and scope["ledger_revision"] == ledger_revision
+        )
+        assert scope["claims_json"] is scope["claims_sha256"] is None
+        context.scope_json = readback.scope_json
+        context.intent_id = saved_intent["intent_id"]
+        context.intent_row_json = readback.intent_row_json
+        context.attempt_row_json = readback.attempt_row_json
+        context.attempt_id = (
+            None
+            if readback.attempt_row_json is None
+            else decode(readback.attempt_row_json)["attempt_id"]
+        )
+        context.result_row_json = readback.result_row_json
+        context.database_phase = phase
+        context.result_sequence = saved_intent["latest_result_sequence"]
+        commits.append(capability)
+        readbacks.append(readback)
+        return readback
+
+    with monkeypatch.context() as handoff:
+        handoff.setattr(
+            actor,
+            "_replay_native_leverage_configuration_repository_v1",
+            replay_repository,
+        )
+        prepared = await persist(
+            configuration.insert_configuration_intent_v1,
+            intent,
+            phase="prepared",
+            ledger_revision=1,
+        )
+        assert prepared.attempt_row_json is prepared.result_row_json is None
+        attempt = canonical(
+            {
+                "schema_version": "ctcc.native_leverage_configuration.attempt.v1",
+                "intent_id": context.intent_id,
+                "request_sha256": sha(context.source_view.plan.request_json),
+                "account_revision": 0,
+                "previous_ledger_revision": 1,
+                "ledger_revision": 2,
+                "execution_authority": False,
+                "order_retry_authority": False,
+            }
+        )
+        attempted = await persist(
+            configuration.insert_configuration_attempt_v1,
+            attempt,
+            phase="attempted",
+            ledger_revision=2,
+        )
+        attempt_row = decode(attempted.attempt_row_json)
+        assert attempt_row["attempt_id"] == sha(attempt)
+        assert attempt_row["attempt_json"].encode("utf-8") == attempt
+        assert attempted.result_row_json is None
+
+        response, ack_at = await _set_leverage_through_held_fixture(binding, context)
+        signed_readback = await _fresh_set_leverage_readback(
+            monkeypatch, context.source_view, ack_at
+        )
+        component_result = foreign_primitive_v1(
+            actor._result_document_v1, {"_source_scan": lambda _state, _body: None}
+        )
+        result_scope = dict(
+            vars(context), request_json=context.source_view.plan.request_json
+        )
+        verified = component_result(
+            result_scope,
+            "verified",
+            {
+                "root_response_receipt_json": response.decode("utf-8"),
+                "signed_readback_json": signed_readback.decode("utf-8"),
+            },
+        )
+        first_result = await persist(
+            configuration.append_configuration_result_v1,
+            verified,
+            phase="verified",
+            ledger_revision=3,
+        )
+        verified_row = decode(first_result.result_row_json)
+        assert verified_row["result_id"] == sha(verified)
+        assert verified_row["result_json"].encode("utf-8") == verified
+        assert first_result.attempt_row_json == attempted.attempt_row_json
+
+        released, clearance = await _flat_configuration_release(
+            monkeypatch, context, owner_token
+        )
+        context.expected_control_state = released.state
+        context.expected_control_event_sha256 = released.event_sha256
+        result_scope = dict(
+            vars(context), request_json=context.source_view.plan.request_json
+        )
+        settled = component_result(
+            result_scope,
+            "settled",
+            {
+                "source_cleanup_receipt_json": clearance.decode("utf-8"),
+                "root_cleanup_receipt_json": canonical(
+                    {
+                        "component": "ctcc.actual0058_configuration_mock_transport_closed.v1",
+                        "response_receipt_sha256": sha(response),
+                        "readback_fixture_sha256": sha(signed_readback),
+                    }
+                ).decode("utf-8"),
+                "verified_result_id": verified_row["result_id"],
+            },
+        )
+        final = await persist(
+            configuration.append_configuration_result_v1,
+            settled,
+            phase="settled",
+            ledger_revision=4,
+        )
+        settled_row = decode(final.result_row_json)
+        assert settled_row["result_json"].encode("utf-8") == settled
+        assert settled_row["attempt_id"] == context.attempt_id
+        assert (
+            settled_row["result_sequence"] == 2
+            and settled_row["previous_phase"] == "verified"
+        )
+        assert final.attempt_row_json == attempted.attempt_row_json
+        configuration._compact_configuration_commits_v1(
+            binding, tuple(commits), tuple(readbacks), key=key
+        )
+        with pytest.raises(ValueError):
+            configuration._replay_configuration_readback_v1(final, key=key)
+
+    metadata = [
+        meta
+        for readback in readbacks
+        for meta in (readback.write_metadata, readback.read_metadata)
+    ]
+    assert {meta[0] for meta in metadata} == {names[0]}
+    assert {meta[3] for meta in metadata} == {lineage_data["db_role_oid"]}
+    assert (
+        len({meta[8] for meta in metadata} | {lineage_data["db_transaction_id"]}) == 9
+    )
+    assert [meta[9] for meta in metadata] == sorted(meta[9] for meta in metadata)
+    await _assert_flat_configuration_after_commit(
+        selected,
+        roles,
+        lineage.scope,
+        released,
+        ledger_revision=4,
+        attempts=1,
+        results=2,
+    )
+
+
+async def _assert_flat_configuration_after_commit(
+    selected, roles, scope, released, *, ledger_revision, attempts, results
+):
     factory = selected.writer_factory
     ledger = QualificationLedgerRepository(factory, clock=lambda: datetime.now(UTC))
     async with (
@@ -707,7 +1234,7 @@ async def test_actual0058_no_change_configuration_commit_and_negative_cleanup(
         )
         assert (
             bootstrap.state.account_revision == 0
-            and bootstrap.state.ledger_revision == 2
+            and bootstrap.state.ledger_revision == ledger_revision
         )
         assert (
             row.claims_json is row.claims_sha256 is None and not bootstrap.state.active
@@ -717,6 +1244,11 @@ async def test_actual0058_no_change_configuration_commit_and_negative_cleanup(
         )
         assert local.known_flat is True
         assert await held.recheck_control() == (released.state, released.event_sha256)
+        current_journal = await _read_local_configuration_journal(
+            session, scope.account_id
+        )
+        assert current_journal.pending_leverage_configurations == ()
+        assert current_journal.unresolved_other == 0
         assert (
             await session.scalar(
                 text(
@@ -728,8 +1260,8 @@ async def test_actual0058_no_change_configuration_commit_and_negative_cleanup(
         )
         for table, expected in (
             (configuration_schema.INTENT_TABLE, 1),
-            (configuration_schema.ATTEMPT_TABLE, 0),
-            (configuration_schema.RESULT_TABLE, 1),
+            (configuration_schema.ATTEMPT_TABLE, attempts),
+            (configuration_schema.RESULT_TABLE, results),
             ("qualification_reservations", 0),
             ("qualification_submission_outcomes", 0),
             ("demo_collector_issued_account_revisions", 0),
