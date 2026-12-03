@@ -20,6 +20,12 @@ _COMMIT = "b" * 40
 _CA_DIGEST = "c" * 64
 _OWNER_URL = "postgresql+asyncpg://paper_owner:synthetic1@paper.invalid:5432/paper_db"
 _ACTOR_URL = "postgresql+asyncpg://paper_actor:synthetic2@paper.invalid:5432/paper_db"
+_DATABASE_BINDING = {
+    "system_sha256": "e" * 64,
+    "database_oid": 16384,
+    "owner_oid": 16385,
+    "actor_oid": 16386,
+}
 
 
 @pytest.fixture
@@ -145,6 +151,117 @@ def test_paper_refuses_secret_file_drift(configured, fault):
         mutated = json.loads(profile.read_bytes())
         mutated["actor_database_url_file"] = mutated["owner_database_url_file"]
         profile.write_bytes(paper.package.canonical(mutated))
+    with pytest.raises(paper.package.WindowsToolRefused):
+        paper.build_verified_app(profile)
+
+
+@pytest.fixture
+def inherited_profile(configured, tmp_path):
+    release, original, secret_paths, _ = configured
+    legacy = json.loads(original.read_bytes())
+    legacy["package_root"] = str(tmp_path / "previous-installed-release")
+    legacy["package_identity_sha256"] = "f" * 64
+    original.write_bytes(paper.package.canonical(legacy))
+    directory = tmp_path / "synthetic-inherited-only"
+    directory.mkdir()
+    profile = directory / paper._INHERITED_PROFILE_FILE
+    value = {
+        "schema": paper._INHERITED_SCHEMA,
+        "package_root": str(release),
+        "package_identity_sha256": _IDENTITY,
+        "original_profile": str(original),
+        "original_profile_sha256": paper.package.sha(original.read_bytes()),
+        "database_binding": dict(_DATABASE_BINDING),
+    }
+    assert set(value) == paper._INHERITED_PROFILE_KEYS
+    profile.write_bytes(paper.package.canonical(value))
+    return profile, original, secret_paths, value
+
+
+def test_paper_inherited_profile_retains_original_inputs_and_exact_database_binding(
+    inherited_profile, monkeypatch
+):
+    from app.api import paper58_owned_http_v1 as http
+
+    profile, original, secret_paths, _ = inherited_profile
+    legacy = json.loads(original.read_bytes())
+    original_bytes = {
+        path: path.read_bytes() for path in (original, *secret_paths.values())
+    }
+    expected_app = object()
+
+    def build(**values):
+        assert values == {
+            "owner_database_url": _OWNER_URL,
+            "actor_database_url": _ACTOR_URL,
+            "ca_file": Path(legacy["ca_file"]),
+            "ca_sha256": _CA_DIGEST,
+            "token": secret_paths["api_token_file"].read_text(encoding="utf-8"),
+            "port": legacy["port"],
+            "expected_database": runtime.Paper58DatabaseBinding(**_DATABASE_BINDING),
+        }
+        return expected_app
+
+    monkeypatch.setattr(http, "build_owned_paper58_app_v1", build)
+    assert paper.build_verified_app(profile) == (expected_app, _COMMIT, 8131)
+    assert list(profile.parent.iterdir()) == [profile]
+    assert {path: path.read_bytes() for path in original_bytes} == original_bytes
+
+
+@pytest.mark.parametrize("fault", ("original_hash", "original_schema", "secret"))
+def test_paper_inherited_profile_refuses_invalid_original(inherited_profile, fault):
+    profile, original, secret_paths, value = inherited_profile
+    if fault == "original_hash":
+        original.write_bytes(original.read_bytes() + b"\n")
+    elif fault == "original_schema":
+        legacy = json.loads(original.read_bytes())
+        legacy["schema"] = paper._INHERITED_SCHEMA
+        original.write_bytes(paper.package.canonical(legacy))
+        value["original_profile_sha256"] = paper.package.sha(original.read_bytes())
+        profile.write_bytes(paper.package.canonical(value))
+    else:
+        secret_paths["api_token_file"].write_bytes(
+            b"different synthetic installation token"
+        )
+    with pytest.raises(paper.package.WindowsToolRefused):
+        paper.build_verified_app(profile)
+
+
+@pytest.mark.parametrize(
+    "binding",
+    (
+        None,
+        {**_DATABASE_BINDING, "unreviewed": True},
+        {**_DATABASE_BINDING, "system_sha256": "E" * 64},
+        {**_DATABASE_BINDING, "actor_oid": True},
+        {**_DATABASE_BINDING, "owner_oid": 10},
+        {**_DATABASE_BINDING, "actor_oid": _DATABASE_BINDING["owner_oid"]},
+    ),
+)
+def test_paper_inherited_profile_refuses_invalid_database_binding(
+    inherited_profile, binding
+):
+    profile, _, _, value = inherited_profile
+    profile.write_bytes(paper.package.canonical({**value, "database_binding": binding}))
+    with pytest.raises(
+        (paper.package.WindowsToolRefused, runtime.Paper58RuntimeRefused)
+    ):
+        paper.build_verified_app(profile)
+
+
+@pytest.mark.parametrize("changed", ("original", "inherited"))
+def test_paper_inherited_profile_refuses_either_profile_drift_during_preflight(
+    inherited_profile, changed, monkeypatch
+):
+    profile, original, _, _ = inherited_profile
+    path = original if changed == "original" else profile
+    before = paper._require_pg_inputs
+
+    def change(*args):
+        before(*args)
+        path.write_bytes(path.read_bytes() + b"\n")
+
+    monkeypatch.setattr(paper, "_require_pg_inputs", change)
     with pytest.raises(paper.package.WindowsToolRefused):
         paper.build_verified_app(profile)
 

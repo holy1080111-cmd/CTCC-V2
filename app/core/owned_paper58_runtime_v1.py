@@ -187,6 +187,106 @@ SELECT d.oid::pg_catalog.int8, d.datdba::pg_catalog.int8,
     return row[2], peer, sha256(certificate).digest()
 
 
+async def _owner_actor_oid(connection, actor_name):
+    actor_oid = await connection.scalar(
+        text("""
+SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_roles
+ WHERE rolname=CAST(:actor_name AS pg_catalog.name)
+   AND rolcanlogin AND NOT rolsuper AND NOT rolinherit AND NOT rolcreaterole
+   AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls
+"""),
+        {"actor_name": actor_name},
+    )
+    _need(type(actor_oid) is int and actor_oid >= 16384)
+    return actor_oid
+
+
+async def _owner_system_sha256(connection):
+    system = await connection.scalar(
+        text(
+            "SELECT system_identifier::pg_catalog.text "
+            "FROM pg_catalog.pg_control_system()"
+        )
+    )
+    _need(type(system) is str and re.fullmatch(r"[0-9]+", system) is not None)
+    return sha256(system.encode("ascii")).hexdigest()
+
+
+async def observe_inherited_paper58_database_v1(
+    *,
+    owner_database_url: str,
+    actor_database_url: str,
+    ca_file: Path,
+    ca_sha256: str,
+    expected_system_sha256: str,
+) -> Paper58DatabaseBinding:
+    """Identify an existing stopped Paper app through both live TLS roles.
+
+    The operator still holds the ledger's lifecycle lock. These transactions
+    only observe the catalog and will refuse an active Paper service lease.
+    No recovery or checkpoint is performed here.
+    """
+    try:
+        _need(
+            type(expected_system_sha256) is str
+            and re.fullmatch(r"[a-f0-9]{64}", expected_system_sha256) is not None
+        )
+        owner, actor = _routes(owner_database_url, actor_database_url)
+        tls = verified_native_pg_tls_context_v1(ca_file, ca_sha256)
+        async with AsyncExitStack() as resources:
+            owner_engine = _engine(owner, tls, search_path="pg_catalog")
+            resources.push_async_callback(owner_engine.dispose)
+            actor_engine = _engine(
+                actor, tls, search_path="pg_catalog, public, pg_temp"
+            )
+            resources.push_async_callback(actor_engine.dispose)
+            async with owner_engine.connect() as held, held.begin():
+                await _read_only_catalog_transaction(held)
+                actor_oid = await _owner_actor_oid(held, actor.username)
+                (
+                    catalog,
+                    projected,
+                    _,
+                ) = await capture_fresh_unpinned_postprovision_owner_v1(
+                    held, actor_oid=actor_oid, actor_name=actor.username
+                )
+                system_sha256 = await _owner_system_sha256(held)
+                _need(system_sha256 == expected_system_sha256)
+                physical = catalog["actor_physical"]
+                binding = Paper58DatabaseBinding(
+                    system_sha256,
+                    physical["database_oid"],
+                    physical["owner"][0],
+                    actor_oid,
+                )
+                owner_endpoint = await _held_database_endpoint(held, tls, binding)
+                async with actor_engine.connect() as actual, actual.begin():
+                    await _read_only_catalog_transaction(actual)
+                    inventory = await capture_restricted_actor_inventory_data_v1(actual)
+                    require_restricted_actor_inventory_data_v1(
+                        inventory,
+                        preprovision_catalog=projected,
+                        actor_oid=actor_oid,
+                        actor_name=actor.username,
+                    )
+                    _need(
+                        await _held_database_endpoint(actual, tls, binding)
+                        == owner_endpoint
+                    )
+                    _need(
+                        await actual.scalar(
+                            text("""
+SELECT pg_catalog.pg_try_advisory_xact_lock(CAST(:lease_key AS pg_catalog.int8))
+"""),
+                            {"lease_key": _SESSION_LEASE_KEY},
+                        )
+                        is True
+                    )
+                return binding
+    except Exception as error:  # noqa: BLE001 - omit private connection details
+        raise _startup_failure("identity_observation", error) from None
+
+
 async def _recover_paper_service(connection):
     sessions = async_sessionmaker(
         bind=connection, expire_on_commit=False, autoflush=False
@@ -241,16 +341,7 @@ async def open_fresh_owned_paper58_runtime_v1(
             async with owner_engine.connect() as held, held.begin():
                 await _read_only_catalog_transaction(held)
                 stage = "owner_actor_identity"
-                actor_oid = await held.scalar(
-                    text("""
-SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_roles
- WHERE rolname=CAST(:actor_name AS pg_catalog.name)
-   AND rolcanlogin AND NOT rolsuper AND NOT rolinherit AND NOT rolcreaterole
-   AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls
-"""),
-                    {"actor_name": actor_route.username},
-                )
-                _need(type(actor_oid) is int and actor_oid >= 16384)
+                actor_oid = await _owner_actor_oid(held, actor_route.username)
                 stage = "owner_acl_overlay"
                 (
                     _,
@@ -263,18 +354,10 @@ SELECT oid::pg_catalog.int8 FROM pg_catalog.pg_roles
                 )
                 if expected_database is not None:
                     stage = "owner_database_binding"
-                    system = await held.scalar(
-                        text(
-                            "SELECT system_identifier::pg_catalog.text "
-                            "FROM pg_catalog.pg_control_system()"
-                        )
-                    )
+                    system = await _owner_system_sha256(held)
                     _need(
                         actor_oid == expected_database.actor_oid
-                        and type(system) is str
-                        and re.fullmatch(r"[0-9]+", system) is not None
-                        and sha256(system.encode("ascii")).hexdigest()
-                        == expected_database.system_sha256
+                        and system == expected_database.system_sha256
                     )
                     endpoint = await _held_database_endpoint(
                         held, tls, expected_database

@@ -30,6 +30,18 @@ _PROFILE_KEYS = frozenset(
         "ca_sha256",
     }
 )
+_INHERITED_SCHEMA = "ctcc.paper58.inherited_windows_profile.v2"
+_INHERITED_PROFILE_FILE = "paper-inherited-profile.json"
+_INHERITED_PROFILE_KEYS = frozenset(
+    {
+        "schema",
+        "package_root",
+        "package_identity_sha256",
+        "original_profile",
+        "original_profile_sha256",
+        "database_binding",
+    }
+)
 
 
 def _require_closed_environment():
@@ -91,14 +103,51 @@ def _require_pg_inputs(owner_url, actor_url, ca_file, ca_sha256):
     verified_native_pg_tls_context_v1(ca_file, ca_sha256)
 
 
+def _read_inherited_profile(document, private_read):
+    from app.core.owned_paper58_runtime_v1 import Paper58DatabaseBinding
+
+    package.need(type(document["original_profile"]) is str)
+    original = Path(document["original_profile"])
+    package.need(original.is_absolute() and original.name == _PROFILE_FILE)
+    exact = private_read(original)
+    package.need(package.sha(exact) == document["original_profile_sha256"])
+    legacy = read_evidence_json(exact)
+    package.need(
+        type(legacy) is dict
+        and set(legacy) == _PROFILE_KEYS
+        and legacy["schema"] == _SCHEMA
+        and type(legacy["package_root"]) is str
+        and Path(legacy["package_root"]).is_absolute()
+        and type(legacy["package_identity_sha256"]) is str
+        and package._HEX.fullmatch(legacy["package_identity_sha256"]) is not None
+    )
+    binding = document["database_binding"]
+    package.need(
+        type(binding) is dict
+        and set(binding) == {"system_sha256", "database_oid", "owner_oid", "actor_oid"}
+    )
+    return original, exact, legacy, Paper58DatabaseBinding(**binding)
+
+
 def build_verified_app(profile: Path):
     _require_closed_environment()
     from app.config.windows_tool_profile_0058_v1 import _private
 
     exact = _private(profile)
     document = read_evidence_json(exact)
-    package.need(type(document) is dict and set(document) == _PROFILE_KEYS)
-    package.need(document["schema"] == _SCHEMA and profile.name == _PROFILE_FILE)
+    package.need(type(document) is dict)
+    inherited = document.get("schema") == _INHERITED_SCHEMA
+    if inherited:
+        package.need(
+            set(document) == _INHERITED_PROFILE_KEYS
+            and profile.name == _INHERITED_PROFILE_FILE
+        )
+    else:
+        package.need(
+            set(document) == _PROFILE_KEYS
+            and document["schema"] == _SCHEMA
+            and profile.name == _PROFILE_FILE
+        )
     root = Path(document["package_root"])
     package.need(
         root.is_absolute() and root / "source" == Path(__file__).resolve().parents[1]
@@ -106,15 +155,23 @@ def build_verified_app(profile: Path):
     identity = package.verify(root, document["package_identity_sha256"])
     _require_installed_runtime(root)
     package.verify_dependencies(root)
-    values = _read_secrets(profile, document, _private)
+    original, original_exact = profile, exact
+    expected_database = None
+    if inherited:
+        original, original_exact, document, expected_database = _read_inherited_profile(
+            document, _private
+        )
+    values = _read_secrets(original, document, _private)
     owner_url = values["owner_database_url_file"]
     actor_url = values["actor_database_url_file"]
-    package.need(_private(profile) == exact)
     ca_file = Path(document["ca_file"])
     _require_pg_inputs(owner_url, actor_url, ca_file, document["ca_sha256"])
 
     from app.api.paper58_owned_http_v1 import build_owned_paper58_app_v1
 
+    if inherited:
+        package.need(_private(original) == original_exact)
+    package.need(_private(profile) == exact)
     port = document["port"]
     app = build_owned_paper58_app_v1(
         owner_database_url=owner_url,
@@ -123,6 +180,7 @@ def build_verified_app(profile: Path):
         ca_sha256=document["ca_sha256"],
         token=values["api_token_file"],
         port=port,
+        expected_database=expected_database,
     )
     return app, identity["source_commit"], port
 

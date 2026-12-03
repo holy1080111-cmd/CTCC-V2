@@ -14,12 +14,17 @@ import sys
 import tempfile
 import tomllib
 from contextlib import ExitStack, asynccontextmanager, contextmanager
+from dataclasses import asdict
 from pathlib import Path
 
 import httpx
 import pytest
 from sqlalchemy import text
 
+from app.core.owned_paper58_runtime_v1 import (
+    Paper58RuntimeRefused,
+    observe_inherited_paper58_database_v1,
+)
 from app.database.repositories.persistence import state_checksum
 from app.domain.paper import PaperStateView
 from app.domain.source_primitives import canonical
@@ -442,6 +447,49 @@ async def test_actual58_paper_container_uds_restarts_on_same_ledger(
                     binding,
                     checksum,
                 )
+
+            # The prior app has released its lease. Observe the adopted database
+            # through the same TLS inputs without starting a new Paper runtime.
+            owner_url = (_PROFILE_ROOT / "paper_owner_database_url").read_text(
+                encoding="ascii"
+            )
+            actor_url = (_PROFILE_ROOT / "paper_actor_database_url").read_text(
+                encoding="ascii"
+            )
+            inherited_inputs = {
+                "owner_database_url": owner_url,
+                "actor_database_url": actor_url,
+                "ca_file": _PROFILE_ROOT / "pg-ca.pem",
+                "ca_sha256": hashlib.sha256(ca).hexdigest(),
+                "expected_system_sha256": binding["system_sha256"],
+            }
+            observed = await observe_inherited_paper58_database_v1(**inherited_inputs)
+            assert asdict(observed) == binding
+            wrong_system = "0" if binding["system_sha256"][0] != "0" else "1"
+            with pytest.raises(Paper58RuntimeRefused):
+                await observe_inherited_paper58_database_v1(
+                    **(
+                        inherited_inputs
+                        | {
+                            "expected_system_sha256": wrong_system
+                            + binding["system_sha256"][1:]
+                        }
+                    )
+                )
+            with pytest.raises(Paper58RuntimeRefused):
+                await observe_inherited_paper58_database_v1(
+                    **(
+                        inherited_inputs
+                        | {
+                            "owner_database_url": actor_url,
+                            "actor_database_url": owner_url,
+                        }
+                    )
+                )
+            assert await _database_observation(owner, actor, with_checksum=True) == (
+                binding,
+                checksum,
+            )
 
             async with _paper_process(installed) as (second_pid, client):
                 second, state = await _runtime_state(client, authorization)
