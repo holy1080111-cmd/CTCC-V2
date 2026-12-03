@@ -15,8 +15,8 @@ from pathlib import Path
 from alembic import op
 from sqlalchemy import text
 
-from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_leverage_configuration_catalog_v55 as catalog
+from app.domain import native_leverage_configuration_cold_catalog_v61 as cold_catalog
 from app.domain import native_leverage_configuration_cold_schema_v61 as cold
 from app.domain import native_leverage_configuration_schema_v55 as original
 from app.domain.source_primitives import canonical
@@ -224,12 +224,12 @@ def _catalog(connection, owner, *, cold_installed):
         and guard["source"] == expected_body
         and sha256(guard["source"].encode("utf-8")).hexdigest() == body_sha256
     )
-    catalog.observe_catalog(
+    observer = cold_catalog if cold_installed else catalog
+    observer.observe_catalog(
         value,
         owner=owner,
         actor=owner if writer is None else writer,
         owner_mode=writer is None,
-        profile=profiles.DB0061 if cold_installed else profiles.DB0056,
     )
     unchanged = {
         **value,

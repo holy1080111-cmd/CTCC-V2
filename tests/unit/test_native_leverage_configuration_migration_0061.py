@@ -98,7 +98,8 @@ def owner_fixture(monkeypatch):
     owner = OwnerFixture()
     monkeypatch.setattr(migration, "op", owner)
     check = Mock()
-    monkeypatch.setattr(migration.catalog, "observe_catalog", check)
+    monkeypatch.setattr(migration.catalog, "observe_catalog", check.legacy)
+    monkeypatch.setattr(migration.cold_catalog, "observe_catalog", check.cold)
     return owner, check
 
 
@@ -116,12 +117,11 @@ def test_exact_0060_owner_installs_only_reviewed_guard_and_preserves_inventory(
         *migration.cold.upgrade_statements(),
     ]
     assert owner.database_head == "0060"  # Alembic advances only after upgrade returns.
-    assert owner.cold_installed and validate_catalog.call_count == 2
-    for call, sql, profile in zip(
-        validate_catalog.call_args_list,
-        (migration.original.GUARD_SQL, migration.cold.GUARD_SQL_V61),
-        (migration.profiles.DB0056, migration.profiles.DB0061),
-        strict=True,
+    assert owner.cold_installed
+    assert validate_catalog.legacy.call_count == validate_catalog.cold.call_count == 1
+    for call, sql in (
+        (validate_catalog.legacy.call_args, migration.original.GUARD_SQL),
+        (validate_catalog.cold.call_args, migration.cold.GUARD_SQL_V61),
     ):
         observed = call.args[0]["functions"]["functions"][0]
         assert observed["source"] == sql.split("$f$")[1]
@@ -130,7 +130,6 @@ def test_exact_0060_owner_installs_only_reviewed_guard_and_preserves_inventory(
             "owner": 100,
             "actor": 100 if writer is None else writer,
             "owner_mode": writer is None,
-            "profile": profile,
         }
 
 
@@ -207,3 +206,37 @@ def test_recovery_graph_rejects_changed_migration_bytes(tmp_path):
     modified.write_bytes(original.read_bytes() + b"\n# changed source\n")
     with pytest.raises(ValueError, match="configuration61_migration_source_changed"):
         pin._migration(tmp_path)
+
+
+def test_frozen_0055_source_identity_still_accepts_the_recovery_checkout():
+    from importlib import import_module
+
+    module = import_module(
+        "migrations.versions.0055_operator_recovery_acknowledgements"
+    )
+    module._extension_identity()
+
+
+def test_cold_catalog_preserves_actual_guard_fingerprint_and_refuses_legacy(
+    monkeypatch,
+):
+    cold = migration.cold
+    body = cold.GUARD_SQL_V61.split("$f$")[1]
+    row = {"source": body, "definition": cold.GUARD_SQL_V61, "name": migration._GUARD}
+    value = {"functions": {"functions": [row]}}
+    structural = Mock(return_value={"definitions": {"functions": {}}})
+    monkeypatch.setattr(migration.catalog, "observe_catalog", structural)
+    measured = migration.cold_catalog.observe_catalog(
+        value, owner=100, actor=110, owner_mode=False
+    )
+    assert measured["definitions"]["functions"][migration._GUARD] == {
+        "definition": cold.GUARD_SQL_V61,
+        "body_sha256": cold.GUARD_BODY_SHA256_V61,
+    }
+    assert row["source"] == body
+    row["source"] = migration.original.GUARD_SQL.split("$f$")[1]
+    with pytest.raises(ValueError):
+        migration.cold_catalog.observe_catalog(
+            value, owner=100, actor=110, owner_mode=False
+        )
+    assert structural.call_count == 1

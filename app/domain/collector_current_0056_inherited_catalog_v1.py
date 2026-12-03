@@ -419,12 +419,16 @@ def _observe_inherited_graph(
     if type(value["issued"]) is not dict:
         inherited._deny()
     owner = inherited._oid(value["issued"]["owner"])
-    configuration = inherited.native_configuration.observe_catalog(
+    configuration_catalog = inherited.native_configuration
+    if profile is profiles.DB0061:
+        from app.domain import native_leverage_configuration_cold_catalog_v61
+
+        configuration_catalog = native_leverage_configuration_cold_catalog_v61
+    configuration = configuration_catalog.observe_catalog(
         value["native_configuration55"],
         owner=owner,
         actor=role["oid"],
         owner_mode=owner_mode,
-        **({"profile": profile} if profile is profiles.DB0061 else {}),
     )
     identities, combined, operator_defs = _operator_at_0056(
         value["operator55"],

@@ -24,6 +24,7 @@ from app.domain import native_database_profile_v1 as profiles
 from app.domain import (
     native_leverage_configuration_catalog_v55 as configuration_catalog,
 )
+from app.domain import native_leverage_configuration_cold_catalog_v61 as cold_catalog
 from app.domain import native_leverage_configuration_cold_schema_v61 as cold
 from app.domain.source_primitives import canonical, sha
 from scripts import current0061_migration_pin as migration_source
@@ -221,12 +222,9 @@ async def _catalog_state(connection, pins, head, migration):
     else:
         catalog_digest = await report_tools._catalog_state(connection, pins, profile)
     value = await connection.scalar(text(configuration_catalog.CATALOG_SQL))
-    configuration_catalog.observe_catalog(
-        value,
-        owner=pins.route.owner_oid,
-        actor=pins.role_oids[0],
-        owner_mode=False,
-        profile=profile,
+    observer = cold_catalog if head == HEAD else configuration_catalog
+    observer.observe_catalog(
+        value, owner=pins.route.owner_oid, actor=pins.role_oids[0], owner_mode=False
     )
     if head in ("0060", HEAD):
         proof = await connection.run_sync(

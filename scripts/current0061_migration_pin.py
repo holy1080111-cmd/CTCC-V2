@@ -13,7 +13,7 @@ PARENT = parent.HEAD
 MIGRATION_PATH = (
     "migrations_configuration_successor/0061_cold_leverage_configuration.py"
 )
-MIGRATION_SHA256 = "6ed3a67564b1e65f951ef5a5be1eb749f72c64a2dd4e5c16011bdac3e702331b"
+MIGRATION_SHA256 = "624d08562607d7ad52f8ee750dcb2f9ee273b9afe236d387fdef9f4a1751e6ca"
 
 
 def _migration(source: Path) -> Path:
