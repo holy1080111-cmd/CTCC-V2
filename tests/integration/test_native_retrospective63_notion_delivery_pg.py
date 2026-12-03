@@ -253,6 +253,8 @@ async def _source_child(selected, root, spool_id, report_id, *, head, refusal=""
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-B",
+        "-X",
+        "faulthandler",
         "-m",
         "tests.integration.native_retrospective63_reporting_child_v1",
         cwd=str(root.parent),
@@ -267,7 +269,14 @@ async def _source_child(selected, root, spool_id, report_id, *, head, refusal=""
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
-    assert stderr == b"" and 0 < len(stdout) <= 8192
+    if stderr or not 0 < len(stdout) <= 8192:
+        pytest.fail(
+            f"Reporting child evidence missing or invalid: head={head} "
+            f"expected_refusal={refusal or 'none'} exit_code={proc.returncode} "
+            f"stdout_bytes={len(stdout)} stderr_bytes={len(stderr)} "
+            f"python_fatal_error={b'Fatal Python error:' in stderr}",
+            pytrace=False,
+        )
     result = json.loads(stdout)
     assert proc.returncode == 0, result
     assert result["status"] == expected_status, result
