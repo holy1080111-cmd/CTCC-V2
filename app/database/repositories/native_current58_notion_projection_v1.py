@@ -181,40 +181,51 @@ async def _read_restricted_notion_projection_v1(binding, *, key, stage, head):
 
     reports._need(key is source._REPOSITORY_KEY_V55)
     if head == "0064":
-        replay_lease = source._replay_retrospective64_reporting_lease_v1
-        lease_key = source._RETROSPECTIVE64_KEY_V1
-        context = current.retrospective64_reporting_context_v1
         transaction = current.retrospective64_reporting_transaction_v1
-    elif head == "0063":
-        replay_lease = source._replay_retrospective63_reporting_lease_v1
-        lease_key = source._RETROSPECTIVE63_KEY_V1
-        context = current.retrospective63_reporting_context_v1
-        transaction = current.retrospective63_reporting_transaction_v1
-    elif head == "0060":
-        replay_lease = source._replay_retrospective60_reporting_lease_v1
-        lease_key = source._RETROSPECTIVE60_KEY_V1
-        context = current.retrospective60_reporting_context_v1
-        transaction = current.retrospective60_reporting_transaction_v1
-    else:
-        reports._need(head == "0058")
-        replay_lease = source._replay_current58_reporting_lease_v1
-        lease_key = source._CURRENT58_KEY_V1
-        context = current.current58_reporting_context_v1
-        transaction = current.current58_reporting_transaction_v1
-    cap = replay_lease(binding, key=lease_key)
-    selected, identity = context(cap, key=current._CONTEXT_KEY_V1)
-    factory, root, report_id, namespace, expected = (
-        source._replay_actual_reporting_factory_v55(
-            binding, key=reports._SOURCE_FACTORY_KEY_V55
-        )
-    )
-    reports._need(factory is selected.writer_factory)
 
-    def check():
-        reports._need(replay_lease(binding, key=lease_key) is cap)
-        source._replay_actual_reporting_factory_v55(
+        def replay():
+            return source._replay_retrospective64_reporting_lease_v1(
+                binding,
+                key=source._RETROSPECTIVE64_KEY_V1,
+                factory_key=reports._SOURCE_FACTORY_KEY_V55,
+            )
+
+        cap, selected, identity, factory_context = replay()
+
+        def check():
+            reports._need(replay()[0] is cap)
+
+    else:
+        if head == "0063":
+            replay_lease = source._replay_retrospective63_reporting_lease_v1
+            lease_key = source._RETROSPECTIVE63_KEY_V1
+            context = current.retrospective63_reporting_context_v1
+            transaction = current.retrospective63_reporting_transaction_v1
+        elif head == "0060":
+            replay_lease = source._replay_retrospective60_reporting_lease_v1
+            lease_key = source._RETROSPECTIVE60_KEY_V1
+            context = current.retrospective60_reporting_context_v1
+            transaction = current.retrospective60_reporting_transaction_v1
+        else:
+            reports._need(head == "0058")
+            replay_lease = source._replay_current58_reporting_lease_v1
+            lease_key = source._CURRENT58_KEY_V1
+            context = current.current58_reporting_context_v1
+            transaction = current.current58_reporting_transaction_v1
+        cap = replay_lease(binding, key=lease_key)
+        selected, identity = context(cap, key=current._CONTEXT_KEY_V1)
+        factory_context = source._replay_actual_reporting_factory_v55(
             binding, key=reports._SOURCE_FACTORY_KEY_V55
         )
+
+        def check():
+            reports._need(replay_lease(binding, key=lease_key) is cap)
+            source._replay_actual_reporting_factory_v55(
+                binding, key=reports._SOURCE_FACTORY_KEY_V55
+            )
+
+    factory, root, report_id, namespace, expected = factory_context
+    reports._need(factory is selected.writer_factory)
 
     stopped_report = head in ("0063", "0064")
     stage[0] = "catalog"

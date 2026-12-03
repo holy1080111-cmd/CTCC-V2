@@ -55,7 +55,7 @@ _ADAPTER_CALL_V55 = notion.NotionDeliveryAdapter.__call__
 class NativeNotionSourceUnavailable(ValueError):
     """Only a fixed code; no DSN, credential, SQL, account or path detail."""
 
-    def __init__(self, stage="admission"):
+    def __init__(self, stage="admission", *, expired_clock=None):
         if stage not in (
             "admission",
             "destination",
@@ -70,11 +70,16 @@ class NativeNotionSourceUnavailable(ValueError):
         ):
             stage = "admission"
         self.stage = stage
+        self.expired_clock = (
+            expired_clock
+            if type(expired_clock) is str and expired_clock in ("utc", "monotonic")
+            else None
+        )
         super().__init__("notion_native_historical_source_unavailable")
 
 
-def _deny(stage="admission"):
-    raise NativeNotionSourceUnavailable(stage) from None
+def _deny(stage="admission", *, expired_clock=None):
+    raise NativeNotionSourceUnavailable(stage, expired_clock=expired_clock) from None
 
 
 class OwnedNativeNotionDeliverySourceV55:
@@ -133,10 +138,12 @@ def _check(state):
         or account._context()[:3] != state["context"][:3]
         or configured.get_settings() is not state["settings"]
         or account._v3_data_pin(state["settings"].__dict__) != state["settings_pin"]
-        or utc_from_ns(stamp["utc_ns"]) >= state["expires_at"]
-        or stamp["monotonic_ns"] >= state["monotonic_deadline_ns"]
     ):
         _deny()
+    if utc_from_ns(stamp["utc_ns"]) >= state["expires_at"]:
+        _deny(expired_clock="utc")
+    if stamp["monotonic_ns"] >= state["monotonic_deadline_ns"]:
+        _deny(expired_clock="monotonic")
     return stamp
 
 
@@ -192,6 +199,10 @@ def _replay_actual_reporting_factory_v55(binding, *, key):
     if type(state) is not dict or state["phase"] != "READING":
         _deny()
     _check(state)
+    return _checked_reporting_factory(state)
+
+
+def _checked_reporting_factory(state):
     if (
         type(state["factory"]) is not async_sessionmaker
         or state["factory"].class_ is not AsyncSession
@@ -267,13 +278,16 @@ def _replay_retrospective63_reporting_lease_v1(binding, *, key):
     return cap
 
 
-def _replay_retrospective64_reporting_lease_v1(binding, *, key):
-    if key is not _RETROSPECTIVE64_KEY_V1 or type(binding) is not object:
+def _replay_retrospective64_reporting_lease_v1(binding, *, key, factory_key):
+    if (
+        key is not _RETROSPECTIVE64_KEY_V1
+        or factory_key is not reports._SOURCE_FACTORY_KEY_V55
+        or type(binding) is not object
+    ):
         _deny()
     state = _ISSUING.get(binding)
     if type(state) is not dict or state["phase"] != "READING":
         _deny()
-    _check(state)
     cap = state.get("retrospective64_lease")
     selected, identity = current58.retrospective64_reporting_context_v1(
         cap, key=current58._CONTEXT_KEY_V1
@@ -283,7 +297,10 @@ def _replay_retrospective64_reporting_lease_v1(binding, *, key):
         or identity.schema != "ctcc.native_only.restricted_role_identity0064.v2"
     ):
         _deny()
-    return cap
+    # Recheck the source once after the synchronous lease read and before
+    # handing out its factory. The repository repeats this after each await.
+    _check(state)
+    return cap, selected, identity, _checked_reporting_factory(state)
 
 
 async def acquire_native_notion_delivery_source_v55(

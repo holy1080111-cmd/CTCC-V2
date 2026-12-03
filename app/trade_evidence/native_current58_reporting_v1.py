@@ -122,8 +122,7 @@ def _settings():
     return value
 
 
-def require_retrospective60_reporting_settings_v1(settings, *, delivery):
-    """Require the configured report-only process with no exchange credentials."""
+def _require_retrospective_reporting_settings(settings, *, delivery):
     _need(
         type(delivery) is bool
         and type(settings) is configured.Settings
@@ -155,14 +154,19 @@ def require_retrospective60_reporting_settings_v1(settings, *, delivery):
     )
 
 
+def require_retrospective60_reporting_settings_v1(settings, *, delivery):
+    """Require the configured report-only process with no exchange credentials."""
+    _require_retrospective_reporting_settings(settings, delivery=delivery)
+
+
 def require_retrospective63_reporting_settings_v1(settings, *, delivery):
     """Preserve the report-only/no-credential boundary for DB0063."""
-    require_retrospective60_reporting_settings_v1(settings, delivery=delivery)
+    _require_retrospective_reporting_settings(settings, delivery=delivery)
 
 
 def require_retrospective64_reporting_settings_v1(settings, *, delivery):
     """Require report-only settings before opening a DB0064 witness."""
-    require_retrospective60_reporting_settings_v1(settings, delivery=delivery)
+    _require_retrospective_reporting_settings(settings, delivery=delivery)
 
 
 def _settings_for(profile):
@@ -170,12 +174,7 @@ def _settings_for(profile):
         return _settings()
     _need(profile in (profiles.DB0060, profiles.DB0063, profiles.DB0064))
     value = configured.get_settings()
-    if profile is profiles.DB0064:
-        require_retrospective64_reporting_settings_v1(value, delivery=True)
-    elif profile is profiles.DB0063:
-        require_retrospective63_reporting_settings_v1(value, delivery=True)
-    else:
-        require_retrospective60_reporting_settings_v1(value, delivery=True)
+    _require_retrospective_reporting_settings(value, delivery=True)
     return value
 
 

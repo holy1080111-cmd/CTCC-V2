@@ -1,6 +1,8 @@
 """Negative/pure DATA contracts only; no genuine owner, DB or remote credit."""
 
-from datetime import UTC, datetime
+import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,7 +63,61 @@ def test_stopped_reporting_readback_requires_its_own_registered_context(head):
     )
     for key in (own_key, other_key, source._RETROSPECTIVE60_KEY_V1):
         with pytest.raises(source.NativeNotionSourceUnavailable):
-            replay(object(), key=key)
+            if head == "64":
+                replay(
+                    object(),
+                    key=key,
+                    factory_key=source.reports._SOURCE_FACTORY_KEY_V55,
+                )
+            else:
+                replay(object(), key=key)
+
+
+def test_db0064_full_replay_requires_the_factory_key_before_reading_its_lease(
+    monkeypatch,
+):
+    binding = object()
+    monkeypatch.setitem(source._ISSUING, binding, {"phase": "READING"})
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the factory key must be checked before reading the lease")
+
+    monkeypatch.setattr(
+        source.current58, "retrospective64_reporting_context_v1", unexpected
+    )
+    with pytest.raises(source.NativeNotionSourceUnavailable):
+        source._replay_retrospective64_reporting_lease_v1(
+            binding, key=source._RETROSPECTIVE64_KEY_V1, factory_key=object()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clock", ("utc", "monotonic"))
+async def test_native_notion_expiry_refuses_on_each_exact_clock_boundary(
+    monkeypatch, clock
+):
+    stamp = {"utc_ns": 1_800_000_000_000_000_000, "monotonic_ns": 10_000_000_000}
+    wall = source.utc_from_ns(stamp["utc_ns"])
+    task = asyncio.current_task()
+    settings = SimpleNamespace(diagnostic=True)
+    monkeypatch.setattr(guard, "check_saved_native_guard_v1", lambda _: None)
+    monkeypatch.setattr(source.configured, "get_settings", lambda: settings)
+    monkeypatch.setattr(source.native_clock, "native_stamp", lambda: stamp)
+    state = {
+        "task": lambda: task,
+        "root_pin": SimpleNamespace(check=lambda: None),
+        "last": stamp,
+        "context": source.account._context()[:3],
+        "settings": settings,
+        "settings_pin": source.account._v3_data_pin(settings.__dict__),
+        "expires_at": wall if clock == "utc" else wall + timedelta(seconds=1),
+        "monotonic_deadline_ns": stamp["monotonic_ns"]
+        + (0 if clock == "monotonic" else 1_000_000_000),
+    }
+    with pytest.raises(source.NativeNotionSourceUnavailable) as failure:
+        source._check(state)
+    assert failure.value.expired_clock == clock
+    assert str(failure.value) == "notion_native_historical_source_unavailable"
 
 
 def test_callback_object_is_rejected_before_any_attribute_is_called():

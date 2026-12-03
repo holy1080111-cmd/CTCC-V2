@@ -60,6 +60,15 @@ def _stopped_failure_trace(error):
     root_prefix = ROOT.as_posix() + "/"
     while error is not None and id(error) not in seen and len(trace) < 8:
         seen.add(id(error))
+        name = type(error).__name__
+        expired = getattr(error, "expired_clock", None)
+        reason = None
+        if (
+            name == "NativeNotionSourceUnavailable"
+            and type(expired) is str
+            and expired in ("utc", "monotonic")
+        ):
+            reason = f"expired_{expired}"
         frames = []
         current = error.__traceback__
         while current is not None:
@@ -67,13 +76,19 @@ def _stopped_failure_trace(error):
             relative = path.removeprefix(root_prefix)
             if path.startswith(root_prefix) and relative in TRACE_SOURCES:
                 frames.append((relative, current.tb_lineno))
+                if (
+                    relative
+                    == "app/database/repositories/native_stopped_demo_local_observation_0062_v1.py"
+                    and current.tb_frame.f_code.co_name == "_shared_stop"
+                ):
+                    reason = "shared_stop"
             current = current.tb_next
-        name = type(error).__name__
         sqlstate = getattr(error, "sqlstate", None)
         trace.append(
             {
                 "type": name if name in TRACE_ERRORS else "other",
                 "frames": frames[-8:],
+                "reason": reason,
                 "sqlstate": sqlstate
                 if type(sqlstate) is str and sqlstate in TRACE_SQLSTATES
                 else None,
@@ -151,6 +166,10 @@ async def _check():
         )
     except source.NativeNotionSourceUnavailable as error:
         if not refusal or error.stage != refusal:
+            raise
+        if refusal == "stopped_control" and not any(
+            item["reason"] == "shared_stop" for item in _stopped_failure_trace(error)
+        ):
             raise
         STAGE[0] = (
             "refused_lineage" if refusal == "lineage" else "refused_stopped_control"
