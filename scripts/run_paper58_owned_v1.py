@@ -193,7 +193,7 @@ def main(argv=None):
     operation.add_argument("--serve", action="store_true")
     args = parser.parse_args(argv)
     try:
-        from scripts.launch_windows_tool_0058_v1 import runtime_lock
+        from scripts.launch_windows_tool_0058_v1 import _serve_foreground, runtime_lock
 
         root = Path(__file__).resolve().parents[2]
         _require_installed_runtime(root)
@@ -231,7 +231,7 @@ def main(argv=None):
                     timeout_keep_alive=2,
                 )
             )
-            server.run()
+            _serve_foreground(server, require_lifespan=True)
             package.need(
                 server.started is True and server.lifespan.shutdown_failed is False
             )

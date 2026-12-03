@@ -96,7 +96,13 @@ def configured(tmp_path, monkeypatch, capsys):
     return release, profile, secret_paths, arrivals
 
 
-def test_paper_check_and_launch_use_same_package_lock(configured, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("stop", "expected_exit"),
+    (("normal", 0), ("confirmed_interrupt", 0), ("incomplete_interrupt", 1)),
+)
+def test_paper_check_and_launch_use_same_package_lock(
+    configured, monkeypatch, capsys, stop, expected_exit
+):
     release, profile, _, arrivals = configured
     held = []
 
@@ -113,7 +119,17 @@ def test_paper_check_and_launch_use_same_package_lock(configured, monkeypatch, c
 
     class Server:
         started = False
-        lifespan = SimpleNamespace(shutdown_failed=False)
+        should_exit = False
+        force_exit = False
+        servers = (SimpleNamespace(is_serving=lambda: False),)
+        lifespan = SimpleNamespace(
+            startup_failed=False,
+            shutdown_failed=False,
+            error_occurred=False,
+            shutdown_event=SimpleNamespace(
+                is_set=lambda: stop == "confirmed_interrupt"
+            ),
+        )
 
         def __init__(self, config):
             assert (config.host, config.port, config.workers, config.lifespan) == (
@@ -128,6 +144,9 @@ def test_paper_check_and_launch_use_same_package_lock(configured, monkeypatch, c
             assert held == [release]
             arrivals.append("server")
             self.started = True
+            if stop != "normal":
+                self.should_exit = True
+                raise KeyboardInterrupt
 
     monkeypatch.setattr(uvicorn, "Server", Server)
     assert paper.main(["--profile", str(profile), "--check"]) == 0
@@ -136,8 +155,14 @@ def test_paper_check_and_launch_use_same_package_lock(configured, monkeypatch, c
     assert check["dashboard_url"] == "http://127.0.0.1:8131/dashboard/local-analysis"
     assert check["source_commit"] == _COMMIT
     assert check["database_recovery_verified"] is check["execution_authority"] is False
-    assert paper.main(["--profile", str(profile), "--serve"]) == 0
+    assert paper.main(["--profile", str(profile), "--serve"]) == expected_exit
     assert arrivals.count("server") == 1 and held == []
+    if expected_exit:
+        response = capsys.readouterr().out.splitlines()
+        assert json.loads(response[-1]) == {
+            "status": "REFUSED",
+            "code": "paper58_launch_refused",
+        }
 
 
 @pytest.mark.parametrize("fault", ("content", "profile_pointer"))
