@@ -17,6 +17,7 @@ from app.database.repositories import (
 )
 from app.database.repositories import demo_control_current55_v2 as controls
 from app.database.repositories import qualification_ledger as ledger
+from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_leverage_configuration_schema_v55 as schema
 from app.domain.source_primitives import canonical, decode, sha
 from app.trade_qualification import demo_control as control
@@ -144,20 +145,30 @@ async def _read_metadata(session, binding):
     return result
 
 
-async def verify_actual_configuration_catalog_v1(session):
+async def verify_actual_configuration_catalog_v1(session, *, _held0056=None):
     _need(
         type(session) is AsyncSession
         and session.in_transaction()
         and session.get_bind().dialect.name == "postgresql"
     )
-    actual = await catalog.verify_actual_issuer_catalog_v2(session)
-    _need(
-        type(actual) is dict
-        and actual.get("database_head") == "0055"
-        and actual.get("native_baseline_admission") is True
-    )
-    # The shared55 verifier must already close all table/FK/index/ACL/trigger
-    # predicates. This extra check pins the five exact source-defined bodies.
+    if _held0056 is None:
+        actual = await catalog.verify_actual_issuer_catalog_v2(session)
+        _need(
+            type(actual) is dict
+            and actual.get("database_head") == "0055"
+            and actual.get("native_baseline_admission") is True
+        )
+    else:
+        from app.database.repositories.qualification_native_checkpoint_v2 import (
+            check_held_qualification_session_0056_v1,
+        )
+
+        check_held_qualification_session_0056_v1(session, _held0056)
+        _need(_held0056.profile is profiles.DB0058)
+        await _held0056.recheck_catalog()
+        actual = _held0056.control.writer_catalog
+    # Both catalog proofs validate the table, FK, index, ACL and triggers.
+    # Re-read the exact bodies of the five retained configuration functions.
     expected = schema.source_descriptor()
     for name, _digest, sql in expected:
         function_name = {
@@ -181,8 +192,11 @@ async def verify_actual_configuration_catalog_v1(session):
             and rows[0][1] is False
             and rows[0][2] is False
             and rows[0][3] == ("plpgsql" if name in ("guard", "fence") else "sql")
+            and rows[0][4] is not None
             and tuple(rows[0][4]) == ("search_path=pg_catalog, public, pg_temp",)
         )
+        if _held0056 is not None:
+            _held0056.check()
     return actual
 
 

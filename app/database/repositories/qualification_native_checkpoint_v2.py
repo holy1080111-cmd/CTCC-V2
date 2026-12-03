@@ -171,14 +171,22 @@ async def held_qualification_checkpoint_0056_v1(
             _ACTIVE_HELD_CHECKPOINTS_0056.pop(id(witness), None)
 
 
-def check_held_qualification_checkpoint_0056_v1(
-    repository, session, scope, row, witness
-) -> None:
+def check_held_qualification_session_0056_v1(session, witness) -> None:
     if (
         type(witness) is not _HeldQualificationCheckpoint0056V1
         or _ACTIVE_HELD_CHECKPOINTS_0056.get(id(witness)) is not witness
         or witness.session is not session
-        or type(repository) is not QualificationLedgerRepository
+    ):
+        _deny("ledger56_checkpoint_original_scope_required")
+    witness.check()
+
+
+def check_held_qualification_checkpoint_0056_v1(
+    repository, session, scope, row, witness
+) -> None:
+    check_held_qualification_session_0056_v1(session, witness)
+    if (
+        type(repository) is not QualificationLedgerRepository
         or repository.session_factory is not witness.selected.writer_factory
         or type(scope) is not ledger.LedgerScope
         or type(row) is not QualificationAccountScope
@@ -192,7 +200,6 @@ def check_held_qualification_checkpoint_0056_v1(
         != (scope.environment, scope.account_id, scope.settlement_currency)
     ):
         _deny("ledger56_checkpoint_original_scope_required")
-    witness.check()
 
 
 async def require_held_event_journal_write_0056_v1(repository, session, scope, witness):

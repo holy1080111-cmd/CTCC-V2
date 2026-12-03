@@ -7,6 +7,7 @@ private financial history. Root/SQL configuration integration is mandatory.
 import asyncio
 import json
 import secrets
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime
 from decimal import Decimal
@@ -20,8 +21,10 @@ from app.database.repositories import (
 )
 from app.database.repositories import demo_control_current55_v2 as controls
 from app.database.repositories import qualification_ledger as ledger
+from app.database.repositories import qualification_native_checkpoint_v2 as checkpoint
 from app.domain.analysis import MultiTimeframeAnalysis
 from app.domain.market import MarketSnapshot
+from app.domain.native_database_profile_v1 import DB0058
 from app.domain.source_primitives import canonical, decode, sha, utc_from_ns
 from app.trade_qualification import account_capture as capture
 from app.trade_qualification import account_original_position_path_v1 as positions
@@ -470,6 +473,34 @@ def _same_local(first, second):
     )
 
 
+@asynccontextmanager
+async def _held_configuration_checkpoint(state, session, owned_database):
+    factories, roles = owned_database
+    ctrl = state["control"]
+    expected = ctrl["observation"]
+    control_identity = (expected.state, expected.event_sha256)
+    _check(state)
+    async with checkpoint.held_qualification_checkpoint_0056_v1(
+        factories, session, ctrl["scope"], roles=roles
+    ) as held:
+        _check(state)
+        actual = held.control.control
+        _need(
+            held.profile is DB0058
+            and (actual.state, actual.event_sha256) == control_identity,
+            "native_flat_leverage_owned_control_changed",
+        )
+        yield held
+        _check(state)
+        actual_identity = await held.recheck_control()
+        _check(state)
+        _need(
+            actual_identity == control_identity,
+            "native_flat_leverage_owned_control_changed",
+        )
+    _check(state)
+
+
 async def _acquire(state):
     source = _source()
     try:
@@ -478,10 +509,21 @@ async def _acquire(state):
                 native_leverage_configuration_v55 as configuration_repository,
             )
 
+            owned_database = source._owned_database_0056_v6(state)
             async with state["control"]["factory"]() as session, session.begin():
-                await configuration_repository.verify_actual_configuration_catalog_v1(
-                    session
-                )
+                if owned_database is None:
+                    await (
+                        configuration_repository.verify_actual_configuration_catalog_v1(
+                            session
+                        )
+                    )
+                else:
+                    async with _held_configuration_checkpoint(
+                        state, session, owned_database
+                    ) as held:
+                        await configuration_repository.verify_actual_configuration_catalog_v1(
+                            session, _held0056=held
+                        )
                 _check(state)
             await source._current_v6(state)
             _check(state)

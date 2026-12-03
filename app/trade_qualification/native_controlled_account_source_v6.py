@@ -543,14 +543,34 @@ async def _admit_writer_0056_v6(state, factories, roles):
         held.check_held()
         actual = held.observation.control
         expected = ctrl["observation"]
+        observed_state = actual.state
         if (
-            actual.state != expected.state
+            observed_state != expected.state
             or actual.event_sha256 != expected.event_sha256
             or not expected.observed_at <= actual.observed_at < state["expires_at"]
-            or not actual.state.arm_intent_current(actual.observed_at)
-            or actual.state.owner_sha256 != ctrl["owner_sha256"]
-            or actual.state.pins != ctrl["pins"]
+            or observed_state.owner_sha256 != ctrl["owner_sha256"]
+            or observed_state.pins != ctrl["pins"]
         ):
+            _deny("controlled_account_original_0056_Control_changed")
+        configuration_stamp = (
+            _FLAT_CONFIGURATION_SOURCE_V1._control_stamp_for_source_v1(
+                state, key=_SOURCE_KEY_V6
+            )
+        )
+        if configuration_stamp is None:
+            control_admitted = observed_state.arm_intent_current(actual.observed_at)
+        else:
+            # The original disarmed flat configuration registry issues this stamp.
+            control_admitted = (
+                profile is database_profiles.DB0058
+                and observed_state.emergency_stop is False
+                and observed_state.arm_request_id is None
+                and observed_state.arm_expires_at is None
+                and observed_state.updated_at
+                <= actual.observed_at
+                < observed_state.lease_until
+            )
+        if not control_admitted:
             _deny("controlled_account_original_0056_Control_changed")
     _check_v6(state)
 

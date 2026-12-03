@@ -13,6 +13,9 @@ from app.core.native_role_witness_0056_v1 import RestrictedNativeRoles0056Witnes
 from app.database.repositories import (
     native_leverage_configuration_checkpoint_v55 as configuration,
 )
+from app.database.repositories import (
+    native_leverage_configuration_v55 as config_repository,
+)
 from app.database.repositories import qualification_native_checkpoint_v2 as checkpoint
 from app.demo_automation.native_server_selectors_v2 import (
     ConfiguredNativeDemoFactoriesV2,
@@ -271,6 +274,45 @@ async def test_initial_leverage_fence_requires_held_db0058_and_exact_sql(
                 )
                 assert trace.index("catalog") < trace.index("sql")
                 assert "held" in trace[trace.index("sql") + 1 :]
+
+                rows = {}
+                for label, _, statement in config_repository.schema.source_descriptor():
+                    name = statement.split("(", 1)[0].rsplit(".", 1)[1]
+                    rows[name] = (
+                        statement.split("$f$")[1],
+                        False,
+                        False,
+                        "plpgsql" if label in ("guard", "fence") else "sql",
+                        ["search_path=pg_catalog, public, pg_temp"],
+                    )
+                seen = []
+
+                async def function_rows(statement, parameters):
+                    assert "p.prosrc,p.prosecdef,p.proleakproof" in str(statement)
+                    name = parameters["name"]
+                    seen.append(name)
+                    return SimpleNamespace(all=lambda: [rows[name]])
+
+                with monkeypatch.context() as reader:
+                    reader.setattr(session, "execute", function_rows)
+                    assert (
+                        await config_repository.verify_actual_configuration_catalog_v1(
+                            session, _held0056=held
+                        )
+                        is catalog
+                    )
+                    assert len(seen) == len(set(seen)) == len(rows) == 5
+                    first = seen[0]
+                    rows[first] = (
+                        "different immutable function body",
+                        *rows[first][1:],
+                    )
+                    with pytest.raises(
+                        config_repository.NativeConfigurationRepositoryError
+                    ):
+                        await config_repository.verify_actual_configuration_catalog_v1(
+                            session, _held0056=held
+                        )
             else:
                 with pytest.raises(checkpoint.ledger.QualificationLedgerError):
                     await configuration.require_initial_configuration_checkpoint_v55(
