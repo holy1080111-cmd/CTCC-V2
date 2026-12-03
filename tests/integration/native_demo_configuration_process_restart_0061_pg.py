@@ -422,7 +422,7 @@ async def _assert_operational_migration_roundtrip(
     await manual_startup._assert_actual_0062_stopped_startup(
         selected, stopped, shared_revision=2
     )
-    await verify_retained_after_transition("0062", shared_revision=3)
+    await verify_retained_after_transition("0062", shared_revision=4)
 
 
 async def _restart_database(endpoint):

@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from datetime import UTC, datetime, timedelta
+from tempfile import TemporaryDirectory
 
 import pytest
 from sqlalchemy import insert, text
@@ -157,11 +158,13 @@ async def _assert_actual_0062_stopped_startup(selected, stopped, shared_revision
         (_SOURCE_ROOT / "MANIFEST.sha256").read_bytes()
     ).hexdigest()
     _, child_env = _child_settings(selected, manifest_sha256)
-    code, result = await _run_child(
-        child_env,
-        CTCC_MANUAL_STARTUP_CHILD_MODE="post_recovery62",
-        CTCC_MANUAL_STARTUP_0062_FIXTURE_UID=stopped.state.scope.account_id,
-    )
+    with TemporaryDirectory(prefix="ctcc-post-recovery62-") as evidence_root:
+        code, result = await _run_child(
+            child_env,
+            CTCC_MANUAL_STARTUP_CHILD_MODE="post_recovery62",
+            CTCC_MANUAL_STARTUP_0062_FIXTURE_UID=stopped.state.scope.account_id,
+            OKX_DEMO_NATIVE_EVIDENCE_ROOT=evidence_root,
+        )
     assert code == 0, result
     assert result == {
         "schema": "ctcc.native_manual_demo.actual_pg_child.0062.v1",
@@ -172,6 +175,9 @@ async def _assert_actual_0062_stopped_startup(selected, stopped, shared_revision
         "independent_readback_transactions": 2,
         "account_stop_event_sha256": stopped.event_sha256,
         "observation_only_http_verified": True,
+        "current_reconciliation_local_state_preserved": True,
+        "current_reconciliation_pending_race_refused": True,
+        "independent_race_stop_revision": shared_revision + 2,
         "signed_account_handoff": "synthetic_fixture_scope_no_exchange",
         "postgres_socket_routes_only": True,
         "exchange_requests": 0,

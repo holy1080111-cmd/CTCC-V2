@@ -1,12 +1,15 @@
 """Manual native Demo controls and stopped observation."""
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from app.api.routers import demo_automation as demo
 from app.api.routers.system import liveness
+from app.api.security import require_ctcc_token
 from app.dashboard.native_manual_demo_0056_v1 import manual_demo_dashboard_0056_v1
 
+_CURRENT_RECONCILIATION = "/api/demo-automation/native/current-reconciliation"
 _RECOVERY_ROUTES = frozenset(
     {
         ("GET", "/"),
@@ -29,6 +32,7 @@ _OBSERVATION_ROUTES = frozenset(
         ("GET", "/readiness"),
         ("GET", "/api/demo-automation/status"),
         ("GET", "/api/demo-automation/history"),
+        ("GET", _CURRENT_RECONCILIATION),
     }
 )
 
@@ -93,6 +97,30 @@ async def readiness(request: Request):
         "execution_authority": False,
         **({"recovery_only": True} if head == "0059" else {}),
     }
+
+
+@router.get(_CURRENT_RECONCILIATION, dependencies=[Depends(require_ctcc_token)])
+async def current_reconciliation(request: Request):
+    if request.app.state.native_manual_demo_database_head != "0062":
+        raise HTTPException(
+            status_code=409,
+            detail="stopped_demo_current_reconciliation_profile_required",
+        )
+    if request.query_params:
+        raise HTTPException(status_code=400, detail="stopped_demo_reconciliation_query")
+    from app.core import native_stopped_demo_reconciliation_0062_v1 as reconciliation
+
+    try:
+        result = (
+            await reconciliation.observe_stopped_demo_current_reconciliation_0062_v1()
+        )
+    except reconciliation.StoppedDemoReconciliation0062Error:
+        raise HTTPException(
+            status_code=409,
+            detail="stopped_demo_current_reconciliation_refused",
+            headers={"Cache-Control": "no-store"},
+        ) from None
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 _ROUTES = {

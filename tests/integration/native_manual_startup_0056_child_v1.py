@@ -503,7 +503,6 @@ async def _check_stopped_0062(
     from unittest.mock import patch
 
     import httpx
-    from sqlalchemy import text
 
     from app.core import native_account_restart_recovery_0056_v1 as account_stop
     from app.core import native_only_lifespan as original
@@ -636,14 +635,56 @@ async def _check_stopped_0062(
                     and journal.json()
                     == {"detail": "native_manual_demo_observation_only"}
                 )
+                _STAGE[0] = "stopped62_independent_readback"
+                xids = await _read_stopped_0062_control(
+                    factory, selected, roles, scope, stopped, before.revision + 1
+                )
+                race_revision = await _check_stopped_0062_current_reconciliation(
+                    configured,
+                    selected,
+                    roles,
+                    scope,
+                    stopped,
+                    before.revision + 1,
+                    client,
+                    authorization,
+                )
     _need(
         app.state.native_manual_demo_recovery_confirmed is False
         and app.state.native_manual_demo_database_head is None
         and not attempted
         and not denied_socket[0]
-        and events == ["actual_runtime_head", "synthetic_signed_account_handoff"]
+        and events
+        == ["actual_runtime_head", *(["synthetic_signed_account_handoff"] * 3)]
     )
-    _STAGE[0] = "stopped62_independent_readback"
+    return {
+        "schema": "ctcc.native_manual_demo.actual_pg_child.0062.v1",
+        "status": "PASS",
+        "database_head": "0062",
+        "source_manifest_sha256": expected,
+        "shared_control_cas_revisions": [before.revision, before.revision + 1],
+        "independent_readback_transactions": len(xids),
+        "account_stop_event_sha256": stopped.event_sha256,
+        "observation_only_http_verified": True,
+        "current_reconciliation_local_state_preserved": True,
+        "current_reconciliation_pending_race_refused": True,
+        "independent_race_stop_revision": race_revision,
+        "signed_account_handoff": "synthetic_fixture_scope_no_exchange",
+        "postgres_socket_routes_only": True,
+        "exchange_requests": 0,
+        "order_writes": 0,
+        "execution_authority": False,
+    }
+
+
+async def _read_stopped_0062_control(
+    factory, selected, roles, scope, stopped, revision
+):
+    from sqlalchemy import text
+
+    from app.core import native_account_restart_recovery_0056_v1 as account_stop
+    from app.domain import native_database_profile_v1 as profiles
+
     xids = set()
     for _ in range(2):
         account = await account_stop._observe_stop(
@@ -665,27 +706,159 @@ async def _check_stopped_0062(
                     """)
                 )
             ).one()
-        _need(
-            row[:5] == (before.revision + 1, False, True, True, True) and row[6] is True
-        )
+        _need(row[:5] == (revision, False, True, True, True) and row[6] is True)
         _need(type(row[5]) is str and row[5].isascii() and row[5].isdigit())
         xids.add(row[5])
     _need(len(xids) == 2)
-    return {
-        "schema": "ctcc.native_manual_demo.actual_pg_child.0062.v1",
-        "status": "PASS",
-        "database_head": "0062",
-        "source_manifest_sha256": expected,
-        "shared_control_cas_revisions": [before.revision, before.revision + 1],
-        "independent_readback_transactions": len(xids),
-        "account_stop_event_sha256": stopped.event_sha256,
-        "observation_only_http_verified": True,
-        "signed_account_handoff": "synthetic_fixture_scope_no_exchange",
-        "postgres_socket_routes_only": True,
-        "exchange_requests": 0,
-        "order_writes": 0,
-        "execution_authority": False,
-    }
+    return xids
+
+
+async def _check_stopped_0062_current_reconciliation(
+    configured, selected, roles, scope, stopped, revision, client, authorization
+):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import patch
+
+    from app.core import native_stopped_demo_reconciliation_0062_v1 as reconciliation
+    from app.database.repositories.demo_automation import DemoAutomationRepository
+    from app.demo_automation import native_server_selectors_v2 as selectors
+    from app.domain import native_database_profile_v1 as profiles
+    from app.domain.source_primitives import canonical, sha
+    from app.trade_qualification import account_capture
+    from app.trade_qualification.account_current_source_verifier import (
+        V7_INVENTORY_STREAMS,
+    )
+
+    _STAGE[0] = "stopped62_current_reconciliation"
+    path = "/api/demo-automation/native/current-reconciliation"
+    factory = configured.AsyncSessionFactory
+    root = Path(configured.settings.okx_demo_native_evidence_root)
+    counts = tuple(sorted((stream, 0) for stream in V7_INVENTORY_STREAMS))
+    requested = []
+    pending, release = asyncio.Event(), asyncio.Event()
+
+    async def observe_declared_inventory(selection, *, barrier_completed_at):
+        data = selectors._record(selection)
+        plan = data["evidence"].current_plan
+        _need(
+            selectors._selection_database_profile_0056(selection) is profiles.DB0062
+            and plan.expected_uid == scope.account_id
+        )
+        # This is the declared source-result seam. The selector, DB reads,
+        # clock/barrier checks and publication are the production code paths.
+        packet = canonical(
+            {
+                "schema": "ctcc.stopped62.declared_current_fixture.v1",
+                "sequence": len(requested),
+            }
+        )
+        plan_sha = account_capture.plan_sha256(plan)
+        observation = canonical(
+            {"fixture_packet_sha256": sha(packet), "plan_sha256": plan_sha}
+        )
+        requested.append((packet, observation))
+        if len(requested) == 2:
+            pending.set()
+            await release.wait()
+        await asyncio.sleep(0.001)
+        observed_at = datetime.now(UTC)
+        _need(observed_at > barrier_completed_at)
+        return reconciliation.exchange_inventory.NativeDemoCurrentInventory0062V1(
+            status="OBSERVED_EMPTY_CURRENT_QUERIES",
+            observed_at=observed_at,
+            expires_at=observed_at + timedelta(seconds=20),
+            counts=counts,
+            packet_sha256=sha(packet),
+            plan_sha256=plan_sha,
+            digest=sha(observation),
+            observation_bytes=observation,
+            packet_bytes=packet,
+        )
+
+    _need(not list(root.iterdir()))
+    with patch.object(
+        reconciliation.exchange_inventory,
+        "observe_fresh_current_demo_inventory_0062_v1",
+        observe_declared_inventory,
+    ):
+        _need((await client.get(path)).status_code == 401 and not requested)
+        positive = await client.get(path, headers=authorization)
+        _need(
+            positive.status_code == 200
+            and positive.headers.get("cache-control") == "no-store"
+        )
+        payload = positive.json()
+        evidence_id = payload["evidence_id"]
+        _need(
+            payload["status"] == "CURRENT_INVENTORY_EMPTY"
+            and payload["database_head"] == "0062"
+            and payload["account_complete"]
+            is payload["history_complete"]
+            is payload["owner_only_local_tables_verified"]
+            is payload["execution_authority"]
+            is False
+            and payload["current_inventory_row_counts"] == dict(counts)
+            and "local_checkpoint" not in payload
+            and "uid" not in payload
+            and type(evidence_id) is str
+            and re.fullmatch(r"stopped-demo0062-[a-f0-9]{32}", evidence_id, re.ASCII)
+            is not None
+            and len(requested) == 1
+        )
+        evidence = root / evidence_id
+        evidence_hashes = {
+            "account-packet.json": payload["exchange_packet_sha256"],
+            "exchange-observation.json": payload["exchange_observation_sha256"],
+            "reconciliation.json": payload["receipt_sha256"],
+        }
+        accepted_files = {file.name: file.read_bytes() for file in evidence.iterdir()}
+        _need(
+            {name: sha(raw) for name, raw in accepted_files.items()} == evidence_hashes
+            and (
+                accepted_files["account-packet.json"],
+                accepted_files["exchange-observation.json"],
+            )
+            == requested[0]
+        )
+        await _read_stopped_0062_control(
+            factory, selected, roles, scope, stopped, revision
+        )
+
+        _STAGE[0] = "stopped62_current_reconciliation_race"
+        response = asyncio.create_task(client.get(path, headers=authorization))
+        waiting = asyncio.create_task(pending.wait())
+        try:
+            async with asyncio.timeout(40):
+                complete, _ = await asyncio.wait(
+                    (waiting, response), return_when=asyncio.FIRST_COMPLETED
+                )
+                _need(waiting in complete and response not in complete)
+                advanced = await DemoAutomationRepository(factory).latch_emergency_stop(
+                    "fixture_reconciliation_race"
+                )
+                _need(advanced == revision + 1)
+                release.set()
+                stale = await response
+        finally:
+            release.set()
+            for task in (waiting, response):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(waiting, response, return_exceptions=True)
+        _need(
+            stale.status_code == 409
+            and stale.headers.get("cache-control") == "no-store"
+            and stale.json()
+            == {"detail": "stopped_demo_current_reconciliation_refused"}
+            and len(requested) == 2
+            and set(root.iterdir()) == {evidence}
+            and {file.name: file.read_bytes() for file in evidence.iterdir()}
+            == accepted_files
+        )
+        await _read_stopped_0062_control(
+            factory, selected, roles, scope, stopped, advanced
+        )
+    return advanced
 
 
 def main():

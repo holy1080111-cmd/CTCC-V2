@@ -83,8 +83,15 @@ The Windows `demo-recovery` profile can open a stopped observation session on
 DB0062. Startup verifies the actual restricted role and signed Demo account,
 reads back the account Stop, and checks the independent shared restart latch.
 The readiness status is `NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1`.
-Authenticated status and history are available. Fresh exchange exposure
-reconciliation and normal service admission still require separate checks.
+Authenticated status and history are available. **交易所曝險核對** starts a
+fresh V7 inventory read for the configured Demo account. The tool measures the
+scoped DB0062 ledger and Stop state before and after the exchange read, and
+rejects a changed checkpoint or expired data. The verified packet and receipt
+are written and read back in the configured private evidence directory. The
+response distinguishes items observed empty from observed exposure.
+
+History, owner-only legacy tables, and full admission still require their
+own verification.
 The `demo` profile and default Alembic graph use DB0058.
 
 Validation is scoped: 37 local DATA/HTTP/UI contract tests and nine executable

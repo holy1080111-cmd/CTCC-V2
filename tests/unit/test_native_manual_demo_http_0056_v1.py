@@ -363,3 +363,50 @@ async def test_actual62_manual_http_only_allows_stopped_observation(monkeypatch)
     stopped_status.assert_awaited_once_with()
     history.assert_awaited_once_with(2)
     forbidden.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_actual62_current_reconciliation_requires_token_and_refuses_partial_reads(
+    monkeypatch,
+):
+    from app.core import native_stopped_demo_reconciliation_0062_v1 as reconciliation
+
+    instance = app(monkeypatch, head="0062")
+    report = {
+        "database_head": "0062",
+        "status": "CURRENT_INVENTORY_EMPTY",
+        "account_complete": False,
+        "execution_authority": False,
+    }
+    observe = AsyncMock(
+        side_effect=[report, reconciliation.StoppedDemoReconciliation0062Error()]
+    )
+    monkeypatch.setattr(
+        reconciliation, "observe_stopped_demo_current_reconciliation_0062_v1", observe
+    )
+    path = "/api/demo-automation/native/current-reconciliation"
+    auth = {"X-CTCC-Token": TOKEN}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=instance), base_url="http://test"
+    ) as client:
+        assert (await client.get(path)).status_code == 401
+        assert (await client.get(f"{path}?limit=1", headers=auth)).status_code == 400
+        observe.assert_not_awaited()
+        complete = await client.get(path, headers=auth)
+        assert complete.status_code == 200
+        assert complete.headers["cache-control"] == "no-store"
+        assert complete.json() == report
+        rejected = await client.get(path, headers=auth)
+        assert rejected.status_code == 409
+        assert rejected.headers["cache-control"] == "no-store"
+        assert rejected.json() == {
+            "detail": "stopped_demo_current_reconciliation_refused"
+        }
+        assert observe.await_count == 2
+        instance.state.native_manual_demo_database_head = "0058"
+        wrong_profile = await client.get(path, headers=auth)
+        assert wrong_profile.status_code == 409
+        assert wrong_profile.json() == {
+            "detail": "stopped_demo_current_reconciliation_profile_required"
+        }
+        assert observe.await_count == 2

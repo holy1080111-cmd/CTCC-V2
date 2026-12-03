@@ -126,6 +126,9 @@ def test_actual62_dashboard_contains_only_stopped_observation_controls():
     assert "<h1>Demo 停止狀態</h1>" in body
     assert set(parsed.ids) == {
         "armState",
+        "exposure",
+        "exposureMessage",
+        "exposureResult",
         "forget",
         "history",
         "lockState",
@@ -143,6 +146,7 @@ def test_actual62_dashboard_contains_only_stopped_observation_controls():
     assert set(re.findall(r"/api/demo-automation/[a-z?=0-9/-]+", script)) == {
         "/api/demo-automation/status",
         "/api/demo-automation/history?limit=20",
+        "/api/demo-automation/native/current-reconciliation",
     }
     assert "'POST'" not in script
     digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode()
