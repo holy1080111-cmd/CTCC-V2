@@ -1,5 +1,27 @@
 # Final completion validation state
 
+## 2026-12-04 Windows and historical database custody
+
+Exact `c616a9df` passed 60 scoped Windows cases in a fresh offline runtime
+from the locked dependency inventory. The exact source archive was read back
+after the run. The scope covers historical reference loading, Demo journal
+selection, bytecode isolation and native extended-path publication. The earlier
+`073e0013` Windows shard 2 retains its original three failures and its source
+readback failure. Complete matching-source Windows regression is pending.
+
+The current historical reference check uses eight TLS sessions on isolated
+physical DB0055 and DB0056 catalog fixtures. The readback binds 24 observer
+files and the independently retained legacy readers. Both catalog heads
+matched the original Read Committed observations. Repeatable Read accepted
+only the explicit owner path, with the original reject cases preserved.
+[Measured historical observer receipt](../scripts/db0056_owner_reference_43465801180/source58-reader-successor-0a784db6.json)
+
+The local Live setup handler serializes its stopped setup check with preparation
+and reconciliation. Successful setup is consumed by one preparation. Setup
+failure or cancellation leaves it unconfirmed. The setup code retains the
+existing durable Stop and separate human Arm requirements. HTTP unit tests
+cover concurrent requests and cancellation with synthetic runtime inputs.
+
 ## 2026-11-27 Windows tools and production acceptance
 
 Windows Analysis was installed from exact `d847b997` and verified by loading

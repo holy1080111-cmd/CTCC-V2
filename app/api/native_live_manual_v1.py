@@ -239,6 +239,7 @@ class LiveToolWorker:
     def __init__(self):
         self.ready = False
         self.setup_status = "NOT_CHECKED"
+        self._initializing = False
         self.job = None
         self.task = None
         self.session = None
@@ -255,8 +256,12 @@ class LiveToolWorker:
             "micro_live_acceptance": "NOT_PERFORMED",
         }
 
+    def _require_idle(self):
+        _need(not self._initializing and (self.task is None or self.task.done()))
+
     async def initialize(self):
-        _need(self.task is None or self.task.done())
+        self._require_idle()
+        self._initializing = True
         self.ready = False
         self.setup_status = "CHECKING_PRIVATE_SETUP"
         try:
@@ -298,17 +303,22 @@ class LiveToolWorker:
                 )
             self.ready = True
             self.setup_status = "STOPPED_DEFAULT_OFF"
+        except asyncio.CancelledError:
+            self.setup_status = "PRIVATE_SETUP_OR_STOP_UNCONFIRMED"
+            raise
         except Exception as error:  # noqa: BLE001 -- private configuration/SQL are never returned.
             self.setup_status = (
                 "NOT_CONFIGURED"
                 if type(error).__name__ == "LiveRuntimeNotConfigured"
                 else "PRIVATE_SETUP_OR_STOP_UNCONFIRMED"
             )
+        finally:
+            self._initializing = False
         return self.snapshot()
 
     def start(self, request):
         _need(type(request) is PrepareRequest)
-        _need(self.task is None or self.task.done())
+        self._require_idle()
         if self.ready is not True:
             raise HTTPException(503, "live_tool_setup_unavailable")
         self.job = {
@@ -433,7 +443,7 @@ class LiveToolWorker:
 
     def reconcile(self, request):
         _need(type(request) is ReconcileRequest)
-        _need(self.task is None or self.task.done())
+        self._require_idle()
         self.ready = False
         self.job = {
             "operation_id": uuid4().hex,

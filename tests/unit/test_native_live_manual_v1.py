@@ -251,6 +251,106 @@ async def test_actual_http_default_surface_authentication_and_secret_redaction(
 
 
 @pytest.mark.asyncio
+async def test_setup_single_flight_refuses_other_setup_and_job_admissions(monkeypatch):
+    core = FakeCore()
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def setup(owner):
+        if not entered.is_set():
+            entered.set()
+            await finish.wait()
+        return await core.inhibit(owner)
+
+    core.runtime.inhibit_configured_live_runtime_v1 = setup
+    _install(monkeypatch, core)
+    worker = subject.LiveToolWorker()
+    checking = asyncio.create_task(worker.initialize())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert worker.snapshot()["setup_status"] == "CHECKING_PRIVATE_SETUP"
+        assert worker.snapshot()["startup_inhibit_confirmed"] is False
+        with pytest.raises(HTTPException, match="live_tool_operation_unavailable"):
+            await worker.initialize()
+        with pytest.raises(HTTPException, match="live_tool_operation_unavailable"):
+            worker.start(_request())
+        with pytest.raises(HTTPException, match="live_tool_operation_unavailable"):
+            worker.reconcile(subject.ReconcileRequest(reservation_id=RESERVATION))
+        assert worker.task is None and worker.job is None
+        assert core.events == ["runtime_open"]
+    finally:
+        finish.set()
+        settled = await checking
+
+    assert settled["startup_inhibit_confirmed"] is True
+    assert settled["execution_authority"] is False
+    worker.start(_request())
+    await asyncio.wait_for(core.entered.wait(), 2)
+    assert worker.snapshot()["startup_inhibit_confirmed"] is False
+    with pytest.raises(HTTPException, match="live_tool_operation_unavailable"):
+        await worker.initialize()
+    worker.stop(worker.job["operation_id"])
+    await worker.task
+    assert worker.job["status"] == "STOPPED_BEFORE_ARM"
+    assert worker.snapshot()["startup_inhibit_confirmed"] is False
+    with pytest.raises(HTTPException, match="live_tool_setup_unavailable"):
+        worker.start(_request())
+    assert core.events.count("startup_inhibit") == 1
+    assert "synthetic_submit_once" not in core.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_refused_setup_leaves_no_readiness_and_allows_a_new_setup(
+    monkeypatch, cancelled
+):
+    core = FakeCore()
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def setup(owner):
+        if not entered.is_set():
+            entered.set()
+            await finish.wait()
+            raise OSError("DO_NOT_EXPOSE_PRIVATE_SETUP_FAILURE")
+        return await core.inhibit(owner)
+
+    core.runtime.inhibit_configured_live_runtime_v1 = setup
+    _install(monkeypatch, core)
+    worker = subject.LiveToolWorker()
+    checking = asyncio.create_task(worker.initialize())
+    await asyncio.wait_for(entered.wait(), 2)
+    if cancelled:
+        checking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await checking
+    else:
+        finish.set()
+        refused = await checking
+        assert "DO_NOT_EXPOSE" not in json.dumps(refused)
+
+    assert core.events == ["runtime_open", "runtime_closed"]
+    stopped = worker.snapshot()
+    assert stopped["setup_status"] == "PRIVATE_SETUP_OR_STOP_UNCONFIRMED"
+    assert (
+        stopped["startup_inhibit_confirmed"] is stopped["execution_authority"] is False
+    )
+    with pytest.raises(HTTPException, match="live_tool_setup_unavailable"):
+        worker.start(_request())
+    retried = await worker.initialize()
+    assert retried["setup_status"] == "STOPPED_DEFAULT_OFF"
+    assert retried["startup_inhibit_confirmed"] is True
+    assert retried["execution_authority"] is False
+    assert core.events == [
+        "runtime_open",
+        "runtime_closed",
+        "runtime_open",
+        "startup_inhibit",
+        "runtime_closed",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_same_worker_retains_source_and_http_only_signals_once(monkeypatch):
     core = FakeCore()
     _install(monkeypatch, core)
