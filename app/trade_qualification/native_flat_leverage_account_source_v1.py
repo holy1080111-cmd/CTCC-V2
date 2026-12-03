@@ -362,6 +362,7 @@ def _replay_flat_leverage_mirror_context_v1(binding, *, key):
 async def _local_snapshot(state):
     _check(state)
     source, ctrl = _source(), state["control"]
+    owned_database = source._owned_database_0056_v6(state)
     repository = ledger.QualificationLedgerRepository(
         ctrl["factory"], clock=lambda: utc_from_ns(_check(state)["utc_ns"])
     )
@@ -378,69 +379,86 @@ async def _local_snapshot(state):
         ):
             await session.execute(text(statement))
             _check(state)
-        await catalog.verify_actual_issuer_catalog_v2(session)
-        _check(state)
-        actual, event = await controls.DemoControlRepositoryV2.read_in_transaction(
-            session, ctrl["scope"]
-        )
-        _check(state)
-        _need(
-            canonical(control.document(actual))
-            == canonical(control.document(ctrl["observation"].state))
-            and event == ctrl["observation"].event_sha256
-        )
-        row = await repository._locked(session, ctrl["ledger_scope"])
-        _check(state)
-        from app.database.repositories import (
-            native_leverage_configuration_v55 as configuration_repository,
-        )
+        if owned_database is None:
+            await catalog.verify_actual_issuer_catalog_v2(session)
+            _check(state)
+            actual, event = await controls.DemoControlRepositoryV2.read_in_transaction(
+                session, ctrl["scope"]
+            )
+            _check(state)
+            _need(
+                canonical(control.document(actual))
+                == canonical(control.document(ctrl["observation"].state))
+                and event == ctrl["observation"].event_sha256
+            )
+            result = await _local_snapshot_locked(
+                state, repository, session, (actual, event)
+            )
+        else:
+            from app.database.repositories import (
+                native_leverage_configuration_v55 as configuration_repository,
+            )
 
-        scope_raw = configuration_repository._row(
-            {
-                name: getattr(row, name)
-                for name in configuration_repository._SCOPE_NAMES
-            },
-            configuration_repository._SCOPE_NAMES,
-        )
-        previous = state.get("base_scope_json")
-        _need(previous is None or previous == scope_raw)
-        state["base_scope_json"] = scope_raw
-        before = await source.lineage55._metadata(session)
-        _check(state)
-        checkpoint = await repository._bootstrap_checkpoint(
-            session, ctrl["ledger_scope"], row
-        )
-        _check(state)
-        local_point = await repository._read_portfolio_checkpoint_locked(
-            session, ctrl["ledger_scope"], row
-        )
-        _check(state)
-        journal = await repository._inspect_prospective_event_journal_locked(
-            session, ctrl["ledger_scope"], row
-        )
-        _check(state)
-        after = await source.lineage55._metadata(session)
-        _check(state)
-        _need(
-            before[:9] == after[:9]
-            and before[9] <= after[9]
-            and type(local_point) is ledger.PortfolioLocalCheckpoint
-            and local_point.known_flat is True
-        )
-        result = (
-            checkpoint,
-            local_point,
-            journal,
-            before,
-            after,
-            actual,
-            event,
-            session,
-        )
+            async with _held_configuration_checkpoint(
+                state, session, owned_database
+            ) as held:
+                await configuration_repository.verify_actual_configuration_catalog_v1(
+                    session, _held0056=held
+                )
+                _check(state)
+                actual = held.control.control
+                result = await _local_snapshot_locked(
+                    state,
+                    repository,
+                    session,
+                    (actual.state, actual.event_sha256),
+                    held=held,
+                )
         state["coverage_reads"].append(result)
         _check(state)
     _check(state)
     return result
+
+
+async def _local_snapshot_locked(
+    state, repository, session, control_identity, *, held=None
+):
+    source, scope = _source(), state["control"]["ledger_scope"]
+    row = await repository._locked(session, scope)
+    _check(state)
+    from app.database.repositories import (
+        native_leverage_configuration_v55 as configuration_repository,
+    )
+
+    scope_raw = configuration_repository._row(
+        {name: getattr(row, name) for name in configuration_repository._SCOPE_NAMES},
+        configuration_repository._SCOPE_NAMES,
+    )
+    previous = state.get("base_scope_json")
+    _need(previous is None or previous == scope_raw)
+    state["base_scope_json"] = scope_raw
+    before = await source.lineage55._metadata(session)
+    _check(state)
+    held_args = {} if held is None else {"_held0056": held}
+    bootstrap = await repository._bootstrap_checkpoint(session, scope, row, **held_args)
+    _check(state)
+    local_point = await repository._read_portfolio_checkpoint_locked(
+        session, scope, row, **held_args
+    )
+    _check(state)
+    journal = await repository._inspect_prospective_event_journal_locked(
+        session, scope, row, **held_args
+    )
+    _check(state)
+    after = await source.lineage55._metadata(session)
+    _check(state)
+    _need(
+        before[:9] == after[:9]
+        and before[9] <= after[9]
+        and type(local_point) is ledger.PortfolioLocalCheckpoint
+        and local_point.known_flat is True
+    )
+    return (bootstrap, local_point, journal, before, after, *control_identity, session)
 
 
 def _same_local(first, second):

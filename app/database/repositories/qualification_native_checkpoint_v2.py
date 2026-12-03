@@ -202,6 +202,49 @@ def check_held_qualification_checkpoint_0056_v1(
         _deny("ledger56_checkpoint_original_scope_required")
 
 
+def check_held_event_journal_read_0058_v1(repository, session, scope, row, witness):
+    check_held_qualification_checkpoint_0056_v1(
+        repository, session, scope, row, witness
+    )
+    if witness.profile is not profiles.DB0058:
+        _deny("ledger58_event_journal_original_checkpoint_required")
+
+
+def _check_held_event_journal_schema_rows_0056_v1(rows, witness):
+    from app.database.repositories import qualification_ledger as journal
+    from app.domain import native_filled_flat_closure_schema_v55 as closure
+
+    journal._check_event_journal_schema_rows(
+        *rows,
+        {
+            **journal._EVENT_GUARD_FUNCTIONS,
+            closure.FUNCTION: (
+                profiles.reservation_update_body(witness.profile),
+                ("search_path=pg_catalog, pg_temp",),
+            ),
+        },
+    )
+
+
+async def require_held_event_journal_read_schema_0058_v1(
+    repository, session, scope, row, witness
+):
+    """Verify the exact successor journal after its table read lock is held."""
+    from app.database.repositories import qualification_ledger as journal
+
+    def check():
+        check_held_event_journal_read_0058_v1(repository, session, scope, row, witness)
+
+    check()
+    await witness.recheck_catalog()
+    check()
+    rows = await journal._read_event_journal_schema_rows(session)
+    check()
+    _check_held_event_journal_schema_rows_0056_v1(rows, witness)
+    await witness.recheck_catalog()
+    check()
+
+
 async def require_held_event_journal_write_0056_v1(repository, session, scope, witness):
     """Fence journal guards under the original physical profile witness.
 
@@ -210,7 +253,6 @@ async def require_held_event_journal_write_0056_v1(repository, session, scope, w
     this session. The independent event trigger/index checker still runs.
     """
     from app.database.repositories import qualification_ledger as journal
-    from app.domain import native_filled_flat_closure_schema_v55 as closure
 
     def check():
         if (
@@ -251,16 +293,7 @@ async def require_held_event_journal_write_0056_v1(repository, session, scope, w
     check()
     rows = await journal._read_event_journal_schema_rows(session)
     check()
-    journal._check_event_journal_schema_rows(
-        *rows,
-        {
-            **journal._EVENT_GUARD_FUNCTIONS,
-            closure.FUNCTION: (
-                profiles.reservation_update_body(witness.profile),
-                ("search_path=pg_catalog, pg_temp",),
-            ),
-        },
-    )
+    _check_held_event_journal_schema_rows_0056_v1(rows, witness)
     await witness.recheck_catalog()
     check()
 

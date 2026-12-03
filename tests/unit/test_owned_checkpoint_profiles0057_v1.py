@@ -16,11 +16,13 @@ from app.database.repositories import (
 from app.database.repositories import (
     native_leverage_configuration_v55 as config_repository,
 )
+from app.database.repositories import qualification_ledger as journal
 from app.database.repositories import qualification_native_checkpoint_v2 as checkpoint
 from app.demo_automation.native_server_selectors_v2 import (
     ConfiguredNativeDemoFactoriesV2,
 )
 from app.domain import native_database_profile_v1 as profiles
+from app.domain import native_protective_hold_schema_v58 as protective
 from app.trade_qualification import controlled_current_mirror_current55_v1 as mirror
 from app.trade_qualification import controlled_writer_coverage_current55_v2 as coverage
 from app.trade_qualification.demo_control import ControlScope, stopped_genesis
@@ -327,4 +329,123 @@ async def test_initial_leverage_fence_requires_held_db0058_and_exact_sql(
             )
         assert "sql" not in trace
         legacy.assert_not_awaited()
+    await engine.dispose()
+
+
+@pytest.mark.parametrize("problem", [None, "old_profile", "forged_checkpoint"])
+async def test_held_flat_leverage_journal_read_keeps_db0058_proof(monkeypatch, problem):
+    async def refuse_connection():
+        pytest.fail("unit case unexpectedly attempted a database connection")
+
+    engine = create_async_engine(
+        "postgresql+asyncpg://", async_creator=refuse_connection
+    )
+    now = datetime.now(UTC)
+    factory = async_sessionmaker(engine)
+    repository = journal.QualificationLedgerRepository(factory, clock=lambda: now)
+    selected = ConfiguredNativeDemoFactoriesV2(factory, *(object() for _ in range(4)))
+    scope = journal.LedgerScope(
+        environment="demo", account_id="730061", settlement_currency="USDT"
+    )
+    control_scope = ControlScope(scope.environment, scope.account_id)
+    profile = profiles.DB0057 if problem == "old_profile" else profiles.DB0058
+    catalog = SimpleNamespace(database_head=profile.value)
+    observation = SimpleNamespace(
+        control=SimpleNamespace(state=stopped_genesis(control_scope, now)),
+        writer_catalog=catalog,
+    )
+    execute = AsyncMock(
+        return_value=SimpleNamespace(
+            one=lambda: ("origin", "pg_catalog, public, pg_temp")
+        )
+    )
+    rows = ([], [], [])
+    schema_rows = AsyncMock(return_value=rows)
+    schema_check = Mock()
+    legacy_schema = AsyncMock(side_effect=AssertionError("unexpected legacy verifier"))
+    bootstrap = AsyncMock()
+    receipt = object()
+    scan = AsyncMock(return_value=receipt)
+
+    async with factory() as session, session.begin():
+        row = journal.QualificationAccountScope(
+            environment=scope.environment,
+            account_id=scope.account_id,
+            settlement_currency=scope.settlement_currency,
+            account_revision=0,
+            ledger_revision=0,
+        )
+        session.add(row)
+
+        @asynccontextmanager
+        async def lower(factories, actual_session, actual_scope, **kwargs):
+            assert (factories, actual_session, actual_scope) == (
+                selected,
+                session,
+                control_scope,
+            )
+            assert kwargs["profile"] is profile
+            yield SimpleNamespace(observation=observation, check_held=lambda: None)
+
+        monkeypatch.setattr(
+            checkpoint.locked, "held_native_writer_control_0056_v1", lower
+        )
+        monkeypatch.setattr(
+            checkpoint.locked.writer56,
+            "observe_restricted_readwrite_writer_0056_v1",
+            AsyncMock(return_value=catalog),
+        )
+        monkeypatch.setattr(session, "execute", execute)
+        monkeypatch.setattr(journal, "_read_event_journal_schema_rows", schema_rows)
+        monkeypatch.setattr(journal, "_check_event_journal_schema_rows", schema_check)
+        monkeypatch.setattr(journal, "_require_event_journal_schema", legacy_schema)
+        monkeypatch.setattr(repository, "_bootstrap_checkpoint", bootstrap)
+        monkeypatch.setattr(repository, "_inspect_event_journal_rows_locked", scan)
+
+        async with checkpoint.held_qualification_checkpoint_0056_v1(
+            selected, session, control_scope, roles=roles(profile)
+        ) as held:
+            witness = replace(held) if problem == "forged_checkpoint" else held
+            execute.reset_mock()
+            if problem is None:
+                assert (
+                    await repository._inspect_prospective_event_journal_locked(
+                        session, scope, row, _held0056=held
+                    )
+                    is receipt
+                )
+                assert len(execute.await_args_list) == 2
+                assert str(execute.await_args_list[1].args[0]).endswith(
+                    "IN SHARE MODE NOWAIT"
+                )
+                schema_rows.assert_awaited_once_with(session)
+                schema_check.assert_called_once_with(
+                    *rows,
+                    {
+                        **journal._EVENT_GUARD_FUNCTIONS,
+                        "qualification_reservation_update": (
+                            protective.CURRENT_BODY_SHA256,
+                            ("search_path=pg_catalog, pg_temp",),
+                        ),
+                    },
+                )
+                bootstrap.assert_awaited_once_with(session, scope, row, _held0056=held)
+                scan.assert_awaited_once_with(session, scope, row, now)
+            else:
+                message = (
+                    "ledger58_event_journal_original_checkpoint_required"
+                    if problem == "old_profile"
+                    else "ledger56_checkpoint_original_scope_required"
+                )
+                with pytest.raises(journal.QualificationLedgerError, match=message):
+                    await repository._inspect_prospective_event_journal_locked(
+                        session, scope, row, _held0056=witness
+                    )
+                execute.assert_not_awaited()
+                schema_rows.assert_not_awaited()
+                schema_check.assert_not_called()
+                bootstrap.assert_not_awaited()
+                scan.assert_not_awaited()
+            legacy_schema.assert_not_awaited()
+        session.expunge(row)
     await engine.dispose()

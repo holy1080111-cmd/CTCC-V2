@@ -1287,7 +1287,9 @@ class QualificationLedgerRepository:
             frozenset(keys), payload, observed, received
         )
 
-    async def _inspect_prospective_event_journal_locked(self, session, scope, selected):
+    async def _inspect_prospective_event_journal_locked(
+        self, session, scope, selected, *, _held0056=None
+    ):
         """Private G6-cutover operands; never initialize financial claims.
 
         This reuses exactly the original retained-row/transition validator.
@@ -1303,7 +1305,20 @@ class QualificationLedgerRepository:
             != (scope.environment, scope.account_id, scope.settlement_currency)
         ):
             raise QualificationLedgerError("event_ledger_locked_scope_required")
+
+        def check_held():
+            if _held0056 is not None:
+                from app.database.repositories.qualification_native_checkpoint_v2 import (
+                    check_held_event_journal_read_0058_v1,
+                )
+
+                check_held_event_journal_read_0058_v1(
+                    self, session, scope, selected, _held0056
+                )
+
+        check_held()
         await _require_event_journal_session(session)
+        check_held()
         await session.execute(
             text(
                 "LOCK TABLE public.qualification_account_scopes, "
@@ -1311,15 +1326,27 @@ class QualificationLedgerRepository:
                 "IN SHARE MODE NOWAIT"
             )
         )
-        await _require_event_journal_schema(session)
+        if _held0056 is None:
+            await _require_event_journal_schema(session)
+        else:
+            from app.database.repositories.qualification_native_checkpoint_v2 import (
+                require_held_event_journal_read_schema_0058_v1,
+            )
+
+            await require_held_event_journal_read_schema_0058_v1(
+                self, session, scope, selected, _held0056
+            )
         # The original bootstrap validator permits only revision0/null claims/
         # no active holds, or validates existing initialized claims unchanged.
         # It publishes no revision and never maps unknown equity/history to0.
-        await self._bootstrap_checkpoint(session, scope, selected)
+        await self._bootstrap_checkpoint(session, scope, selected, _held0056=_held0056)
+        check_held()
         observed = self._now(selected)
-        return await self._inspect_event_journal_rows_locked(
+        result = await self._inspect_event_journal_rows_locked(
             session, scope, selected, observed
         )
+        check_held()
+        return result
 
     async def read_capture_checkpoint(self, scope):
         """Read DB-owned revision and holds, with actual bounded receipt times.
