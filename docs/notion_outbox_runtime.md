@@ -213,33 +213,40 @@ Do not delete or edit individual cooldown records to remove a pause. Any uncerta
 report must separately use the existing explicit outbox reconciliation with
 verified remote page state; resetting cooldown history does not make it retryable.
 
-### Retained reports after a DB0063 maintenance upgrade
+### Retained reports after a DB0064 maintenance upgrade
 
-The standalone DB0063 reporter reads an existing v60 report, its committed
+The standalone DB0064 reporter reads an existing v60 report, its committed
 projection receipt and the matching local outbox files. It verifies the
-current DB0063 role and catalog, including both durable Stop latches and the
+current DB0064 role and catalog, including both durable Stop latches and the
 legacy exposure check, in each of two independent database readbacks. The
-reads must agree before issuing one-use delivery permission. The reporter
-keeps the existing report and journal bytes and can run without Demo or Live
-credentials.
+Stop evidence is re-read under the same lock before each transaction commits.
+The reads must agree before issuing one-use delivery permission. The reporter
+preserves the existing report and journal bytes and requires a report-only
+process with empty Demo and Live credential fields.
 
-The DB0063 mode supports retained reports only. Report generation remains
-with the reviewed DB0060 flow. A DB0063 release requires the isolated
-upgrade-and-readback integration case before worker activation.
+The DB0063 entry supports role and catalog compatibility checks. Retained v60
+report delivery requires DB0064. Report generation uses the reviewed DB0060
+flow. Run the isolated upgrade-and-readback integration case before activating
+the DB0064 worker.
+
+DB0064 role admission has its own 30-second deadline. The 30-second source
+lifetime starts after the destination, role, and factory checks succeed and
+before either report readback begins. Both deadlines are checked against UTC
+and a monotonic clock. A refusal leaves the report pending for the outbox.
 
 On Windows, use the verified installed package and its `Install-CTCC-0058.ps1`
-to configure `-Tool report-0063`. Supply the three existing restricted DB0063
+to configure `-Tool report-0064`. Supply the three existing restricted DB0064
 role connections, the independently identified PostgreSQL CA and its SHA256,
 the retained private queue directory, and the existing private Notion
 destination and token file paths. The wizard hides the role connection values
 and stores them outside source. It neither connects to PostgreSQL nor starts
 delivery. A report profile has no dashboard token or OKX credentials.
 
-With the same package identity, run `-Mode Check -Tool report-0063 -ProfileFile`
-with the new private profile path. `REPORTING_DB0063_ROLES_VERIFIED` means the
-local configuration and the three SQL roles and DB0063 catalog were read back.
+With the same package identity, run `-Mode Check -Tool report-0064 -ProfileFile`
+with the new private profile path. `REPORTING_DB0064_ROLES_VERIFIED` means the
+local configuration and the three SQL roles and DB0064 catalog were read back.
 Check closes the SQL connections and makes no Notion request. It does not
-attest that a report is due or eligible. `-Mode Launch -Tool report-0063` with
+attest that a report is due or eligible. `-Mode Launch -Tool report-0064` with
 that profile explicitly starts the isolated worker. Each delivery still
 requires the retained report and account-specific stopped readbacks. The
 worker holds the package runtime lock while running. For this installation,

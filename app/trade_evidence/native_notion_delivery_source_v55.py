@@ -147,6 +147,13 @@ def _check(state):
     return stamp
 
 
+def _source_expiry(stamp):
+    return {
+        "expires_at": utc_from_ns(stamp["utc_ns"]) + timedelta(seconds=_SECONDS),
+        "monotonic_deadline_ns": stamp["monotonic_ns"] + _SECONDS * 1_000_000_000,
+    }
+
+
 def _state(permit):
     value = (
         _CAPS.get(permit)
@@ -397,13 +404,12 @@ async def _acquire_native_notion_delivery_source_v55(
         "settings_pin": account._v3_data_pin(settings.__dict__),
         "last": stamp,
         "context": account._context()[:3],
-        "expires_at": utc_from_ns(stamp["utc_ns"]) + timedelta(seconds=_SECONDS),
-        "monotonic_deadline_ns": stamp["monotonic_ns"] + _SECONDS * 1_000_000_000,
+        **_source_expiry(stamp),
         "root": checked_root,
         "report_id": report_id,
         "namespace": namespace,
         "envelope_sha256": expected,
-        "phase": "READING",
+        "phase": "PREPARING" if retrospective_head == "0064" else "READING",
         "closed": False,
     }
     guard.save_native_guard_v1(state, _NATIVE_GUARD)
@@ -436,7 +442,11 @@ async def _acquire_native_notion_delivery_source_v55(
             context = current58.retrospective64_reporting_context_v1
             close_reporting = current58.close_retrospective64_reporting_v1
             reader = current_projection.read_retrospective64_notion_projection_v1
-            current_cap = await current58.acquire_retrospective64_reporting_v1()
+            remaining_ns = (
+                state["monotonic_deadline_ns"] - state["last"]["monotonic_ns"]
+            )
+            async with asyncio.timeout(remaining_ns / 1_000_000_000):
+                current_cap = await current58.acquire_retrospective64_reporting_v1()
         elif retrospective_head == "0063":
             head, state_slot = "0063", "retrospective63_lease"
             context = current58.retrospective63_reporting_context_v1
@@ -482,6 +492,11 @@ async def _acquire_native_notion_delivery_source_v55(
             factory_pin=history._factory_pin(factory),
             database_pin=account._database_connection_pin_v4(factory),
         )
+        if head == "0064":
+            # Admission has not exposed this binding. Preserve the measured
+            # clock sequence and start the source lifetime before either read.
+            admitted_stamp = _check(state)
+            state.update(_source_expiry(admitted_stamp), phase="READING")
         _ISSUING[binding] = state
         async with asyncio.timeout(_SECONDS):
             stage = "first_read"
