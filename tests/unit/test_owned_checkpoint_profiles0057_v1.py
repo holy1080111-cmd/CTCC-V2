@@ -7,8 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.native_role_witness_0056_v1 import RestrictedNativeRoles0056WitnessV1
+from app.database.repositories import (
+    native_leverage_configuration_checkpoint_v55 as configuration,
+)
 from app.database.repositories import qualification_native_checkpoint_v2 as checkpoint
 from app.demo_automation.native_server_selectors_v2 import (
     ConfiguredNativeDemoFactoriesV2,
@@ -161,3 +165,124 @@ def test_coverage_and_mirror_reject_mixed_schema_without_falling_back_to55():
         coverage._database_profile(source)
     with pytest.raises(mirror.ControlledCurrentMirrorErrorV1):
         mirror._mirror_database_profile(source)
+
+
+@pytest.mark.parametrize(
+    ("profile", "sql_result"),
+    [(profiles.DB0058, True), (profiles.DB0058, False), (profiles.DB0057, True)],
+)
+async def test_initial_leverage_fence_requires_held_db0058_and_exact_sql(
+    monkeypatch, profile, sql_result
+):
+    async def refuse_connection():
+        pytest.fail("unit case unexpectedly attempted a database connection")
+
+    engine = create_async_engine(
+        "postgresql+asyncpg://", async_creator=refuse_connection
+    )
+    factory = async_sessionmaker(engine)
+    repository = checkpoint.QualificationLedgerRepository(
+        factory, clock=lambda: datetime.now(UTC)
+    )
+    selected = ConfiguredNativeDemoFactoriesV2(factory, *(object() for _ in range(4)))
+    scope = checkpoint.ledger.LedgerScope(
+        environment="demo", account_id="730061", settlement_currency="USDT"
+    )
+    control_scope = ControlScope(scope.environment, scope.account_id)
+    control = stopped_genesis(control_scope, datetime.now(UTC))
+    catalog = SimpleNamespace(database_head=profiles.head(profile))
+    observation = SimpleNamespace(
+        database_head=profiles.head(profile),
+        control=SimpleNamespace(state=control, event_sha256="a" * 64),
+        writer_catalog=catalog,
+    )
+    original_roles = roles(profile)
+    trace = []
+
+    async with factory() as session:
+        row = checkpoint.QualificationAccountScope(
+            environment=scope.environment,
+            account_id=scope.account_id,
+            settlement_currency=scope.settlement_currency,
+            account_revision=0,
+            ledger_revision=2,
+            claims_json=None,
+            claims_sha256=None,
+        )
+        session.add(row)
+
+        @asynccontextmanager
+        async def lower(actual, actual_session, actual_scope, **kwargs):
+            assert actual is selected and actual_session is session
+            assert actual_scope == control_scope
+            assert kwargs == {
+                "roles": original_roles,
+                "purpose": checkpoint.locked.NativeWriterControlPurpose0056.PREPARE_OBSERVATION,
+                **profiles.arguments(profile),
+            }
+            yield SimpleNamespace(
+                observation=observation, check_held=lambda: trace.append("held")
+            )
+
+        async def observe(actual_session, *, profile):
+            assert actual_session is session
+            assert profile.value == catalog.database_head
+            trace.append("catalog")
+            return catalog
+
+        async def scalar(statement, arguments):
+            assert str(statement) == (
+                "SELECT public.qualification_leverage_configuration_initial_ledger_v55"
+                "(:e,:a,:c,:ar,:lr,:cs)"
+            )
+            assert arguments == {
+                "e": "demo",
+                "a": "730061",
+                "c": "USDT",
+                "ar": 0,
+                "lr": 2,
+                "cs": None,
+            }
+            trace.append("sql")
+            return sql_result
+
+        monkeypatch.setattr(session, "execute", AsyncMock())
+        monkeypatch.setattr(session, "scalar", scalar)
+        monkeypatch.setattr(
+            checkpoint.locked, "held_native_writer_control_0056_v1", lower
+        )
+        monkeypatch.setattr(
+            checkpoint.locked.writer56,
+            "observe_restricted_readwrite_writer_0056_v1",
+            observe,
+        )
+        legacy = AsyncMock()
+        monkeypatch.setattr(
+            configuration.catalog, "verify_actual_issuer_catalog_v2", legacy
+        )
+
+        async with checkpoint.held_qualification_checkpoint_0056_v1(
+            selected, session, control_scope, roles=original_roles
+        ) as held:
+            trace.clear()
+            if profile is profiles.DB0058 and sql_result:
+                await configuration.require_initial_configuration_checkpoint_v55(
+                    repository, session, scope, row, _held0056=held
+                )
+                assert trace.index("catalog") < trace.index("sql")
+                assert "held" in trace[trace.index("sql") + 1 :]
+            else:
+                with pytest.raises(checkpoint.ledger.QualificationLedgerError):
+                    await configuration.require_initial_configuration_checkpoint_v55(
+                        repository, session, scope, row, _held0056=held
+                    )
+                assert ("sql" in trace) is (profile is profiles.DB0058)
+
+        trace.clear()
+        with pytest.raises(checkpoint.ledger.QualificationLedgerError):
+            await configuration.require_initial_configuration_checkpoint_v55(
+                repository, session, scope, row, _held0056=held
+            )
+        assert "sql" not in trace
+        legacy.assert_not_awaited()
+    await engine.dispose()

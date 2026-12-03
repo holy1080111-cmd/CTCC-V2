@@ -1372,7 +1372,7 @@ class QualificationLedgerRepository:
                 )
 
                 await require_initial_configuration_checkpoint_v55(
-                    self, session, scope, row
+                    self, session, scope, row, _held0056=_held0056
                 )
         else:
             from app.database.repositories.qualification_native_checkpoint_v2 import (
