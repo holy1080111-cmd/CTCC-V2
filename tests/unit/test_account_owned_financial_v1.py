@@ -43,7 +43,7 @@ def _complete_DATA(claims):
     }
     financial = _copy(
         claims.financial,
-        bank_window_policy_sha256=bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2,
+        bank_window_policy_sha256=bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V3,
         measured_hwm_policy_sha256=owned.measurement.POLICY_SHA256,
     )
     authority = _copy(
@@ -177,13 +177,22 @@ def test_G11_evaluation_cannot_reuse_a_precomputed_other_window(finite_claims):
         )
 
 
-def test_G11_refuses_legacy_window_policy_with_unchecked_funding(finite_claims):
+@pytest.mark.parametrize(
+    "legacy_policy",
+    [
+        bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1,
+        bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2,
+    ],
+)
+def test_G11_refuses_legacy_window_policy_with_unchecked_funding(
+    finite_claims, legacy_policy
+):
     claims = _complete_DATA(finite_claims)
     legacy = _copy(
         claims,
         financial=_copy(
             claims.financial,
-            bank_window_policy_sha256=bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1,
+            bank_window_policy_sha256=legacy_policy,
         ),
     )
     with pytest.raises(
@@ -293,6 +302,54 @@ async def test_funding_only_history_does_not_certify_zero_loss(monkeypatch):
             "1",
             "1",
         ]
+
+
+@pytest.mark.asyncio
+async def test_original_funding_obligation_is_bounded_by_each_window(monkeypatch):
+    population, current, checked, positions = await original._asof_source_values(
+        monkeypatch
+    )
+    day_start = checked.replace(hour=0, minute=0, second=0, microsecond=0)
+    posting = original._member(
+        "bills",
+        3,
+        day_start - timedelta(seconds=1),
+        type="8",
+        subType="173",
+        instType="SWAP",
+        instId="BTC-USDT-SWAP",
+        balChg="-1",
+        pnl="-1",
+    )
+    observed = original._inert_vector(population, [posting])
+    kwargs = {
+        "scope": original.source.original.SCOPE,
+        "original_validated_at": checked,
+        "evaluated_at": checked,
+        "held_current_record": current,
+        "original_position_source": positions,
+    }
+    old = bank.decode(
+        bank._derive_evaluated_api_asof_windows_v2(observed, **kwargs).receipt_json
+    )
+    receipt = bank.decode(
+        bank._derive_evaluated_api_asof_windows_v3(observed, **kwargs).receipt_json
+    )
+
+    assert receipt["schema_version"] == bank.FINITE_EVALUATED_WINDOWS_SCHEMA_V3
+    assert old["source_windows"]["UTC_day"]["exact_full_net_PnL"] is None
+    assert receipt["source_windows"]["UTC_day"]["exact_full_net_PnL"] == ["0", "1"]
+    assert receipt["source_windows"]["rolling_7d"]["exact_full_net_PnL"] is None
+    funding = receipt["funding_posting_by_window"]
+    assert funding["UTC_day"]["missing_obligations"] == []
+    assert funding["UTC_day"]["excluded_bill_count"] == 1
+    assert funding["UTC_day"]["excluded_bill_population_sha256"] == bank.sha(
+        bank.canonical([posting["row_sha256"]])
+    )
+    assert funding["rolling_7d"]["excluded_bill_count"] == 0
+    assert funding["rolling_7d"]["missing_obligations"] == [
+        "original_funding_posting_unattributed"
+    ]
 
 
 @pytest.mark.asyncio
@@ -653,7 +710,7 @@ async def test_inert_counter_vector_retains_pre_epoch_loss_or_unknown_funding(
     )
     assert value.financial.original_start_seed is None
     result = bank.decode(value.original_window_receipt_json)
-    assert result["schema_version"] == bank.FINITE_EVALUATED_WINDOWS_SCHEMA_V2
+    assert result["schema_version"] == bank.FINITE_EVALUATED_WINDOWS_SCHEMA_V3
     if funded:
         assert value.financial.daily_net_pnl is value.financial.weekly_net_pnl is None
         assert value.financial.current_loss_streak_upper_bound is None

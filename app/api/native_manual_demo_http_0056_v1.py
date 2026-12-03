@@ -118,11 +118,17 @@ async def current_reconciliation(request: Request):
                 database_head=head
             )
         )
-    except reconciliation.StoppedDemoReconciliation0062Error:
+    except reconciliation.StoppedDemoReconciliation0062Error as error:
+        reason = error.reason
+        if type(reason) is not reconciliation.ReconciliationRefusalReason:
+            reason = reconciliation.ReconciliationRefusalReason.UNAVAILABLE
         raise HTTPException(
             status_code=409,
             detail="stopped_demo_current_reconciliation_refused",
-            headers={"Cache-Control": "no-store"},
+            headers={
+                "Cache-Control": "no-store",
+                "X-CTCC-Reconciliation-Reason": reason.value,
+            },
         ) from None
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 

@@ -112,6 +112,12 @@ Without this variable, the existing Settings behavior is unchanged.
 .\scripts\Install-CTCC-0058.ps1 -Mode Launch -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -ProfileFile <private profile path>
 ```
 
+For `Check` and `Launch`, an explicit `-Tool` must match the private profile's
+mode. A mismatch stops before settings or service initialization. When the
+flag is omitted, the launcher uses the profile mode. Paper uses its dedicated
+launcher. Windows Live setup also verifies the pinned runtime configuration
+hash again before creating any database connection.
+
 `Check` verifies only local files/interpreter/dependencies/settings. Its output
 explicitly says `database_head=NOT_OBSERVED`, with no account/flat/Arm claim.
 Actual startup/recovery can still refuse. Demo credentials/three restricted

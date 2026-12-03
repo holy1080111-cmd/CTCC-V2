@@ -8,6 +8,8 @@ from pathlib import Path
 from scripts import windows_tool_0058_v1 as package
 
 ENVIRONMENT_NAME = "CTCC_WINDOWS_TOOL_CONFIG_FILE"
+LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME = "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_FILE"
+LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME = "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_SHA256"
 SCHEMA = "ctcc.windows_tool.physical0058.private_profile.v1"
 _COMMON = frozenset({"api_token"})
 _DEMO_RECOVERY = frozenset(

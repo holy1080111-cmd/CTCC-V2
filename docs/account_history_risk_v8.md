@@ -60,14 +60,22 @@ be assigned wholesale to a UTC daily or rolling seven-day loss window merely
 because its final fill closes inside that window. Source-time cashflows and
 funding accrual coverage remain separate requirements for those risk totals.
 
-The current native Demo risk path uses the evaluated windows V2 policy. An
-original funding posting without a source-proven position association leaves
-daily and rolling seven-day net PnL unknown, even when there are no fills or
-the signed postings sum to zero. A reconciled closed run must explicitly show
-zero funding when attribution is unavailable. The original bill locators
-remain in the source bank. This policy never uses bill `ts` as an accrual
-timestamp. An initialized loss counter cannot override unresolved funding.
-Historical window receipts can still be replayed.
+The current native Demo risk path uses the evaluated windows V3 policy. It
+evaluates funding for each UTC daily, rolling seven-day, and initialized
+loss-counter window. A validated funding bill whose balance update completed
+strictly before its cutoff can be excluded from that window's obligation.
+A nonzero funding total on a reconciled closed run can be excluded only when
+both the close and the original position update precede the cutoff by more
+than 60 seconds. Each exclusion has independently pinned source evidence.
+[OKX account bills](https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-bills-details-last-7-days)
+and [perpetual funding assessment](https://www.okx.com/help/perps-funding-fee-mechanism)
+describe the underlying exchange events.
+
+Unresolved funding within a window keeps that window's exact net PnL or
+loss counter unknown, including offsetting postings. The original bill
+locators and all other freshness, coverage, maturity, reconciliation and
+exposure requirements still apply. Historical receipts can still be
+replayed under their own policy. The current gate requires V3.
 
 All original account bill movements and unmatched position-history rows remain
 in the receipt, including foreign-currency bills. No unsupported movement or

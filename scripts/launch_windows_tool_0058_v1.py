@@ -283,16 +283,24 @@ def build_tool(document):
     return app
 
 
-def configure_process(profile):
-    from app.config.windows_tool_profile_0058_v1 import ENVIRONMENT_NAME, read_profile
+def configure_process(profile, *, expected_mode=None):
+    from app.config.windows_tool_profile_0058_v1 import (
+        ENVIRONMENT_NAME,
+        LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME,
+        LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME,
+        read_profile,
+    )
 
     # No inherited runtime route or private Demo .env may select Live custody.
-    os.environ[ENVIRONMENT_NAME] = str(profile)
+    os.environ.pop(LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME, None)
+    os.environ.pop(LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME, None)
     document = read_profile(profile)
+    package.need(expected_mode is None or document["mode"] == expected_mode)
+    os.environ[ENVIRONMENT_NAME] = str(profile)
     runtime = document["live_runtime"]
-    os.environ.pop("CTCC_NATIVE_LIVE_RUNTIME_CONFIG_FILE", None)
     if runtime is not None:
-        os.environ["CTCC_NATIVE_LIVE_RUNTIME_CONFIG_FILE"] = runtime["path"]
+        os.environ[LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME] = runtime["path"]
+        os.environ[LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME] = runtime["sha256"]
     from app.config.settings import get_settings
 
     package.need(get_settings.cache_info().currsize == 0)
@@ -303,6 +311,9 @@ def configure_process(profile):
 def main(arguments=None):
     parser = package.PrivateParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument(
+        "--expected-mode", choices=("analysis", "demo", "demo-recovery", "live")
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--serve", action="store_true")
@@ -328,7 +339,7 @@ def main(arguments=None):
             from app.config.windows_tool_profile_0058_v1 import _private
 
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])
-        document = configure_process(profile)
+        document = configure_process(profile, expected_mode=args.expected_mode)
         package.need(intent_id is None or document["mode"] == "demo-recovery")
         if startup is not None:
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])

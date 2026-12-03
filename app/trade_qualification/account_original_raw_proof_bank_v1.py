@@ -1071,6 +1071,137 @@ def _closed_run_funding_obligations_v2(runs, members) -> tuple[str, ...]:
     return tuple(sorted(missing))
 
 
+def _closed_run_funding_window_v3(runs, members, *, started_at):
+    """Prove only that retained original funding facts precede one window.
+
+    Posting completion is not settlement time or an association with a run.
+    A completed old posting and an old reconciled run are excluded separately.
+    The caller must still prove complete coverage, full fill membership, no
+    crossing exposure, and unchanged CURRENT before using any exact net.
+    """
+    from datetime import timedelta
+    from fractions import Fraction
+
+    from app.trade_qualification import account_original_position_path_v1 as path
+
+    started_at = path._utc(started_at)
+    if (
+        type(runs) is not list
+        or type(members) is not list
+        or len(runs) > 4096
+        or len(members) > 4096
+    ):
+        _deny("original_funding_population_invalid")
+    missing, bill_ids, seen_runs = set(), set(), set()
+    old_bills, old_runs = [], []
+    for member in members:
+        if type(member) is not dict or member.get("family") not in {"fills", "bills"}:
+            _deny("original_funding_member_invalid")
+        if member["family"] != "bills":
+            continue
+        row = member.get("raw")
+        if type(row) is not dict:
+            _deny("original_funding_member_invalid")
+        subtype = row.get("subType")
+        if row.get("type") != "8" and subtype not in ("173", "174"):
+            continue
+        if (
+            row.get("type") != "8"
+            or subtype not in ("173", "174")
+            or row.get("ccy") != "USDT"
+            or row.get("instType") != "SWAP"
+            or type(row.get("instId")) is not str
+            or path._SYMBOL.fullmatch(row["instId"]) is None
+        ):
+            missing.add("original_funding_posting_unattributed")
+            continue
+        bill_id = path._id(row.get("billId"))
+        pin = path._digest(member.get("row_sha256"))
+        if (
+            bill_id in bill_ids
+            or sha(canonical(row)) != pin
+            or type(member.get("locators")) is not list
+            or not member["locators"]
+        ):
+            _deny("original_funding_bill_proof_changed")
+        bill_ids.add(bill_id)
+        try:
+            completed = path._ms(row.get("ts"))
+            amount = path._number(row.get("balChg"))
+            pnl = path._number(row.get("pnl"))
+        except path.OriginalPositionPathError:
+            missing.add("original_funding_posting_unattributed")
+            continue
+        if (
+            completed < started_at
+            and amount == pnl
+            and ((subtype == "173" and amount < 0) or (subtype == "174" and amount > 0))
+        ):
+            old_bills.append(pin)
+        else:
+            missing.add("original_funding_posting_unattributed")
+
+    maturity = timedelta(seconds=60)
+    for run in runs:
+        if type(run) is not dict:
+            _deny("original_funding_run_invalid")
+        total = run.get("position_funding_total")
+        if (
+            run.get("net_outcome_arithmetic_reconciled") is not True
+            or type(total) is not dict
+            or set(total) != {"numerator", "denominator"}
+        ):
+            missing.add("closed_run_funding_total_unknown")
+            continue
+        fraction = [total["numerator"], total["denominator"]]
+        try:
+            amount = Fraction(
+                path._number(fraction[0]), path._number(fraction[1], positive=True)
+            )
+            canonical_total = path._fraction(amount)
+        except path.OriginalPositionPathError:
+            missing.add("closed_run_funding_total_unknown")
+            continue
+        if fraction != canonical_total:
+            missing.add("closed_run_funding_total_unknown")
+            continue
+        if amount == 0:
+            continue
+        closed = path._time(run.get("closed_at_execution"))
+        row = run.get("position_history_row")
+        fills = run.get("original_fill_rows")
+        if (
+            closed + maturity >= started_at
+            or type(run.get("instrument_id")) is not str
+            or path._SYMBOL.fullmatch(run["instrument_id"]) is None
+            or type(row) is not dict
+            or set(row) != {"row_sha256", "locator", "position_updated_at"}
+            or type(row["locator"]) is not dict
+            or not row["locator"]
+            or type(fills) is not list
+            or not fills
+        ):
+            missing.add("closed_run_funding_total_unattributed")
+            continue
+        updated = path._time(row["position_updated_at"])
+        run_pin = path._digest(run.get("lifecycle_source_sha256"))
+        row_pin = path._digest(row["row_sha256"])
+        if run_pin in seen_runs:
+            _deny("original_funding_run_proof_duplicate")
+        seen_runs.add(run_pin)
+        if not closed <= updated or updated + maturity >= started_at:
+            missing.add("closed_run_funding_total_unattributed")
+            continue
+        old_runs.append([run_pin, row_pin, closed.isoformat(), updated.isoformat()])
+    return {
+        "missing_obligations": sorted(missing),
+        "excluded_bill_count": len(old_bills),
+        "excluded_bill_population_sha256": sha(canonical(sorted(old_bills))),
+        "excluded_closed_run_count": len(old_runs),
+        "excluded_closed_run_population_sha256": sha(canonical(sorted(old_runs))),
+    }
+
+
 def _unjoined_position_window_v3(unjoined, original_rows, *, started_at):
     """Exclude only source-proven normal closures entirely before the window.
 
@@ -1133,6 +1264,7 @@ def _derive_original_api_window_operands_v3(
     _original_position_source=None,
     _evaluation_at=None,
     _require_funding_posting_reconciliation=False,
+    _funding_by_window=False,
 ):
     from datetime import timedelta
     from fractions import Fraction
@@ -1145,6 +1277,8 @@ def _derive_original_api_window_operands_v3(
     checked_bootstrap(scope, LedgerScope)
     if _require_funding_posting_reconciliation and _evaluation_at is None:
         _deny("original_window_evaluation_required_for_funding_policy")
+    if _funding_by_window and not _require_funding_posting_reconciliation:
+        _deny("original_window_funding_policy_invalid")
     if (
         type(population) is not OriginalAccountApiPopulationValuesV2
         or type(population.original_raw_bank) is not OriginalAccountRawProofBankValuesV1
@@ -1448,11 +1582,29 @@ def _derive_original_api_window_operands_v3(
         )
         for name, left in windows.items()
     }
-    funding_posting_obligations = (
-        _closed_run_funding_obligations_v2(core["closed_runs"], members)
-        if _require_funding_posting_reconciliation
-        else ()
-    )
+    funding_windows = None
+    if _funding_by_window:
+        funding_windows = {
+            name: _closed_run_funding_window_v3(
+                core["closed_runs"], members, started_at=left
+            )
+            for name, left in windows.items()
+        }
+        funding_posting_obligations = tuple(
+            sorted(
+                {
+                    reason
+                    for window in funding_windows.values()
+                    for reason in window["missing_obligations"]
+                }
+            )
+        )
+    else:
+        funding_posting_obligations = (
+            _closed_run_funding_obligations_v2(core["closed_runs"], members)
+            if _require_funding_posting_reconciliation
+            else ()
+        )
     complete_windows = {
         name: _closed_run_window_net_v3(
             core["closed_runs"],
@@ -1471,7 +1623,11 @@ def _derive_original_api_window_operands_v3(
             unjoined_position_rows=unjoined_positions[name]["unresolved_count"] != 0,
             position_archive_complete=position_archive is not None
             and not position_source_gaps,
-            funding_posting_obligations=funding_posting_obligations,
+            funding_posting_obligations=(
+                funding_windows[name]["missing_obligations"]
+                if funding_windows is not None
+                else funding_posting_obligations
+            ),
         )
         for name, left in windows.items()
     }
@@ -1524,16 +1680,17 @@ def _derive_original_api_window_operands_v3(
     missing.update(reset["missing_obligations"])
     if finite_streak is None:
         missing.add("finite_API_asof_complete_reset_or_original_seed_missing")
-    schema, policy = (
-        (FINITE_EVALUATED_WINDOWS_SCHEMA_V2, FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2)
-        if _require_funding_posting_reconciliation
-        else (
-            FINITE_EVALUATED_WINDOWS_SCHEMA_V1,
-            FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1,
-        )
-        if _evaluation_at is not None
-        else (WINDOW_OPERANDS_SCHEMA_V3, WINDOW_OPERANDS_POLICY_SHA256_V3)
-    )
+    if _funding_by_window:
+        schema = FINITE_EVALUATED_WINDOWS_SCHEMA_V3
+        policy = FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V3
+    elif _require_funding_posting_reconciliation:
+        schema = FINITE_EVALUATED_WINDOWS_SCHEMA_V2
+        policy = FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2
+    elif _evaluation_at is not None:
+        schema = FINITE_EVALUATED_WINDOWS_SCHEMA_V1
+        policy = FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1
+    else:
+        schema, policy = WINDOW_OPERANDS_SCHEMA_V3, WINDOW_OPERANDS_POLICY_SHA256_V3
     output = canonical(
         {
             "schema_version": schema,
@@ -1578,6 +1735,11 @@ def _derive_original_api_window_operands_v3(
                     )
                 }
                 if _require_funding_posting_reconciliation
+                else {}
+            ),
+            **(
+                {"funding_posting_by_window": funding_windows}
+                if funding_windows is not None
                 else {}
             ),
             "original_position_source_gaps": sorted(position_source_gaps),
@@ -1657,6 +1819,21 @@ FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2 = sha(
 )
 
 
+FINITE_EVALUATED_WINDOWS_SCHEMA_V3 = "ctcc.original_API_asof_evaluated_windows.v3"
+FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V3 = sha(
+    canonical(
+        {
+            "schema_version": FINITE_EVALUATED_WINDOWS_SCHEMA_V3,
+            "parent_policy_sha256": FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2,
+            "funding_posting_exclusion": "original_valid_posting_completion_strictly_before_this_window",
+            "funding_run_exclusion": "original_reconciled_close_and_position_update_plus_60_seconds_strictly_before_this_window",
+            "funding_attribution_created": False,
+            "funding_posting_ts_is_accrual": False,
+        }
+    )
+)
+
+
 def _derive_evaluated_api_asof_windows_v1(
     population,
     *,
@@ -1702,8 +1879,31 @@ def _derive_evaluated_api_asof_windows_v2(
     )
 
 
+def _derive_evaluated_api_asof_windows_v3(
+    population,
+    *,
+    scope,
+    original_validated_at,
+    evaluated_at,
+    held_current_record,
+    original_position_source,
+):
+    """Recompute funding obligations independently for each original risk window."""
+    return _derive_original_api_window_operands_v3(
+        population,
+        scope=scope,
+        checked_at=original_validated_at,
+        _held_current_record=held_current_record,
+        _original_position_source=original_position_source,
+        _evaluation_at=evaluated_at,
+        _require_funding_posting_reconciliation=True,
+        _funding_by_window=True,
+    )
+
+
 POLICY_COUNTER_STREAK_SCHEMA_V1 = "ctcc.original_API_asof_policy_counter_streak.v1"
 POLICY_COUNTER_STREAK_SCHEMA_V2 = "ctcc.original_API_asof_policy_counter_streak.v2"
+POLICY_COUNTER_STREAK_SCHEMA_V3 = "ctcc.original_API_asof_policy_counter_streak.v3"
 
 
 def _derive_original_policy_counter_bound_v1(
@@ -1743,6 +1943,10 @@ def _derive_original_policy_counter_bound_v1(
             FINITE_EVALUATED_WINDOWS_SCHEMA_V2,
             FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2,
         ): POLICY_COUNTER_STREAK_SCHEMA_V2,
+        (
+            FINITE_EVALUATED_WINDOWS_SCHEMA_V3,
+            FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V3,
+        ): POLICY_COUNTER_STREAK_SCHEMA_V3,
     }
     counter_schema = policies.get((receipt["schema_version"], receipt["policy_sha256"]))
     if (
@@ -1759,7 +1963,26 @@ def _derive_original_policy_counter_bound_v1(
     core = decode(raw_bank.financial_facts.receipt_json, financial.MAX_COMPACT_BYTES)
     members = document["members"]
     funding_posting_obligations = ()
-    if counter_schema == POLICY_COUNTER_STREAK_SCHEMA_V2:
+    funding_window = None
+    if counter_schema == POLICY_COUNTER_STREAK_SCHEMA_V3:
+        evaluated = path._time(receipt["window_evaluated_at"])
+        lefts = {
+            "UTC_day": evaluated.replace(hour=0, minute=0, second=0, microsecond=0),
+            "rolling_7d": evaluated - timedelta(days=7),
+        }
+        reconstructed = {
+            name: _closed_run_funding_window_v3(
+                core["closed_runs"], members, started_at=left
+            )
+            for name, left in lefts.items()
+        }
+        if receipt.get("funding_posting_by_window") != reconstructed:
+            _deny("policy_counter_funding_reconciliation_changed")
+        funding_window = _closed_run_funding_window_v3(
+            core["closed_runs"], members, started_at=initialized_at
+        )
+        funding_posting_obligations = funding_window["missing_obligations"]
+    elif counter_schema == POLICY_COUNTER_STREAK_SCHEMA_V2:
         funding_posting_obligations = _closed_run_funding_obligations_v2(
             core["closed_runs"], members
         )
@@ -1852,6 +2075,11 @@ def _derive_original_policy_counter_bound_v1(
             "generation_coverage": coverage,
             "complete_closed_run_window": window,
             "unjoined_position_window": unjoined,
+            **(
+                {"funding_posting_by_window": funding_window}
+                if funding_window is not None
+                else {}
+            ),
             "selected_outcomes_sha256": sha(
                 canonical(
                     [

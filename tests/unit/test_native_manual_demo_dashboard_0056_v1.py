@@ -156,6 +156,70 @@ def test_actual62_dashboard_contains_only_stopped_observation_controls():
     )
 
 
+def test_stopped_dashboard_renders_only_closed_refusal_messages():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the browser-script regression")
+    response = page.render_manual_demo_dashboard_0056_v1(
+        settings(), observation_only=True
+    )
+    script = re.search(r"<script>(.*?)</script>", response.body.decode(), re.DOTALL)[1]
+    probe = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const script = require('node:fs').readFileSync(0, 'utf8');
+const controls = new Map();
+function get(id) {
+  if (!controls.has(id)) {
+    controls.set(id, {
+      value: '', events: {},
+      addEventListener(name, listener) { this.events[name] = listener; }
+    });
+  }
+  return controls.get(id);
+}
+let status, reason;
+vm.runInNewContext(script, {
+  document: {getElementById: get},
+  fetch: async (path, options) => {
+    assert.equal(path, '/api/demo-automation/native/current-reconciliation');
+    assert.equal(options.method, 'GET');
+    return {
+      ok: false, status,
+      headers: {get: name => name === 'X-CTCC-Reconciliation-Reason' ? reason : null}
+    };
+  }
+});
+async function check(code, header, expected) {
+  status = code;
+  reason = header;
+  get('exposure').events.click();
+  await new Promise(setImmediate);
+  assert.equal(get('exposureMessage').textContent, expected);
+  assert.equal(get('exposureResult').textContent, '');
+}
+(async () => {
+  get('token').value = 't'.repeat(32);
+  get('token').events.input();
+  await check(409, 'local_state_changed', '核對期間本機狀態已變更，本次結果無效。');
+  await check(409, 'exchange_inventory_unconfirmed', '無法確認本次交易所曝險資料完整且仍有效。');
+  await check(409, 'private-diagnostic-sentinel', '本次無法確認交易所曝險。');
+  await check(409, null, '本次無法確認交易所曝險。');
+  await check(401, 'busy', '無法確認本機讀取結果。請檢查服務與操作權杖。');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(
+        [node, "-e", probe],
+        input=script,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_browser_payload_constants_validate_with_original_request_models():
     _, _, _, _, config = rendered()
     order = {

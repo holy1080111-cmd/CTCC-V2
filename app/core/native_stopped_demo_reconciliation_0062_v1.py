@@ -1,10 +1,12 @@
 """Observe current Demo inventory between two independent stopped ledger reads."""
 
 import asyncio
+from enum import StrEnum
 from uuid import uuid4
 
 from app.config.settings import get_settings
 from app.core.native_manual_demo_lifespan_0056_v1 import (
+    NativeManualDemoStartup0056Error,
     require_manual_demo_recovery_only_settings_0059_v1,
 )
 from app.database.repositories import (
@@ -31,15 +33,32 @@ _RECEIPT_LIMIT = 65536
 _SCHEMA = "ctcc.native_stopped_demo_current_reconciliation.v1"
 
 
+class ReconciliationRefusalReason(StrEnum):
+    UNAVAILABLE = "unavailable"
+    BUSY = "busy"
+    SETTINGS_UNCONFIRMED = "settings_unconfirmed"
+    IDENTITY_UNCONFIRMED = "identity_unconfirmed"
+    LOCAL_STATE_UNCONFIRMED = "local_state_unconfirmed"
+    LOCAL_STATE_CHANGED = "local_state_changed"
+    EXCHANGE_INVENTORY_UNCONFIRMED = "exchange_inventory_unconfirmed"
+    EVIDENCE_UNCONFIRMED = "evidence_unconfirmed"
+
+
 class StoppedDemoReconciliation0062Error(ValueError):
     """Safe refusal without raw positions, account identities or private errors."""
 
+    def __init__(self, reason=ReconciliationRefusalReason.UNAVAILABLE):
+        self.reason = (
+            reason
+            if type(reason) is ReconciliationRefusalReason
+            else ReconciliationRefusalReason.UNAVAILABLE
+        )
+        super().__init__("stopped_demo_current_reconciliation_refused")
 
-def _need(condition):
+
+def _need(condition, *, reason=ReconciliationRefusalReason.UNAVAILABLE):
     if condition is not True:
-        raise StoppedDemoReconciliation0062Error(
-            "stopped_demo_current_reconciliation_refused"
-        ) from None
+        raise StoppedDemoReconciliation0062Error(reason) from None
 
 
 def _publish_evidence(root, document, observed):
@@ -119,12 +138,14 @@ async def _observe(settings, database_head):
             factories = original["factories"]
             _need(
                 profiles.head(selectors._selection_database_profile_0056(selection))
-                == database_head
+                == database_head,
+                reason=ReconciliationRefusalReason.LOCAL_STATE_UNCONFIRMED,
             )
             before = await local.observe_stopped_demo_local_0062_v1(selection)
             _need(
                 before.database_head == database_head
-                and before.owner_only_verified is (database_head == "0063")
+                and before.owner_only_verified is (database_head == "0063"),
+                reason=ReconciliationRefusalReason.LOCAL_STATE_UNCONFIRMED,
             )
             barrier = native_stamp()
             barrier_completed = utc_from_ns(barrier["utc_ns"])
@@ -137,14 +158,18 @@ async def _observe(settings, database_head):
             checked = native_stamp()
             validate_stamps((barrier, checked))
             _need(
+                before == after,
+                reason=ReconciliationRefusalReason.LOCAL_STATE_CHANGED,
+            )
+            _need(
                 type(observed) is exchange_inventory.NativeDemoCurrentInventory0062V1
-                and before == after
                 and before.observed_at <= after.observed_at
                 and selectors._record(selection) is original
                 and barrier_completed
                 < observed.observed_at
                 <= utc_from_ns(checked["utc_ns"])
-                < observed.expires_at
+                < observed.expires_at,
+                reason=ReconciliationRefusalReason.EXCHANGE_INVENTORY_UNCONFIRMED,
             )
     finally:
         await _dispose(selection, factories)
@@ -183,25 +208,51 @@ async def _observe(settings, database_head):
         "owner_only_local_tables_verified": before.owner_only_verified,
         "execution_authority": False,
     }
-    result = _publish_evidence(
-        root, {**document, "local_checkpoint": checkpoint}, observed
-    )
+    try:
+        result = _publish_evidence(
+            root, {**document, "local_checkpoint": checkpoint}, observed
+        )
+    except Exception:  # noqa: BLE001 -- filesystem details remain private.
+        raise StoppedDemoReconciliation0062Error(
+            ReconciliationRefusalReason.EVIDENCE_UNCONFIRMED
+        ) from None
     reopened = native_stamp()
     validate_stamps((checked, reopened))
-    _need(utc_from_ns(reopened["utc_ns"]) < observed.expires_at)
+    _need(
+        utc_from_ns(reopened["utc_ns"]) < observed.expires_at,
+        reason=ReconciliationRefusalReason.EXCHANGE_INVENTORY_UNCONFIRMED,
+    )
     result.pop("local_checkpoint")
     return result
 
 
 async def observe_stopped_demo_current_reconciliation_0062_v1(*, database_head):
     """One operator-requested exchange read and two independent local checks."""
-    _need(database_head in ("0062", "0063") and not _RECONCILIATION_LOCK.locked())
+    _need(database_head in ("0062", "0063"))
+    _need(
+        not _RECONCILIATION_LOCK.locked(),
+        reason=ReconciliationRefusalReason.BUSY,
+    )
     try:
         async with _RECONCILIATION_LOCK, asyncio.timeout(60):
             return await _observe(get_settings(), database_head)
     except StoppedDemoReconciliation0062Error:
         raise
-    except Exception:  # noqa: BLE001 -- source, filesystem and driver errors may be private.
+    except NativeManualDemoStartup0056Error:
         raise StoppedDemoReconciliation0062Error(
-            "stopped_demo_current_reconciliation_refused"
+            ReconciliationRefusalReason.SETTINGS_UNCONFIRMED
         ) from None
+    except selectors.NativeDemoCallerReadinessErrorV2:
+        raise StoppedDemoReconciliation0062Error(
+            ReconciliationRefusalReason.IDENTITY_UNCONFIRMED
+        ) from None
+    except local.StoppedDemoLocalObservation0062Refused:
+        raise StoppedDemoReconciliation0062Error(
+            ReconciliationRefusalReason.LOCAL_STATE_UNCONFIRMED
+        ) from None
+    except exchange_inventory.NativeDemoInventoryObservation0062Error:
+        raise StoppedDemoReconciliation0062Error(
+            ReconciliationRefusalReason.EXCHANGE_INVENTORY_UNCONFIRMED
+        ) from None
+    except Exception:  # noqa: BLE001 -- source, filesystem and driver errors may be private.
+        raise StoppedDemoReconciliation0062Error() from None

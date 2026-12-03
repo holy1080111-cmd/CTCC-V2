@@ -73,7 +73,11 @@ try {
     }
     $Operation = if ($Mode -eq 'Check') { '--check' } else { '--serve' }
     $Launcher = if ($Tool -eq 'paper') { 'scripts.run_paper58_owned_v1' } else { 'scripts.launch_windows_tool_0058_v1' }
-    Invoke-CTCCPython $RuntimePython $RuntimeSource $Launcher @('--profile', ([IO.Path]::GetFullPath($ProfileFile)), $Operation)
+    $LaunchArguments = @('--profile', ([IO.Path]::GetFullPath($ProfileFile)), $Operation)
+    if ($PSBoundParameters.ContainsKey('Tool') -and $Tool -ne 'paper') {
+        $LaunchArguments += @('--expected-mode', $Tool.ToLowerInvariant())
+    }
+    Invoke-CTCCPython $RuntimePython $RuntimeSource $Launcher $LaunchArguments
     exit 0
 }
 catch {

@@ -405,6 +405,15 @@ _OBSERVATION_SCRIPT = r"""
   ];
   const token = () => el('token').value.trim();
   const requests = {refresh: 0, history: 0, exposure: 0};
+  const exposureRefusals = new Map([
+    ['busy', '本機正在執行另一項曝險核對。'],
+    ['settings_unconfirmed', '無法確認本機 Demo 停止模式設定。'],
+    ['identity_unconfirmed', '無法確認已綁定的 Demo 帳戶或資料庫角色。'],
+    ['local_state_unconfirmed', '無法確認本機停止狀態或未結交易紀錄。'],
+    ['local_state_changed', '核對期間本機狀態已變更，本次結果無效。'],
+    ['exchange_inventory_unconfirmed', '無法確認本次交易所曝險資料完整且仍有效。'],
+    ['evidence_unconfirmed', '無法確認本次曝險核對證據已保存並讀回。']
+  ]);
   function clearStatus() {
     for (const [id] of statusFields) el(id).textContent = '未知';
     el('statusMessage').textContent = '尚未讀取狀態。';
@@ -431,7 +440,16 @@ _OBSERVATION_SCRIPT = r"""
         method: 'GET', headers: {'X-CTCC-Token': auth, 'Accept': 'application/json'},
         credentials: 'omit', redirect: 'error', mode: 'same-origin', cache: 'no-store', referrerPolicy: 'no-referrer'
       });
-      if (!response.ok) throw Error();
+      if (!response.ok) {
+        if (id === 'exposure' && response.status === 409) {
+          if (revision === requests[id]) {
+            const reason = response.headers.get('X-CTCC-Reconciliation-Reason');
+            el(message).textContent = exposureRefusals.get(reason) ?? '本次無法確認交易所曝險。';
+          }
+          return;
+        }
+        throw Error();
+      }
       const type = response.headers.get('content-type') || '';
       const body = await response.text();
       if (!type.toLowerCase().includes('application/json') || body.length > 131072) throw Error();

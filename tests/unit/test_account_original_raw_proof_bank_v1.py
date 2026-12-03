@@ -1,6 +1,8 @@
 """Fresh declared source replay only; no native/PG/account acceptance credit."""
 
 import json
+import re
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -192,3 +194,175 @@ async def test_closed_run_funding_v2_never_nets_or_ignores_unattributed_postings
     assert bank._closed_run_funding_obligations_v2([], members) == (
         "original_funding_posting_unattributed",
     )
+
+
+_FUNDING_WINDOW_LEFT_V3 = datetime(2026, 11, 3, tzinfo=UTC)
+
+
+def _funding_bill_v3(at, *, bill_id="901", amount="-1", subtype="173"):
+    row = {
+        "type": "8",
+        "subType": subtype,
+        "instType": "SWAP",
+        "instId": "BTC-USDT-SWAP",
+        "ccy": "USDT",
+        "billId": bill_id,
+        "ts": str(int(at.timestamp() * 1000)),
+        "pnl": amount,
+        "balChg": amount,
+    }
+    return {
+        "family": "bills",
+        "raw": row,
+        "identity_sha256": bank.sha(bank.canonical(["bills", bill_id])),
+        "row_sha256": bank.sha(bank.canonical(row)),
+        "locators": [{"original_index": 0, "bill_id": bill_id}],
+    }
+
+
+def _closed_funded_run_v3(closed, *, updated=None, funding="-1"):
+    updated = closed + timedelta(seconds=1) if updated is None else updated
+    position = {
+        "row_sha256": "a" * 64,
+        "locator": {
+            "archive_sha256": "b" * 64,
+            "page_index": 0,
+            "row_ordinal": 0,
+            "page_sha256": "c" * 64,
+        },
+        "position_updated_at": updated.isoformat(),
+    }
+    return {
+        "instrument_id": "BTC-USDT-SWAP",
+        "opened_at_execution": (closed - timedelta(minutes=5)).isoformat(),
+        "closed_at_execution": closed.isoformat(),
+        "lifecycle_source_sha256": "d" * 64,
+        "original_fill_rows": [{"identity_sha256": "e" * 64, "row_sha256": "f" * 64}],
+        "position_history_row": position,
+        "position_funding_total": {"numerator": funding, "denominator": "1"},
+        "reconciled_closed_run_net_pnl": {"numerator": "-1", "denominator": "1"},
+        "net_outcome_arithmetic_reconciled": True,
+    }
+
+
+async def test_funding_window_v3_excludes_only_before_each_unchanged_left_edge():
+    left = _FUNDING_WINDOW_LEFT_V3
+    bill = _funding_bill_v3(left - timedelta(minutes=2))
+    run = _closed_funded_run_v3(left - timedelta(minutes=3))
+    daily = bank._closed_run_funding_window_v3([run], [bill], started_at=left)
+    weekly = bank._closed_run_funding_window_v3(
+        [run], [bill], started_at=left - timedelta(days=7)
+    )
+    assert daily["missing_obligations"] == []
+    assert daily["excluded_bill_count"] == daily["excluded_closed_run_count"] == 1
+    assert re.fullmatch(r"[0-9a-f]{64}", daily["excluded_bill_population_sha256"])
+    assert re.fullmatch(r"[0-9a-f]{64}", daily["excluded_closed_run_population_sha256"])
+    assert weekly["excluded_bill_count"] == weekly["excluded_closed_run_count"] == 0
+    assert "original_funding_posting_unattributed" in weekly["missing_obligations"]
+    assert "closed_run_funding_total_unattributed" in weekly["missing_obligations"]
+    # The previously frozen global V2 meaning remains unchanged.
+    assert bank._closed_run_funding_obligations_v2([run], [bill]) == (
+        "closed_run_funding_total_unattributed",
+        "original_funding_posting_unattributed",
+    )
+
+
+async def test_funding_window_v3_retains_opposite_sign_bill_identities_separately():
+    left = _FUNDING_WINDOW_LEFT_V3
+    first = _funding_bill_v3(left - timedelta(minutes=4), bill_id="901")
+    second = _funding_bill_v3(
+        left - timedelta(minutes=3), bill_id="902", amount="1", subtype="174"
+    )
+    run = _closed_funded_run_v3(left - timedelta(minutes=5))
+    one = bank._closed_run_funding_window_v3([run], [first], started_at=left)
+    both = bank._closed_run_funding_window_v3([run], [first, second], started_at=left)
+    assert both["missing_obligations"] == []
+    assert both["excluded_bill_count"] == 2
+    assert both["excluded_closed_run_count"] == 1
+    assert (
+        both["excluded_bill_population_sha256"]
+        != one["excluded_bill_population_sha256"]
+    )
+    assert bank._closed_run_funding_obligations_v2([run], [first, second]) == (
+        "closed_run_funding_total_unattributed",
+        "original_funding_posting_unattributed",
+    )
+
+
+@pytest.mark.parametrize("offset_seconds", [0, 1])
+async def test_funding_window_v3_does_not_exclude_bill_at_or_after_left_edge(
+    offset_seconds,
+):
+    left = _FUNDING_WINDOW_LEFT_V3
+    bill = _funding_bill_v3(left + timedelta(seconds=offset_seconds))
+    run = _closed_funded_run_v3(left - timedelta(minutes=3))
+    result = bank._closed_run_funding_window_v3([run], [bill], started_at=left)
+    assert result["excluded_bill_count"] == 0
+    assert "original_funding_posting_unattributed" in result["missing_obligations"]
+
+
+@pytest.mark.parametrize("close_offset_seconds", [60, 59])
+async def test_funding_window_v3_requires_strict_matured_close_and_update(
+    close_offset_seconds,
+):
+    left = _FUNDING_WINDOW_LEFT_V3
+    run = _closed_funded_run_v3(left - timedelta(seconds=close_offset_seconds))
+    result = bank._closed_run_funding_window_v3([run], [], started_at=left)
+    assert result["excluded_closed_run_count"] == 0
+    assert "closed_run_funding_total_unattributed" in result["missing_obligations"]
+
+
+async def test_funding_window_v3_requires_position_update_matured_as_well():
+    left = _FUNDING_WINDOW_LEFT_V3
+    run = _closed_funded_run_v3(
+        left - timedelta(minutes=3), updated=left - timedelta(seconds=60)
+    )
+    result = bank._closed_run_funding_window_v3([run], [], started_at=left)
+    assert result["excluded_closed_run_count"] == 0
+    assert "closed_run_funding_total_unattributed" in result["missing_obligations"]
+
+
+async def test_funding_window_v3_never_excludes_malformed_or_unreconciled_sources():
+    left = _FUNDING_WINDOW_LEFT_V3
+    old = left - timedelta(minutes=5)
+    bill = _funding_bill_v3(old)
+    altered = {**bill, "row_sha256": "0" * 64}
+    with pytest.raises(bank.OriginalRawProofBankError):
+        bank._closed_run_funding_window_v3([], [altered], started_at=left)
+    bad_raw = {**bill["raw"], "type": "other"}
+    mismatched = {
+        **bill,
+        "raw": bad_raw,
+        "row_sha256": bank.sha(bank.canonical(bad_raw)),
+    }
+    contradictory = bank._closed_run_funding_window_v3(
+        [], [mismatched], started_at=left
+    )
+    assert contradictory["excluded_bill_count"] == 0
+    assert (
+        "original_funding_posting_unattributed" in contradictory["missing_obligations"]
+    )
+    run = _closed_funded_run_v3(old)
+    unreconciled = {**run, "net_outcome_arithmetic_reconciled": False}
+    result = bank._closed_run_funding_window_v3([unreconciled], [], started_at=left)
+    assert result["excluded_closed_run_count"] == 0
+    assert "closed_run_funding_total_unknown" in result["missing_obligations"]
+
+
+async def test_funding_window_v3_rejects_fee_mixed_invalid_time_and_duplicate_id():
+    left = _FUNDING_WINDOW_LEFT_V3
+    old = left - timedelta(minutes=5)
+    bill = _funding_bill_v3(old)
+    for change in ({"fee": "-0.01", "balChg": "-1.01"}, {"ts": "unknown"}):
+        changed_raw = {**bill["raw"], **change}
+        changed = {
+            **bill,
+            "raw": changed_raw,
+            "row_sha256": bank.sha(bank.canonical(changed_raw)),
+        }
+        result = bank._closed_run_funding_window_v3([], [changed], started_at=left)
+        assert result["excluded_bill_count"] == 0
+        assert "original_funding_posting_unattributed" in result["missing_obligations"]
+    duplicate = _funding_bill_v3(old - timedelta(seconds=1), bill_id="901")
+    with pytest.raises(bank.OriginalRawProofBankError):
+        bank._closed_run_funding_window_v3([], [bill, duplicate], started_at=left)

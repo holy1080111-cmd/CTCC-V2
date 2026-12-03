@@ -8,6 +8,7 @@ There is deliberately no fallback to the application's Demo database URL.
 from __future__ import annotations
 
 import os
+import re
 import stat
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +18,13 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.config.windows_tool_profile_0058_v1 import (
+    ENVIRONMENT_NAME as WINDOWS_TOOL_PROFILE_ENVIRONMENT_NAME,
+)
+from app.config.windows_tool_profile_0058_v1 import (
+    LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME,
+    LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME,
+)
 from app.database.native_pg_tls_v1 import (
     _read_bounded_regular_file_v1,
     verified_native_pg_tls_context_v1,
@@ -30,8 +38,9 @@ from app.trade_evidence.native_private_root_v2 import (
     require_private_evidence_base_v2,
 )
 
-ENVIRONMENT_NAME = "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_FILE"
+ENVIRONMENT_NAME = LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME
 SCHEMA = "ctcc.native_live.private_runtime.v1"
+_SHA256 = re.compile(r"[a-f0-9]{64}\Z", re.ASCII)
 _KEY = object()
 _OWNED = WeakKeyDictionary()
 
@@ -190,8 +199,19 @@ def _replay_live_runtime_v1(owner, *, key):
 async def configured_live_runtime_v1():
     """Run in the same worker task as the source lease and qualification."""
     value = os.environ.get(ENVIRONMENT_NAME)
-    if value is None or value == "":
+    expected_sha256 = os.environ.get(LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME)
+    windows_profile = os.environ.get(WINDOWS_TOOL_PROFILE_ENVIRONMENT_NAME)
+    if not value:
+        _need(expected_sha256 is None)
         raise LiveRuntimeNotConfigured("NATIVE_LIVE_NOT_CONFIGURED")
+    if windows_profile is None:
+        _need(expected_sha256 is None)
+    else:
+        _need(
+            bool(windows_profile)
+            and expected_sha256 is not None
+            and _SHA256.fullmatch(expected_sha256) is not None
+        )
     engines = []
     owner = None
     yielded = False
@@ -202,6 +222,7 @@ async def configured_live_runtime_v1():
         require_private_evidence_base_v2(str(base))
         path = Path(value)
         raw = _read(path, base)
+        _need(expected_sha256 is None or sha(raw) == expected_sha256)
         doc = _document(raw, base)
         context = verified_native_pg_tls_context_v1(
             Path(doc["ca_file"]), doc["ca_sha256"]

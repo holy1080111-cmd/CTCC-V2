@@ -449,7 +449,12 @@ async def test_current_reconciliation_requires_token_and_refuses_partial_reads(
         "execution_authority": False,
     }
     observe = AsyncMock(
-        side_effect=[report, reconciliation.StoppedDemoReconciliation0062Error()]
+        side_effect=[
+            report,
+            reconciliation.StoppedDemoReconciliation0062Error(
+                reconciliation.ReconciliationRefusalReason.LOCAL_STATE_CHANGED
+            ),
+        ]
     )
     monkeypatch.setattr(
         reconciliation, "observe_stopped_demo_current_reconciliation_0062_v1", observe
@@ -469,6 +474,7 @@ async def test_current_reconciliation_requires_token_and_refuses_partial_reads(
         rejected = await client.get(path, headers=auth)
         assert rejected.status_code == 409
         assert rejected.headers["cache-control"] == "no-store"
+        assert rejected.headers["x-ctcc-reconciliation-reason"] == "local_state_changed"
         assert rejected.json() == {
             "detail": "stopped_demo_current_reconciliation_refused"
         }
@@ -482,4 +488,50 @@ async def test_current_reconciliation_requires_token_and_refuses_partial_reads(
         assert wrong_profile.json() == {
             "detail": "stopped_demo_current_reconciliation_profile_required"
         }
+        assert "x-ctcc-reconciliation-reason" not in wrong_profile.headers
         assert observe.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("settings", "settings_unconfirmed"),
+        ("selection", "identity_unconfirmed"),
+        ("local", "local_state_unconfirmed"),
+        ("inventory", "exchange_inventory_unconfirmed"),
+        ("unknown", "unavailable"),
+    ],
+)
+async def test_current_reconciliation_sanitizes_failure_reasons(
+    monkeypatch, failure, reason
+):
+    from app.core import native_stopped_demo_reconciliation_0062_v1 as reconciliation
+
+    errors = {
+        "settings": reconciliation.NativeManualDemoStartup0056Error,
+        "selection": reconciliation.selectors.NativeDemoCallerReadinessErrorV2,
+        "local": reconciliation.local.StoppedDemoLocalObservation0062Refused,
+        "inventory": reconciliation.exchange_inventory.NativeDemoInventoryObservation0062Error,
+        "unknown": ValueError,
+    }
+    private_detail = "private-diagnostic-sentinel"
+    monkeypatch.setattr(
+        reconciliation,
+        "_observe",
+        AsyncMock(side_effect=errors[failure](private_detail)),
+    )
+    instance = app(monkeypatch, head="0063")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=instance), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/api/demo-automation/native/current-reconciliation",
+            headers={"X-CTCC-Token": TOKEN},
+        )
+    assert response.status_code == 409
+    assert response.headers["x-ctcc-reconciliation-reason"] == reason
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"detail": "stopped_demo_current_reconciliation_refused"}
+    assert private_detail not in response.text
+    assert all(private_detail not in value for value in response.headers.values())

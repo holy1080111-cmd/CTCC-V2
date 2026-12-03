@@ -418,6 +418,39 @@ def test_live_unconfigured_page_settings_default_off_and_legacy_fences_stay_off(
     assert result.okx_live_auto_execution is False
 
 
+@pytest.mark.parametrize(
+    ("mode", "configured"), [("live", True), ("live", False), ("demo", False)]
+)
+def test_windows_launcher_sets_runtime_path_and_digest_as_a_pair(
+    tmp_path, monkeypatch, mode, configured
+):
+    path = tmp_path / "wrapper.json"
+    runtime = {"path": str(tmp_path / "live-runtime.json"), "sha256": "a" * 64}
+    doc = document(mode, live_runtime=runtime if configured else None)
+    path_env = profile.LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME
+    sha_env = profile.LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME
+    monkeypatch.setenv(path_env, "ambient-path")
+    monkeypatch.setenv(sha_env, "ambient-digest")
+    monkeypatch.setenv(profile.ENVIRONMENT_NAME, "ambient-profile")
+
+    def read_profile(actual):
+        assert actual == path
+        assert path_env not in os.environ and sha_env not in os.environ
+        return doc
+
+    settings = Mock()
+    settings.cache_info.return_value = SimpleNamespace(currsize=0)
+    monkeypatch.setattr(profile, "read_profile", read_profile)
+    monkeypatch.setattr(configuration, "get_settings", settings)
+
+    assert launcher.configure_process(path) is doc
+    settings.assert_called_once_with()
+    assert os.environ[profile.ENVIRONMENT_NAME] == str(path)
+    assert (os.environ.get(path_env), os.environ.get(sha_env)) == (
+        (runtime["path"], runtime["sha256"]) if configured else (None, None)
+    )
+
+
 def test_demo_source_settings_use_only_request_owned_capabilities():
     settings = {
         "api_token": "synthetic_" + "a" * 48,
@@ -521,7 +554,7 @@ def test_launch_check_refuses_host_interpreter_and_never_starts_provider(
     tmp_path, monkeypatch, capsys
 ):
     doc = document(package_root=str(tmp_path), package_identity_sha256="a" * 64)
-    monkeypatch.setattr(launcher, "configure_process", lambda _: doc)
+    monkeypatch.setattr(launcher, "configure_process", lambda _, **_expected: doc)
     monkeypatch.setattr(
         launcher,
         "build_tool",
@@ -529,6 +562,62 @@ def test_launch_check_refuses_host_interpreter_and_never_starts_provider(
     )
     assert launcher.main(["--profile", str(tmp_path / "profile.json"), "--check"]) == 1
     assert "launch_refused" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected", "operation"),
+    [
+        ("demo", "live", "--check"),
+        ("live", "demo", "--serve"),
+        ("demo", "demo-recovery", "--serve"),
+        ("demo-recovery", "demo", "--check"),
+        ("analysis", "demo", "--serve"),
+        ("demo-recovery", "demo-recovery", "--check"),
+        ("live", "live", "--check"),
+        ("demo", None, "--check"),
+    ],
+)
+def test_explicit_tool_mode_matches_verified_profile_before_settings_or_application(
+    tmp_path, monkeypatch, capsys, actual, expected, operation
+):
+    path = tmp_path / "private.json"
+    existing_profile = str(tmp_path / "prior.json")
+    monkeypatch.setenv(profile.ENVIRONMENT_NAME, existing_profile)
+    monkeypatch.delenv(profile.LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME, raising=False)
+    monkeypatch.delenv(profile.LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME, raising=False)
+    read = Mock(return_value=document(actual, package_root=str(tmp_path)))
+    settings = Mock()
+    settings.cache_info.return_value = SimpleNamespace(currsize=0)
+    dependencies = Mock()
+    create_app = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(profile, "read_profile", read)
+    monkeypatch.setattr(configuration, "get_settings", settings)
+    monkeypatch.setattr(launcher, "build_tool", create_app)
+    monkeypatch.setattr(tool, "verify_dependencies", dependencies)
+    monkeypatch.setattr(tool, "_SOURCE", tmp_path / "source")
+    monkeypatch.setattr(
+        launcher.sys, "executable", str(tmp_path / "runtime/Scripts/python.exe")
+    )
+    monkeypatch.setattr(launcher.sys, "prefix", str(tmp_path / "runtime"))
+
+    arguments = ["--profile", str(path), operation]
+    if expected is not None:
+        arguments.extend(("--expected-mode", expected))
+    exit_code = launcher.main(arguments)
+    reply = json.loads(capsys.readouterr().out)
+
+    read.assert_called_once_with(path)
+    create_app.assert_not_called()
+    if expected is not None and actual != expected:
+        assert exit_code == 1 and reply["status"] == "REFUSED"
+        settings.assert_not_called()
+        dependencies.assert_not_called()
+        assert os.environ[profile.ENVIRONMENT_NAME] == existing_profile
+    else:
+        assert exit_code == 0 and reply["status"] == "LOCAL_CONFIGURATION_VERIFIED"
+        assert reply["mode"] == actual and reply["execution_authority"] is False
+        settings.assert_called_once_with()
+        dependencies.assert_called_once_with(tmp_path)
 
 
 def test_runtime_operation_lock_excludes_second_process_and_recovers_after_exit(
@@ -603,7 +692,9 @@ def test_packaged_configuration_recovery_holds_runtime_lock_and_preserves_exit_c
 def test_configuration_recovery_refuses_wrong_action_or_profile(
     tmp_path, monkeypatch, capsys, profile_mode, arguments
 ):
-    monkeypatch.setattr(launcher, "configure_process", lambda _: document(profile_mode))
+    monkeypatch.setattr(
+        launcher, "configure_process", lambda _, **_expected: document(profile_mode)
+    )
     verify = Mock(side_effect=AssertionError)
     monkeypatch.setattr(tool, "verify_dependencies", verify)
     assert launcher.main(["--profile", str(tmp_path / "private.json"), *arguments]) == 1
