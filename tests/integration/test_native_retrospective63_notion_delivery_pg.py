@@ -5,10 +5,10 @@ import json
 import os
 import re
 import sys
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
-from alembic.script import ScriptDirectory
 from sqlalchemy import text
 
 from app.config.settings import Settings
@@ -21,11 +21,11 @@ from app.database.repositories import native_postsubmit_v1 as journal
 from app.database.repositories import native_retrospective_oco_v59 as closure
 from app.database.repositories import native_retrospective_reporting_v60 as reporting
 from app.domain import native_database_profile_v1 as profiles
-from app.domain.source_primitives import sha
+from app.domain.source_primitives import canonical, sha
 from app.trade_evidence import outbox
 from app.trade_qualification.demo_control import ControlScope
-from scripts import current0063_migration_pin
 from scripts import native_owner_upgrade_0061_v1 as owner61
+from scripts import native_owner_upgrade_0063_v1 as owner63
 from tests.integration.test_native_original_oco_public_0058_pg import (
     _actual59_demo_lab as _actual59_demo_lab,  # noqa: PLC0414 -- exact TLS fixture.
 )
@@ -40,6 +40,7 @@ from tests.integration.test_native_retrospective_reporting_0060_pg import (
     _evidence_snapshot,
     _owner_cli,
     _owner_pins,
+    _private_fixture_file,
     _sanitized_local_failure,
 )
 from tests.unit.test_trade_evidence_notion_adapter import destination
@@ -92,6 +93,98 @@ def _outbox_digests(root, report_id):
         sha(envelope.read_bytes()),
         sha(event.read_bytes()),
     )
+
+
+async def _stopped_owner_cli(
+    owner, selected, pins, archive, private, *, module, label, execute
+):
+    """Actual reviewed owner CLI in a fresh private fixture process."""
+    assert module in (owner61, owner63)
+    urls = tuple(
+        factory.kw["bind"].url
+        for factory in (
+            selected.writer_factory,
+            selected.custody_factory,
+            selected.frame_reader_factory,
+        )
+    )
+    assert all(url.password is None and not url.query for url in urls)
+    entry = (
+        "scripts.native_owner_upgrade_0061_v1"
+        if module is owner61
+        else "scripts.native_owner_upgrade_0063_v1"
+    )
+    route = (
+        "import runpy\n"
+        "from tests.integration.native_current58_reporting_child_v1 "
+        "import restrict_socket_routes\n"
+        f"restrict_socket_routes({pins.route.host!r}, {pins.route.port!r})\n"
+        f"runpy.run_module({entry!r}, run_name='__main__')"
+    )
+    dsn_file = private / f"{label}.owner-dsn"
+    dsn = owner.url.set(password="declared-trust-only-fixture").render_as_string(
+        hide_password=False
+    )
+    _private_fixture_file(dsn_file, dsn.encode("ascii"))
+    pins_file = private / f"{label}.pins.json"
+    pins_bytes = canonical({"schema": module.PINS_SCHEMA, **asdict(pins)})
+    _private_fixture_file(pins_file, pins_bytes)
+    ca_file = os.environ["CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_FILE"]
+    argv = (
+        "--reviewed-pins-file",
+        str(pins_file),
+        "--reviewed-pins-sha256",
+        sha(pins_bytes),
+        "--owner-dsn-file",
+        str(dsn_file),
+        "--ca-file",
+        ca_file,
+        "--source-archive-file",
+        str(archive),
+    )
+    if execute:
+        argv += "--execute", "--confirmation", module.CONFIRMATION
+    env = {
+        **{name.upper(): "false" for name in _MUST_BE_FALSE},
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PYTHONPATH": str(ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "ENVIRONMENT": "production",
+        "TRADING_MODE": "paper",
+        "WEB_CONCURRENCY": "1",
+        "API_TOKEN": sha(b"declared-owner63-reporting-fixture"),
+        "OKX_DEMO_ENABLED": "false",
+        "DATABASE_URL": urls[0].render_as_string(hide_password=False),
+        "OKX_DEMO_NATIVE_CUSTODY_DATABASE_URL": urls[1].render_as_string(
+            hide_password=False
+        ),
+        "OKX_DEMO_NATIVE_FRAME_READER_DATABASE_URL": urls[2].render_as_string(
+            hide_password=False
+        ),
+        "CTCC_NATIVE_PG_TLS_CA_FILE": ca_file,
+        "CTCC_NATIVE_PG_TLS_CA_SHA256": pins.route.ca_sha256,
+    }
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-B",
+        "-c",
+        route,
+        *argv,
+        cwd=str(private),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(180):
+            stdout, stderr = await proc.communicate()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if stderr or not 0 < len(stdout) <= 8192:
+        pytest.fail("isolated stopped owner CLI lacked a safe receipt", pytrace=False)
+    return proc.returncode, json.loads(stdout)
 
 
 async def _source_child(selected, root, spool_id, report_id, *, invalid_stop):
@@ -240,12 +333,86 @@ async def test_retained_v60_report_delivers_only_from_stopped_actual_db0063(
     )
     before_outbox = _outbox_digests(root, report_id)
 
-    graph = ScriptDirectory.from_config(
-        current0063_migration_pin.successor_migration_config_v1(ROOT)
+    pins61 = owner61.OwnerProfileUpgrade0061PinsV1(
+        pins.source_commit,
+        pins.source_tree,
+        pins.source_archive_sha256,
+        replace(pins.route, database_head="0060"),
+        pins.role_names,
+        pins.role_oids,
     )
-    for previous, next_head in (("0060", "0061"), ("0061", "0062"), ("0062", "0063")):
-        async with owner.begin() as connection:
-            await connection.run_sync(owner61._migrate_to, graph, previous, next_head)
+    status61, upgraded61 = await _stopped_owner_cli(
+        owner,
+        selected,
+        pins61,
+        archive,
+        private_owner,
+        module=owner61,
+        label="retained-report-owner61",
+        execute=True,
+    )
+    assert status61 == 0 and upgraded61["status"] == "PASS", upgraded61
+    assert upgraded61["database_head_after"] == "0061"
+    assert (
+        _retained_row_digests(
+            *await _evidence_snapshot(selected, settled.reservation_id)
+        )
+        == before_rows
+    )
+    assert _outbox_digests(root, report_id) == before_outbox
+
+    pins63 = owner63.OwnerProfileUpgrade0063PinsV1(
+        pins.source_commit,
+        pins.source_tree,
+        pins.source_archive_sha256,
+        replace(pins.route, database_head="0061"),
+        pins.role_names,
+        pins.role_oids,
+    )
+    dry_code, dry = await _stopped_owner_cli(
+        owner,
+        selected,
+        pins63,
+        archive,
+        private_owner,
+        module=owner63,
+        label="retained-report-owner63-dry",
+        execute=False,
+    )
+    assert dry_code == 0 and dry["status"] == "DRY_RUN_PASS", dry
+    assert dry["database_head_before"] == dry["database_head_after"] == "0061"
+    assert _outbox_digests(root, report_id) == before_outbox
+    status63, upgraded63 = await _stopped_owner_cli(
+        owner,
+        selected,
+        pins63,
+        archive,
+        private_owner,
+        module=owner63,
+        label="retained-report-owner63-execute",
+        execute=True,
+    )
+    assert status63 == 0 and upgraded63["status"] == "PASS", upgraded63
+    assert upgraded63["database_head_after"] == "0063"
+    assert upgraded63["restricted_grant_statements_after"] == 47
+    assert upgraded63["commit_provenance_verified"] is True
+    assert upgraded63["execution_authority"] is False
+    pins63_installed = replace(
+        pins63,
+        route=replace(pins63.route, database_head="0063"),
+        installed_catalog_sha256=upgraded63["installed_catalog_sha256"],
+    )
+    read_code, readback = await _stopped_owner_cli(
+        owner,
+        selected,
+        pins63_installed,
+        archive,
+        private_owner,
+        module=owner63,
+        label="retained-report-owner63-readback",
+        execute=False,
+    )
+    assert read_code == 0 and readback["status"] == "ALREADY_INSTALLED_READBACK_PASS"
     roles63 = await observe_restricted_role_identity_0056_v2(
         selected, source=ROOT, profile=profiles.DB0063
     )
