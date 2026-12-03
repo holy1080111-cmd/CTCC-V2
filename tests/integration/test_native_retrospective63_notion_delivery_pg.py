@@ -31,6 +31,7 @@ from app.trade_qualification.demo_control import ControlScope
 from scripts import current0064_migration_pin
 from scripts import native_owner_upgrade_0061_v1 as owner61
 from scripts import native_owner_upgrade_0063_v1 as owner63
+from scripts import native_owner_upgrade_0064_v1 as owner64
 from tests.integration.test_native_original_oco_public_0058_pg import (
     _actual59_demo_lab as _actual59_demo_lab,  # noqa: PLC0414 -- exact TLS fixture.
 )
@@ -104,7 +105,7 @@ async def _stopped_owner_cli(
     owner, selected, pins, archive, private, *, module, label, execute
 ):
     """Actual reviewed owner CLI in a fresh private fixture process."""
-    assert module in (owner61, owner63)
+    assert module in (owner61, owner63, owner64)
     urls = tuple(
         factory.kw["bind"].url
         for factory in (
@@ -114,11 +115,11 @@ async def _stopped_owner_cli(
         )
     )
     assert all(url.password is None and not url.query for url in urls)
-    entry = (
-        "scripts.native_owner_upgrade_0061_v1"
-        if module is owner61
-        else "scripts.native_owner_upgrade_0063_v1"
-    )
+    entry = {
+        owner61: "scripts.native_owner_upgrade_0061_v1",
+        owner63: "scripts.native_owner_upgrade_0063_v1",
+        owner64: "scripts.native_owner_upgrade_0064_v1",
+    }[module]
     route = (
         "import runpy\n"
         "from tests.integration.native_current58_reporting_child_v1 "
@@ -489,8 +490,30 @@ async def test_retained_v60_report_delivers_only_from_stopped_actual_db0063(
             migration.run_migrations()
         assert migration.get_current_heads() == ("0063",)
 
-    async with owner.begin() as connection:
-        await connection.run_sync(owner61._migrate_to, graph, "0063", "0064")
+    pins64 = owner64.OwnerProfileUpgrade0064PinsV1(
+        pins63_installed.source_commit,
+        pins63_installed.source_tree,
+        pins63_installed.source_archive_sha256,
+        pins63_installed.route,
+        pins63_installed.role_names,
+        pins63_installed.role_oids,
+    )
+    code64, installed64 = await _stopped_owner_cli(
+        owner,
+        selected,
+        pins64,
+        archive,
+        private_owner,
+        module=owner64,
+        label="retained-report-owner64-execute",
+        execute=True,
+    )
+    assert code64 == 0 and installed64["status"] == "PASS", installed64
+    assert installed64["database_head_before"] == "0063"
+    assert installed64["database_head_after"] == "0064"
+    assert installed64["restricted_grant_statements_after"] == 49
+    assert installed64["commit_provenance_verified"] is True
+    assert installed64["execution_authority"] is False
     await _assert_report64_catalog(owner, selected, pins63, head="0064")
     await assert_retained()
     async with owner.begin() as connection:

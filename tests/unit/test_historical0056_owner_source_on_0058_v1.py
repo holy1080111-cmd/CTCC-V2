@@ -38,7 +38,8 @@ def test_source58_owner_readers_require_a_complete_reviewed_pair():
     revised = subject._REVIEWED_OWNER_READER_PAIR58_V2
     successor = subject._REVIEWED_OWNER_READER_PAIR58_V3
     previous_current = subject._REVIEWED_OWNER_READER_PAIR58_V4
-    current = subject._REVIEWED_OWNER_READER_PAIR58_V5
+    prior = subject._REVIEWED_OWNER_READER_PAIR58_V5
+    current = subject._REVIEWED_OWNER_READER_PAIR58_V6
     assert subject._owner_reader_measurement58(legacy) is None
     assert (
         subject._owner_reader_measurement58(revised)
@@ -53,14 +54,19 @@ def test_source58_owner_readers_require_a_complete_reviewed_pair():
         == subject._OWNER_READER_PAIR58_V4_MEASUREMENT
     )
     assert (
-        subject._owner_reader_measurement58(current)
+        subject._owner_reader_measurement58(prior)
         == subject._OWNER_READER_PAIR58_V5_MEASUREMENT
+    )
+    assert (
+        subject._owner_reader_measurement58(current)
+        == subject._OWNER_READER_PAIR58_V6_MEASUREMENT
     )
     for mismatched in (
         (legacy[0], revised[1]),
         (revised[0], legacy[1]),
         (legacy[0], successor[1]),
         (legacy[0], previous_current[1]),
+        (legacy[0], prior[1]),
         (legacy[0], current[1]),
         ("0" * 64, revised[1]),
     ):
@@ -71,7 +77,7 @@ def test_source58_owner_readers_require_a_complete_reviewed_pair():
 def test_revised_source58_reader_pair_requires_its_exact_reviewed_measurement(
     monkeypatch,
 ):
-    measurement_path, _ = subject._OWNER_READER_PAIR58_V5_MEASUREMENT
+    measurement_path, _ = subject._OWNER_READER_PAIR58_V6_MEASUREMENT
     original_read = subject.previous._read
     seen = []
 
@@ -94,6 +100,7 @@ def test_revised_source58_reader_pair_requires_its_exact_reviewed_measurement(
         subject._OWNER_READER_PAIR58_V3_MEASUREMENT,
         subject._OWNER_READER_PAIR58_V4_MEASUREMENT,
         subject._OWNER_READER_PAIR58_V5_MEASUREMENT,
+        subject._OWNER_READER_PAIR58_V6_MEASUREMENT,
     ),
 )
 def test_each_reader_measurement_rejects_changed_bytes(monkeypatch, measurement):
