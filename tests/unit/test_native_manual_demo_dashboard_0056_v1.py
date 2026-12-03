@@ -319,6 +319,9 @@ function assertBlocked() {
   get('token').value = 't'.repeat(31) + '1';
   get('token').events.input();
   await click('refresh', statusRoute, status);
+  await click('loadJournal', journalRoute, {...journal, unresolved_other: 1});
+  assertBlocked();
+  assert.ok(get('journalMessage').textContent.includes('槓桿設定'));
   await click('loadJournal', journalRoute, journal);
   get('instrument').value = config.symbols[0];
   get('strategy').value = config.strategies[0];

@@ -1,13 +1,17 @@
-"""Offline only: no Control owner, database lease or OKX I/O."""
+"""Offline only: no Control owner, live database or OKX I/O."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.demo_automation import DemoAutomationSafetyError
 from app.demo_automation import native_caller_v2 as caller
@@ -16,6 +20,8 @@ from app.demo_automation.native_requests_v2 import (
     NativeDemoConfigureLeverageRequestV1,
     NativeDemoConfigureLeverageResultV1,
 )
+from app.domain.source_primitives import canonical, sha
+from tests.unit.native_function_primitive_fixture_v1 import foreign_primitive_v1
 
 
 def request_fields():
@@ -214,3 +220,269 @@ async def test_forged_configuration_gate_and_legacy_leverage_reach_zero_http():
             )
         with pytest.raises(OkxPrivateApiError):
             await client.set_leverage(payload)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", (None, "shared_stop", "holder_exit"))
+async def test_configuration_root_holds_transaction_through_tls_bytes_and_cleanup(
+    failure,
+):
+    """Run exact Root primitives with foreign globals and a local transaction."""
+    from app.exchange.okx import (
+        native_demo_leverage_configuration_transport_v1 as native,
+    )
+    from app.exchange.okx import native_demo_write_v2 as write
+
+    engine = create_engine("sqlite:///:memory:")
+    session = AsyncSession()
+    session.sync_session.bind = engine
+    events, observed, responses, locks = [], {}, {}, []
+    binding, gate = object(), object()
+    journal = write._native_transport._ResponseDataJournalV2()
+    record = {
+        "binding": binding,
+        "state": {"root_phase": "ROOT_RETAINED"},
+        "phase": "retained",
+        "received": journal,
+        "gate": None,
+        "configuration_purpose": write._LEVERAGE_CONFIGURATION_KEY_V1,
+        "lock": RLock(),
+        "tls_ready": False,
+        "transport_taken": False,
+        "attempted": False,
+        "accepted": 0,
+        "raw_calls": 0,
+    }
+    request = {"instId": "BTC-USDT-SWAP", "lever": "5", "mgnMode": "isolated"}
+    raw = record["wire"] = canonical(request)
+    response_bytes = b'{"code":"0","data":[]}'
+    gates = {}
+
+    def factory():
+        return session
+
+    factory.kw = {"bind": SimpleNamespace(sync_engine=engine)}
+
+    class SSL:
+        def write(self, body):
+            assert body == raw
+            events.append("plaintext")
+            return len(body)
+
+    class Socket:
+        def write(self, body):
+            assert body == b"synthetic ciphertext"
+            events.append("ciphertext")
+
+    class Client:
+        async def _submit_native_demo_leverage_configuration_v1(
+            self, payload, *, native_write_gate
+        ):
+            assert payload == request and native_write_gate is gate
+            record["transport_taken"] = True
+            await tls_ready(gate)
+            assert ssl_write(gate, SSL(), raw) == len(raw)
+            raw_write(gate, Socket(), b"synthetic ciphertext")
+            journal.retain_headers(200, ((b"content-type", b"application/json"),))
+            journal.retain_body(response_bytes)
+            journal.retain_eof()
+            finish(gate, True)
+
+    ctx = SimpleNamespace(client=Client(), session_factory=factory)
+    view = native.contracts.NativeLeverageConfigurationTransportViewV1(
+        binding,
+        ctx,
+        "i",
+        "a",
+        raw,
+        sha(raw),
+        b"intent",
+        b"attempt",
+        b"",
+        b"",
+        b"",
+        object(),
+    )
+    record["view"] = view
+
+    def in_hold(actual):
+        assert actual is record
+        assert "holder_enter" in events and "holder_exit" not in events
+
+    async def hold(actual, actual_session, *, key):
+        assert actual is binding and actual_session is session
+        assert key is write._LEVERAGE_CONFIGURATION_KEY_V1
+        assert session.in_transaction()
+        events.append("holder_enter")
+        try:
+            yield
+        finally:
+            assert session.in_transaction()
+            events.append("holder_exit")
+        if failure == "holder_exit":
+            raise ValueError("private synthetic catalogue failure")
+
+    async def lock(actual, actual_session, *, key):
+        assert actual is binding and actual_session is session
+        assert key is write._LEVERAGE_CONFIGURATION_KEY_V1
+        in_hold(record)
+        events.append("initial_lock" if not locks else "tls_lock")
+        connection = session.sync_session.connection()
+        locked = native.contracts.NativeLeverageConfigurationLockViewV1(
+            binding,
+            ctx,
+            session,
+            session.sync_session.get_transaction(),
+            connection,
+            connection.get_transaction(),
+            (*range(9), len(locks)),
+            None,
+            "event",
+            b"scope",
+            view.intent_row_json,
+            view.attempt_row_json,
+            b"flat",
+        )
+        locks.append(locked)
+        return locked
+
+    def physical(actual, locked, *, key):
+        assert actual is binding and locked is locks[-1]
+        assert key is write._LEVERAGE_CONFIGURATION_KEY_V1
+        in_hold(record)
+        return view
+
+    def create_gate(state, actual_session, actual_view, context):
+        assert (state, actual_session, actual_view, context) == (
+            record["state"],
+            session,
+            view,
+            ctx,
+        )
+        in_hold(record)
+        gates[gate] = record
+        record["gate"] = gate
+        return gate
+
+    def retire_gate(actual):
+        assert actual is gate and gates.pop(gate) is record
+        assert record["unlocked"] is True
+        assert not session.in_transaction()
+        assert locks[0].connection.get_transaction() is None
+        assert events[-1] == "holder_exit"
+        events.append("gate_retired")
+
+    async def stop():
+        assert events[-1] == "gate_retired" and record["unlocked"] is True
+        assert record["state"]["root_phase"] == "UNKNOWN"
+        events.append("persistent_stop")
+
+    root = SimpleNamespace(
+        _LEVERAGE_CONFIGURATION_KEY_V1=write._LEVERAGE_CONFIGURATION_KEY_V1,
+        _create_gate_record_v1=create_gate,
+        _retire_gate=retire_gate,
+        _GATES=gates,
+        NativeDemoWriteError=write.NativeDemoWriteError,
+    )
+    helpers = {
+        "_hold_native_leverage_configuration_transport_v1": hold,
+        "_lock_native_leverage_configuration_v1": lock,
+        "_check_native_leverage_configuration_physical_v1": physical,
+        "_inhibit_native_leverage_configuration_v1": lambda actual, *, key: stop(),
+    }
+    hooks = {
+        "_root": lambda: root,
+        "_function": helpers.__getitem__,
+        "_context": lambda actual: actual,
+        "live_v1": lambda actual: (view, ctx, None),
+    }
+    require_lock = foreign_primitive_v1(native.require_lock_v1, hooks)
+    hooks["require_lock_v1"] = require_lock
+    hooks["_accept_lock_v1"] = foreign_primitive_v1(native._accept_lock_v1, hooks)
+    post_tls = foreign_primitive_v1(native.lock_after_tls_v1, hooks)
+
+    async def shared_stop(actual_session, *, action):
+        assert actual_session is session and action == "configure_leverage"
+        in_hold(record)
+        events.append("shared_stop")
+        if failure == "shared_stop":
+            raise DemoAutomationSafetyError("private synthetic shared stop")
+
+    def checked_gate(actual):
+        assert actual is gate and gates[gate] is record
+        require_lock(record)
+        return record
+
+    gate_hooks = {
+        "_checked_gate": checked_gate,
+        "_GATES": gates,
+        "_native_leverage_configuration": SimpleNamespace(lock_after_tls_v1=post_tls),
+        "_native_caller": SimpleNamespace(
+            _lock_shared_native_write_control_v2=shared_stop
+        ),
+        "ssl": SimpleNamespace(SSLObject=SSL),
+    }
+    tls_ready, ssl_write, raw_write, finish = (
+        foreign_primitive_v1(getattr(write._PhysicalWriteGateV2, name), gate_hooks)
+        for name in (
+            "tls_ready_after_locked_readback",
+            "ssl_write",
+            "raw_write",
+            "finish",
+        )
+    )
+    unknown = foreign_primitive_v1(native._unknown_v1, hooks)
+    hooks["_unknown_v1"] = unknown
+    mint = foreign_primitive_v1(
+        native._mint_response_v1,
+        {**hooks, "_OBSERVED": observed, "_RESPONSES": responses},
+    )
+    driver = foreign_primitive_v1(
+        native._submit_v1,
+        {
+            **hooks,
+            "_mint_response_v1": mint,
+            "_inhibit_v1": foreign_primitive_v1(native._inhibit_v1, hooks),
+            "charge_v1": lambda actual: None,
+        },
+    )
+
+    try:
+        deadline = asyncio.get_running_loop().time() + 5
+        if failure is None:
+            assert await driver(record, deadline) is record["observed"]
+        else:
+            with pytest.raises(
+                write.NativeDemoWriteError,
+                match="^native_leverage_configuration_send_or_readback_unknown$",
+            ):
+                await driver(record, deadline)
+        wrote = failure != "shared_stop"
+        assert events == [
+            "holder_enter",
+            "initial_lock",
+            "tls_lock",
+            "shared_stop",
+            *(("plaintext", "ciphertext") if wrote else ()),
+            "holder_exit",
+            "gate_retired",
+            *(("persistent_stop",) if failure is not None else ()),
+        ]
+        assert len(locks) == 2 and not gates
+        assert record["accepted"] == (len(raw) if wrote else 0)
+        assert record["raw_calls"] == int(wrote)
+        assert record["state"]["root_phase"] == (
+            "SPENT" if failure is None else "UNKNOWN"
+        )
+        assert journal.body_raw == (response_bytes if wrote else b"")
+        assert journal.body_complete is wrote
+        result = record["observed"]
+        assert (result.exchange_code, result.response_sha256) == (
+            ("0", sha(response_bytes)) if wrote else (None, None)
+        )
+        assert result.execution_authority is result.order_retry_authority is False
+        with pytest.raises(ValueError):
+            native.guard._function_pin(driver, {})
+    finally:
+        session.sync_session.close()
+        engine.dispose()

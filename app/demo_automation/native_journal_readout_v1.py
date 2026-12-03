@@ -36,7 +36,10 @@ SELECT pg_catalog.clock_timestamp() AS observed_at,
        (SELECT count(*) FROM native_rows) AS total_native,
        (SELECT count(*) FROM native_rows WHERE local_state<>'reconciled_flat') AS unresolved_native,
        (SELECT count(*) FROM scoped WHERE local_state<>'reconciled_flat'
-          AND contract_version IS DISTINCT FROM 'ctcc-reservation-request-native-v4') AS unresolved_other,
+          AND contract_version IS DISTINCT FROM 'ctcc-reservation-request-native-v4')
+       + (SELECT count(*) FROM public.qualification_leverage_configuration_intents_v1
+            WHERE environment='demo' AND account_id=:uid
+              AND phase IN ('prepared','attempted','verified','unknown')) AS unresolved_other,
        COALESCE((SELECT jsonb_agg(to_jsonb(page) ORDER BY (local_state='reconciled_flat'),created_at DESC,reservation_id) FROM page),'[]'::jsonb) AS entries
 """)
 

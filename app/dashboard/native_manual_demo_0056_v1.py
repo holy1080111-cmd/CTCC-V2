@@ -154,7 +154,7 @@ _SCRIPT = r"""
     }
     el('journalSelection').replaceChildren(...options);
     journalPending = value.unresolved_native + value.unresolved_other;
-    el('journalMessage').textContent = '本機待對帳 ' + journalPending + ' 筆。' + (value.unresolved_other ? '另含舊流程待處理紀錄，請保留停止並核對本機紀錄。' : '') + (value.truncated ? '目前顯示最新 ' + value.limit + ' 筆，待處理紀錄優先。' : '') + ' 保護與交易所持倉須另按對帳確認。';
+    el('journalMessage').textContent = '本機待對帳 ' + journalPending + ' 筆。' + (value.unresolved_other ? '另含其他本機待處理紀錄，可能是舊流程或槓桿設定。請保留停止。' : '') + (value.truncated ? '目前顯示最新 ' + value.limit + ' 筆，待處理紀錄優先。' : '') + ' 保護與交易所持倉須另按對帳確認。';
     update();
   }
   function baseOrder() {

@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from app.demo_automation import DemoAutomationSafetyError
 from app.demo_automation import native_journal_readout_v1 as journal
 from app.demo_automation.native_journal_models_v1 import NativeJournalReadoutV1
+from app.domain.native_leverage_configuration_schema_v55 import ACTIVE_PHASES
 
 NOW = datetime(2026, 11, 20, tzinfo=UTC)
 
@@ -47,6 +48,16 @@ def test_observed_local_empty_is_data_and_never_exchange_flatness():
         is False
     )
     assert "730058" not in value.model_dump_json()
+
+
+def test_journal_summary_counts_all_active_leverage_configurations_for_the_exact_uid():
+    expected = ",".join(f"'{phase}'" for phase in ACTIVE_PHASES)
+    statement = " ".join(str(journal._QUERY).split())
+    assert (
+        "FROM public.qualification_leverage_configuration_intents_v1 "
+        "WHERE environment='demo' AND account_id=:uid "
+        f"AND phase IN ({expected})) AS unresolved_other"
+    ) in statement
 
 
 def test_other_unresolved_journal_work_is_not_hidden_by_native_only_listing():
