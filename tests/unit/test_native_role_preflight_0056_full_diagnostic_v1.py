@@ -149,12 +149,25 @@ def test_multirole_wire_rejects_legacy_schema_and_duplicate_role():
         multirole.verify_0056_pair(raw, writer, **kwargs)
 
 
-def test_multirole_pairs_actual_roles_without_projecting_rows(monkeypatch):
+@pytest.mark.parametrize("head", ["0056", "0063"])
+def test_multirole_pairs_actual_roles_without_projecting_rows(monkeypatch, head):
+    from app.domain import native_database_profile_v1 as profiles
+
+    profile = profiles.from_head(head)
+
     def graph(role, *, raw):
         data = dict.fromkeys(old.CATALOG_KEYS)
         history = _catalog(reader=raw)
-        history["head"] = "0056"
-        data.update(schema=inherited.SCHEMA, role=role, controlled_history55=history)
+        history["head"] = head
+        data.update(
+            schema=profiles.schema(profile, inherited.SCHEMA),
+            role=role,
+            controlled_history55=history,
+        )
+        if profile is profiles.DB0063:
+            data.update(
+                g12_0057={}, native_protective58={}, native_stopped_legacy63=[{}]
+            )
         shared = dict.fromkeys(old.BASE_KEYS)
         shared.update(owner=101, actor=role["oid"], table_ok=True, bad_table_acl=raw)
         data["lineage_base"] = shared
@@ -166,6 +179,7 @@ def test_multirole_pairs_actual_roles_without_projecting_rows(monkeypatch):
                 role,
                 schema=f"ctcc.collector_current{version}_catalog.v1",
                 read_only="off" if raw else "on",
+                head=head,
             )
             context["parent_facts"] = [
                 {
@@ -196,17 +210,27 @@ def test_multirole_pairs_actual_roles_without_projecting_rows(monkeypatch):
         "approved_raw_role_oid": 301,
         "approved_writer_role_oid": 201,
         "parent_owner_oid": 101,
+        **profiles.arguments(profile),
     }
 
-    def writer_definitions(value):
+    def writer_definitions(value, **profile_args):
         assert value is writer
+        assert profile_args == profiles.arguments(profile)
         return {"native_definitions_sha256": "1" * 64}
 
     monkeypatch.setattr(inherited, "observe_writer_0056", writer_definitions)
     result = multirole.verify_0056_pair(raw, writer, **kwargs)
     assert result["actual_separate_roles_observed"] is True
-    assert result["database_head"] == "0056"
+    assert result["database_head"] == head
     assert result["native_baseline_admission"] is result["execution_authority"] is False
+    if profile is profiles.DB0063:
+        exact = raw.pop("native_stopped_legacy63")
+        with pytest.raises(old_pair.Current0055MultiRoleError):
+            multirole.verify_0056_pair(raw, writer, **kwargs)
+        raw["native_stopped_legacy63"] = [{"altered": True}]
+        with pytest.raises(old_pair.Current0055MultiRoleError):
+            multirole.verify_0056_pair(raw, writer, **kwargs)
+        raw["native_stopped_legacy63"] = exact
     raw["issued"]["server"]["current_user"] = "synthetic_writer"
     with pytest.raises(old.Current0055CatalogError):
         multirole.verify_0056_pair(raw, writer, **kwargs)

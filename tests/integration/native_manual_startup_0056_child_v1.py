@@ -525,6 +525,8 @@ async def _check_post_recovery_stopped(
     factory = configured.AsyncSessionFactory
     before = await original.inspect_existing_control(factory)
     _need(before == original.ExistingControl(before.revision, False, True, True, True))
+    if database_head == "0063":
+        _STAGE[0] = "stopped63_role_witness"
     roles = await witness.observe_restricted_native_roles_0056_witness_v1(
         selected, source=_SOURCE, profile=profile
     )
@@ -532,6 +534,8 @@ async def _check_post_recovery_stopped(
         roles.observation.database_head == database_head
         and roles.startup_admission is roles.execution_authority is False
     )
+    if database_head == "0063":
+        _STAGE[0] = "stopped63_account_stop"
     stopped = await account_stop._observe_stop(selected, roles, scope, profile=profile)
     attempted = []
 

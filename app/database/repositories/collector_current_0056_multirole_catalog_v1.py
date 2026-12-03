@@ -52,6 +52,7 @@ def verify_0056_pair(
                 )
                 else set()
             )
+            | ({"native_stopped_legacy63"} if profile is profiles.DB0063 else set())
             or value["schema"] != profiles.schema(profile, actual56.SCHEMA)
         ):
             current55._deny()
@@ -92,6 +93,10 @@ def verify_0056_pair(
             profiles.DB0063,
         )
         and raw["native_protective58"] != writer["native_protective58"]
+    ):
+        current55._deny()
+    if profile is profiles.DB0063 and (
+        raw["native_stopped_legacy63"] != writer["native_stopped_legacy63"]
     ):
         current55._deny()
     for component, parents, schema_name in (
