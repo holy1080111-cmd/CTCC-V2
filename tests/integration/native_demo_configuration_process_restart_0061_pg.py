@@ -1,0 +1,392 @@
+"""Opt-in, disposable PostgreSQL and application-process restart acceptance."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.core import native_account_restart_recovery_0056_v1 as restart
+from app.core.native_role_witness_0056_v1 import (
+    observe_restricted_native_roles_0056_witness_v1,
+)
+from app.database.repositories.demo_automation import DemoAutomationRepository
+from app.demo_automation.native_server_selectors_v2 import (
+    ConfiguredNativeDemoFactoriesV2,
+)
+from app.domain import native_database_profile_v1 as profiles
+from app.domain.source_primitives import canonical, decode, sha
+from app.trade_qualification import native_leverage_configuration_v1 as actor
+from app.trade_qualification.reservations import LedgerScope
+from scripts import manifest
+from scripts import native_owner_upgrade_0061_v1 as owner61
+from tests.integration import test_native_demo_profile_0058_pg as demo
+from tests.integration.native_current58_reporting_child_v1 import restrict_socket_routes
+from tests.integration.native_db0058_graceful_restart_v1 import (
+    _RESTART_REPLY,
+    _RESTART_REQUEST,
+    _RESTART_SOCKET_ENV,
+)
+from tests.integration.native_db0058_graceful_restart_v1 import (
+    _graceful_restart_socket as _graceful_restart_socket,  # noqa: PLC0414
+)
+from tests.integration.test_native_demo_profile_0058_pg import (
+    _actual58_demo_lab as _actual58_demo_lab,  # noqa: PLC0414
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+_WORKER = """
+import sys
+sys.path.insert(0, '/run/subject')
+from tests.integration.native_demo_configuration_process_restart_0061_pg import _main
+raise SystemExit(_main())
+"""
+_STAGE = "configuration_manifest"
+_DB_TEST_ENV = (
+    "CTCC_DEVVAL_CUSTODY_TEST_DATABASE_URL",
+    "CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_FILE",
+    "CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_SHA256",
+)
+
+
+@asynccontextmanager
+async def _worker_database(database):
+    assert re.fullmatch(r"ctcc_demo58_[a-f0-9]{12}", database)
+    url, tls = demo._isolated_tls_database_config()
+    assert url.host is not None
+    port = url.port or 5432
+    endpoints = socket.getaddrinfo(url.host, port, type=socket.SOCK_STREAM)
+    assert endpoints and {row[4][0] for row in endpoints} == {"127.0.0.1"}
+    denied_socket = restrict_socket_routes(url.host, port)
+    config = {
+        "poolclass": NullPool,
+        "connect_args": {"ssl": tls},
+        "hide_parameters": True,
+    }
+    owner = create_async_engine(url.set(database=database), **config)
+    nonce = database.removeprefix("ctcc_demo58_")
+    engines = tuple(
+        create_async_engine(
+            url.set(database=database, username=f"ctcc_demo58_{role}_{nonce}"), **config
+        )
+        for role in ("w", "c", "f")
+    )
+    factories = tuple(
+        async_sessionmaker(engine, autoflush=False, expire_on_commit=False)
+        for engine in engines
+    )
+    try:
+        yield owner, ConfiguredNativeDemoFactoriesV2(*factories, *engines[1:])
+    finally:
+        for engine in (*engines, owner):
+            await engine.dispose()
+        assert denied_socket == [False]
+
+
+async def _prepare(owner, selected):
+    global _STAGE
+    _STAGE = "configuration_role_preflight"
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0058
+    )
+    _STAGE = "configuration_prepare"
+    with pytest.MonkeyPatch.context() as fixture:
+        lineage, _ = await demo._flat_configuration_lineage(fixture, owner, selected)
+        context, raw, _ = await demo._flat_configuration_context(
+            selected, roles, lineage, target=5
+        )
+        prepared = await demo._prepare_cold_configuration(fixture, context, raw)
+        scope = context.source_view.control_state.scope
+    assert prepared.attempt_row_json is prepared.result_row_json is None
+
+    _STAGE = "configuration_restart_stop"
+    async with selected.writer_factory() as session, session.begin():
+        changed, stopped, event = await restart._stop_locked(
+            session, selected, roles, scope, profile=profiles.DB0058
+        )
+        assert changed and stopped.emergency_stop and stopped.arm_request_id is None
+    observed = await restart._observe_stop(
+        selected, roles, scope, profile=profiles.DB0058
+    )
+    assert observed.state == stopped and observed.event_sha256 == event
+    assert (
+        await DemoAutomationRepository(selected.writer_factory).latch_emergency_stop(
+            "isolated_configuration_process_exit"
+        )
+        == 2
+    )
+    return {
+        "prepared_sha256": sha(prepared.intent_row_json),
+        "intent_id": sha(raw),
+        "uid": scope.account_id,
+        "control_event_sha256": event,
+        "lease_until": stopped.lease_until.isoformat(),
+        "original_expires_at": context.source_view.original_expires_at.isoformat(),
+    }
+
+
+async def _recover(selected, uid, intent_id):
+    global _STAGE
+    _STAGE = "configuration_cold_role_preflight"
+    assert not actor._STATES and not actor._OWNERS and not actor._NO_CHANGE
+    scope = LedgerScope(environment="demo", account_id=uid, settlement_currency="USDT")
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0061
+    )
+    _STAGE = "configuration_cold_reconcile"
+    result = await demo.cold.reconcile_expired_prepared_leverage_configuration_0061_v1(
+        selected, roles, scope, intent_id
+    )
+    _STAGE = "configuration_cold_readback"
+    observed = await demo.cold.observe_expired_prepared_leverage_configuration_0061_v1(
+        selected, roles, scope, intent_id
+    )
+    assert observed.result_id == result.result_id
+    assert result.execution_authority is result.order_retry_authority is False
+    with pytest.raises(demo.cold.NativeLeverageColdConfigurationRefused):
+        await demo.cold.reconcile_expired_prepared_leverage_configuration_0061_v1(
+            selected, roles, scope, intent_id
+        )
+    return {
+        "intent_id": result.intent_id,
+        "result_id": result.result_id,
+        "classification": result.classification,
+        "ledger_revision": result.ledger_revision,
+        "control_event_sha256": result.control_event_sha256,
+    }
+
+
+async def _run_worker(request):
+    global _STAGE
+    assert ROOT == Path("/run/subject")
+    expected = request["manifest_sha256"]
+    manifest_path = ROOT / "MANIFEST.sha256"
+    assert sha(manifest_path.read_bytes()) == expected
+    assert manifest.read_manifest(manifest_path) == manifest.build_manifest(ROOT)
+    _STAGE = "configuration_fixture_route"
+    async with _worker_database(request["database"]) as (owner, selected):
+        if request["phase"] == "prepare":
+            assert set(request) == {"database", "manifest_sha256", "phase"}
+            result = await _prepare(owner, selected)
+        else:
+            assert request["phase"] == "recover"
+            assert set(request) == {
+                "database",
+                "manifest_sha256",
+                "phase",
+                "uid",
+                "intent_id",
+            }
+            result = await _recover(selected, request["uid"], request["intent_id"])
+    return {
+        **result,
+        "pid": os.getpid(),
+        "phase": request["phase"],
+        "manifest_sha256": expected,
+        "execution_authority": False,
+        "venue_requests": 0,
+    }
+
+
+def _main():
+    request = json.loads(sys.stdin.buffer.read(4096))
+    try:
+        result = asyncio.run(_run_worker(request))
+    except Exception as exc:  # noqa: BLE001 -- emit only the closed failure phase and type.
+        print(
+            canonical(
+                {"failed_stage": _STAGE, "failure_type": type(exc).__name__}
+            ).decode("ascii")
+        )
+        return 1
+    print(canonical(result).decode("ascii"))
+    return 0
+
+
+async def _child(owner, phase, **inputs):
+    request = {
+        "database": owner.url.database,
+        "manifest_sha256": sha((ROOT / "MANIFEST.sha256").read_bytes()),
+        "phase": phase,
+        **inputs,
+    }
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        _WORKER,
+        cwd=str(ROOT),
+        env={
+            **{name: os.environ[name] for name in _DB_TEST_ENV},
+            "PATH": os.defpath,
+            "LC_ALL": "C.UTF-8",
+            "TZ": "UTC",
+        },
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(75):
+            out, err = await process.communicate(canonical(request))
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert not err and 0 < len(out) <= 4096
+    reply = decode(out.strip())
+    assert process.returncode == 0, reply
+    assert reply["pid"] == process.pid != os.getpid()
+    assert reply["phase"] == phase
+    assert reply["manifest_sha256"] == request["manifest_sha256"]
+    assert reply["execution_authority"] is False and reply["venue_requests"] == 0
+    return reply
+
+
+async def _snapshot(owner):
+    async with owner.begin() as connection:
+        await connection.execute(
+            text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        )
+        await connection.execute(text("SET LOCAL TIME ZONE 'UTC'"))
+        process = tuple(
+            (
+                await connection.execute(
+                    text("""
+            SELECT pg_catalog.pg_postmaster_start_time(), pg_catalog.pg_backend_pid(),
+                   (pg_catalog.pg_control_system()).system_identifier::text,
+                   pg_catalog.current_setting('data_directory'), d.oid::bigint,
+                   d.datdba::bigint,
+                   (SELECT version_num FROM public.alembic_version), s.ssl
+              FROM pg_catalog.pg_database d
+              JOIN pg_catalog.pg_stat_ssl s ON s.pid=pg_catalog.pg_backend_pid()
+             WHERE d.datname=current_database()
+        """)
+                )
+            ).one()
+        )
+        assert process[3] == "/run/data" and process[6:] == ("0058", True)
+        driver = (await connection.get_raw_connection()).driver_connection
+        tls = driver._transport.get_extra_info("ssl_object")
+        assert isinstance(tls, ssl.SSLObject)
+        assert (
+            tls.context.check_hostname and tls.context.verify_mode == ssl.CERT_REQUIRED
+        )
+        assert tls.server_hostname == owner.url.host
+        peer = tls.getpeercert(binary_form=True)
+        assert peer
+        intent, result = await demo._cold_configuration_storage(connection)
+        assert result is None and intent["phase"] == "prepared"
+        control, event, history = (
+            await connection.execute(
+                text("""
+            SELECT to_jsonb(c)::text, j.event_sha256,
+                   ARRAY(SELECT to_jsonb(prior)::text FROM public.demo_control_journal prior
+                          WHERE prior.environment=c.environment AND prior.account_id=c.account_id
+                          ORDER BY prior.control_revision)
+              FROM public.demo_account_controls c JOIN public.demo_control_journal j
+                USING (environment, account_id, control_revision)
+             WHERE c.emergency_stop AND c.arm_request_id IS NULL AND c.arm_expires_at IS NULL
+        """)
+            )
+        ).one()
+        shared = await connection.scalar(
+            text("""
+            SELECT to_jsonb(s)::text FROM public.demo_automation_state s WHERE id=1
+             AND emergency_stop AND locked AND restart_latch_required AND NOT armed
+        """)
+        )
+        assert shared is not None
+        ledger = await connection.scalar(
+            text("""
+            SELECT to_jsonb(s)::text FROM public.qualification_account_scopes s
+             WHERE environment='demo' AND settlement_currency='USDT'
+               AND account_id=:uid
+        """),
+            {"uid": intent["account_id"]},
+        )
+        assert ledger is not None and len(history) >= 2
+        return process, sha(peer), intent, control, event, history, shared, ledger
+
+
+async def _restart_database(endpoint):
+    async with asyncio.timeout(45):
+        reader, pipe = await asyncio.open_unix_connection(
+            endpoint, limit=len(_RESTART_REPLY)
+        )
+        try:
+            pipe.write(_RESTART_REQUEST)
+            await pipe.drain()
+            pipe.write_eof()
+            assert await reader.readexactly(len(_RESTART_REPLY)) == _RESTART_REPLY
+            assert await reader.read(1) == b""
+        finally:
+            pipe.close()
+            await pipe.wait_closed()
+
+
+@pytest.mark.skipif(
+    _RESTART_SOCKET_ENV not in os.environ,
+    reason="requires the isolated single-request PostgreSQL restart supervisor",
+)
+async def test_actual0058_configuration_recovers_across_process_and_postgres_restart(
+    _actual58_demo_lab,
+    _graceful_restart_socket,
+):
+    owner, _, names = _actual58_demo_lab
+    prepared = await _child(owner, "prepare")
+    before = await _snapshot(owner)
+    saved = before[2]
+    assert sha(canonical(saved)) == prepared["prepared_sha256"]
+    assert saved["intent_id"] == prepared["intent_id"]
+    assert before[4] == prepared["control_event_sha256"]
+
+    await _restart_database(_graceful_restart_socket)
+    after = await _snapshot(owner)
+    reopened = await _snapshot(owner)
+    assert after[0][0] == reopened[0][0] > before[0][0]
+    assert len({before[0][1], after[0][1], reopened[0][1]}) == 3
+    assert before[0][2:] == after[0][2:] == reopened[0][2:]
+    assert before[1:] == after[1:] == reopened[1:]
+
+    await demo._cold_configuration_database_expiry(
+        owner,
+        max(
+            datetime.fromisoformat(prepared[key])
+            for key in (
+                "lease_until",
+                "original_expires_at",
+            )
+        ),
+    )
+    _, _, retained = await demo._upgrade_retained_cold_configuration(
+        owner, names, owner61
+    )
+    assert retained == saved
+    recovered = await _child(
+        owner, "recover", uid=prepared["uid"], intent_id=prepared["intent_id"]
+    )
+    assert recovered["pid"] != prepared["pid"]
+    assert recovered["classification"] == "not_sent"
+    assert recovered["ledger_revision"] == 2
+    assert recovered["control_event_sha256"] == prepared["control_event_sha256"]
+    async with owner.begin() as connection:
+        intent, result = await demo._cold_configuration_storage(connection)
+        assert intent == {**saved, "phase": "not_sent", "latest_result_sequence": 1}
+        assert result is not None and result["attempt_id"] is None
+        assert result["result_id"] == recovered["result_id"]
+        assert result["db_transaction_id"] != saved["db_transaction_id"]
