@@ -166,6 +166,10 @@ def test_image_includes_core_blueprint_acceptance_inputs_explicitly() -> None:
         in copy_lines
     )
     assert "COPY config ./config" in copy_lines
+    assert (
+        "COPY migrations_configuration_successor ./migrations_configuration_successor"
+        in copy_lines
+    )
     # Keep build inputs allowlisted: no real configuration or workspace copy.
     assert "COPY . ." not in copy_lines
     assert "COPY .env " not in dockerfile
