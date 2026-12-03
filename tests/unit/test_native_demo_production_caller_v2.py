@@ -6,6 +6,8 @@ setting, registry, DB, read session, source checker or submit API is replaced.
 """
 
 import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -379,3 +381,118 @@ async def test_invalid_confirmation_rejects_before_first_auth_or_source_await(
             object(), request, operator_token="inert"
         )
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["none", "release_unknown", "readback_changed", "dispose_failed"]
+)
+async def test_preledger_completion_releases_lease_and_keeps_failed_safety_handle(
+    fault,
+):
+    from app.database.repositories.demo_control import ControlObservation
+    from app.trade_qualification import demo_control as control
+    from app.trade_qualification import native_demo_control_owner_v2 as facade
+
+    now = datetime(2026, 12, 3, tzinfo=UTC)
+    acquired = control.acquire(
+        None,
+        scope=control.ControlScope("demo", "730001"),
+        owner_sha256="a" * 64,
+        pins=control.ControlPins("1" * 64, "2" * 64, "3" * 64),
+        now=now,
+    )
+    armed = control.advance(
+        acquired,
+        owner_sha256=acquired.owner_sha256,
+        owner_epoch=acquired.owner_epoch,
+        expected_revision=acquired.revision,
+        action="arm_requested",
+        command_id="b" * 64,
+        now=now + timedelta(seconds=1),
+        arm_expires_at=now + timedelta(seconds=10),
+    )
+    before = ControlObservation(armed, "b" * 64, armed.updated_at)
+    released = control.advance(
+        armed,
+        owner_sha256=armed.owner_sha256,
+        owner_epoch=armed.owner_epoch,
+        expected_revision=armed.revision,
+        action="release" if fault != "readback_changed" else "disarm",
+        command_id="c" * 64,
+        now=now + timedelta(seconds=2),
+    )
+    after = ControlObservation(released, "c" * 64, released.updated_at)
+    handles = {}
+    events = []
+    service, selection, factories = object(), object(), object()
+
+    async def release(actual_owner):
+        events.append("release")
+        if fault == "release_unknown":
+            raise RuntimeError("synthetic commit uncertainty")
+        actual_owner._observation = after
+        return after
+
+    async def dispose(actual_selection, actual_factories):
+        assert (actual_selection, actual_factories) == (selection, factories)
+        assert "release" == events[-1]
+        events.append("dispose")
+        if fault == "dispose_failed":
+            raise RuntimeError("synthetic dispose failure")
+
+    def context(state, *, released=False):
+        if released:
+            assert state["owner"]._observation is after
+        return state["owner"]
+
+    primitive = foreign_primitive_v1(
+        facade._settle_retired_preledger_disarm_v1,
+        {
+            "_HANDLES": handles,
+            "_OWNERS": {},
+            "_ACTIVE": {},
+            "_UNKNOWN": {},
+            "_REQUIRE_KERNEL": lambda: None,
+            "_require_context": context,
+            "_remaining_control": lambda _state: 5,
+            "_OPERATIONS": {"release": release},
+            "production": SimpleNamespace(
+                _ready=lambda *_: None,
+                _dispose_selection=dispose,
+            ),
+        },
+    )
+    # One more rejected attempt than the production retained-capacity limit.
+    for _ in range(caller._MAX_HELD + 1 if fault == "none" else 1):
+        cap = object.__new__(facade.OwnedDemoControlSessionV2)
+        owner = SimpleNamespace(_observation=before, _arm_intent=False)
+        state = {
+            "phase": "RETIRED_SOURCE",
+            "public_owner": cap,
+            "identity_selection": selection,
+            "db0056_factories": factories,
+            "owner": owner,
+            "observation": before,
+        }
+        handles[cap] = state
+        invocation = {
+            "service": service,
+            "controller": cap,
+            "selection": selection,
+            "factories": factories,
+            "submitted_or_unknown": False,
+        }
+        if fault == "none":
+            await primitive(cap, invocation)
+            assert not handles
+        else:
+            with pytest.raises((RuntimeError, facade.NativeDemoControlError)):
+                await primitive(cap, invocation)
+            assert handles == {cap: state}
+    if fault == "none":
+        assert events == ["release", "dispose"] * (caller._MAX_HELD + 1)
+        assert released.lease_until == released.updated_at
+        assert released.arm_request_id is released.arm_expires_at is None
+    elif fault != "dispose_failed":
+        assert events == ["release"]

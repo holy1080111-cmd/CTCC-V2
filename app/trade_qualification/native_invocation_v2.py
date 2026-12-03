@@ -285,8 +285,16 @@ def complete_owned_native_current55_v2(
 
 async def _run_current55(state):
     try:
-        state["local_owner"] = await state["pending"]
+        outcome = await state["pending"]
         state["pending"] = None
+        if type(outcome) is original55.NativeOriginalLocalNoTradeV2:
+            if outcome.issued_owner is not state["issued_owner"]:
+                raise ValueError("native_current55_no_trade_owner_changed")
+            # The original source finalized the borrowed account and public
+            # route before returning this decision. There is no owner to move.
+            state["issued_owner"] = None
+            return outcome
+        state["local_owner"] = outcome
         state["pending"] = complete_owned_native_invocation_v2(
             state["local_owner"],
             state["issued_owner"],

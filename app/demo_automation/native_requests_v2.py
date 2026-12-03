@@ -84,6 +84,22 @@ class NativeDemoProtectedEntryResultV1(BaseModel):
     order_retry_authority: Literal[False] = False
 
 
+class NativeDemoNoTradeResultV1(BaseModel):
+    """Genuine pre-ledger gate rejection after durable Control disarm."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    invocation_id: str = Field(pattern=r"^[a-f0-9]{32}$", min_length=32, max_length=32)
+    action: Literal["arm_execute", "entry_hold"]
+    status: Literal["qualification_no_trade"] = "qualification_no_trade"
+    classification: Literal["original_gates_rejected"] = "original_gates_rejected"
+    decision: Literal["WAIT", "CANCEL", "NO_TRADE"]
+    disarm_confirmed: Literal[True] = True
+    risk_hold_retained: Literal[False] = False
+    execution_complete: Literal[False] = False
+    execution_authority: Literal[False] = False
+    order_retry_authority: Literal[False] = False
+
+
 class NativeDemoConfigureLeverageResultV1(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     invocation_id: str

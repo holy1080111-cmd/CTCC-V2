@@ -16,6 +16,7 @@ from app.demo_automation.native_requests_v2 import (
     NativeDemoConfigureLeverageResultV1,
     NativeDemoCounterInitializationRequestV2,
     NativeDemoFilledCompleteResultV3,
+    NativeDemoNoTradeResultV1,
     NativeDemoProtectedEntryRequestV1,
     NativeDemoProtectedEntryResultV1,
     NativeDemoRecoveryRequestV1,
@@ -202,11 +203,30 @@ async def _perform_native_request(request, operator_token):
         ) from None
 
 
+def _check_no_trade_route(result, *, action: str):
+    # Only the genuine caller's typed pre-ledger result may use this surface.
+    # A response from the other manual action cannot be reclassified here.
+    status_value = (
+        result.get("status")
+        if type(result) is dict
+        else getattr(result, "status", None)
+    )
+    if status_value == "qualification_no_trade" and (
+        type(result) is not NativeDemoNoTradeResultV1 or result.action != action
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="native_demo_action_failed_or_unknown",
+        ) from None
+    return result
+
+
 @router.post(
     "/native/arm-execute",
     response_model=NativeDemoActionResultV2
     | NativeDemoFilledCompleteResultV3
-    | NativeDemoZeroCompleteResultV3,
+    | NativeDemoZeroCompleteResultV3
+    | NativeDemoNoTradeResultV1,
 )
 async def native_arm_execute(
     request: NativeDemoArmExecuteRequestV2,
@@ -216,20 +236,31 @@ async def native_arm_execute(
     NativeDemoActionResultV2
     | NativeDemoFilledCompleteResultV3
     | NativeDemoZeroCompleteResultV3
+    | NativeDemoNoTradeResultV1
 ):
-    return await _perform_native_request(request, operator_token)
+    return _check_no_trade_route(
+        await _perform_native_request(request, operator_token), action="arm_execute"
+    )
 
 
 @router.post(
     "/native/entry-hold",
-    response_model=NativeDemoProtectedEntryResultV1 | NativeDemoZeroCompleteResultV3,
+    response_model=NativeDemoProtectedEntryResultV1
+    | NativeDemoZeroCompleteResultV3
+    | NativeDemoNoTradeResultV1,
 )
 async def native_entry_hold(
     request: NativeDemoProtectedEntryRequestV1,
     operator_token: str | None = Header(default=None, alias="X-CTCC-Token"),
     _: None = Depends(require_ctcc_token),
-) -> NativeDemoProtectedEntryResultV1 | NativeDemoZeroCompleteResultV3:
-    return await _perform_native_request(request, operator_token)
+) -> (
+    NativeDemoProtectedEntryResultV1
+    | NativeDemoZeroCompleteResultV3
+    | NativeDemoNoTradeResultV1
+):
+    return _check_no_trade_route(
+        await _perform_native_request(request, operator_token), action="entry_hold"
+    )
 
 
 @router.post(

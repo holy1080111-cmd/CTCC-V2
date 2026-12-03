@@ -840,6 +840,80 @@ async def _await_tightening(state, operation, *, stop):
         _raise_fixed(error, "native_demo_control_source_or_safety_failure")
 
 
+async def _settle_retired_preledger_disarm_v1(cap, invocation):
+    """Confirm disarm and release only this invocation's retired source."""
+    _REQUIRE_KERNEL()
+    state = _HANDLES.get(cap) if type(cap) is OwnedDemoControlSessionV2 else None
+    if (
+        state is None
+        or state["phase"] != "RETIRED_SOURCE"
+        or state["public_owner"] is not cap
+        or cap in _OWNERS
+        or id(state) in _ACTIVE
+        or id(state) in _UNKNOWN
+        or invocation["controller"] is not cap
+        or invocation["selection"] is not state["identity_selection"]
+        or invocation["factories"] is not state["db0056_factories"]
+        or invocation["submitted_or_unknown"] is not False
+        or "intent" in invocation
+    ):
+        _deny("native_demo_preledger_retirement_unavailable")
+    service = invocation["service"]
+    production._ready(service, invocation)
+    owner = _require_context(state)
+    before = state["observation"]
+    if (
+        type(before) is not historical_repository.ControlObservation
+        or before.state.arm_request_id is None
+        or owner._observation is not before
+        or owner._arm_intent is not False
+    ):
+        _deny("native_demo_preledger_retirement_owner_changed")
+
+    # Release atomically clears the durable Arm and expires this exact lease.
+    # A standalone disarm would leave an active lease that blocks the next run.
+    async with asyncio.timeout(min(5, _remaining_control(state))):
+        confirmed = await _OPERATIONS["release"](owner)
+    production._ready(service, invocation)
+    _require_context(state, released=True)
+    if (
+        type(confirmed) is not historical_repository.ControlObservation
+        or confirmed.state.scope != before.state.scope
+        or confirmed.state.owner_sha256 != before.state.owner_sha256
+        or confirmed.state.owner_epoch != before.state.owner_epoch
+        or confirmed.state.pins != before.state.pins
+        or confirmed.state.revision != before.state.revision + 1
+        or confirmed.state.emergency_stop is not before.state.emergency_stop
+        or confirmed.state.lease_until != confirmed.state.updated_at
+        or confirmed.event_sha256 == before.event_sha256
+        or confirmed.observed_at < before.observed_at
+        or confirmed.state.arm_request_id is not None
+        or confirmed.state.arm_expires_at is not None
+        or owner._observation is not confirmed
+    ):
+        _deny("native_demo_preledger_disarm_readback_changed")
+    state["observation"] = confirmed
+    state["phase"] = "PRELEDGER_CONTROL_RELEASED"
+
+    # Keep the original safety handle until the independent factories close.
+    # A failed dispose must leave the caller able to latch Stop.
+    await production._dispose_selection(
+        invocation["selection"], invocation["factories"]
+    )
+    production._ready(service, invocation)
+    if (
+        _HANDLES.get(cap) is not state
+        or state["phase"] != "PRELEDGER_CONTROL_RELEASED"
+        or state["observation"] is not confirmed
+        or owner._arm_intent is not False
+        or cap in _OWNERS
+        or id(state) in _ACTIVE
+        or id(state) in _UNKNOWN
+    ):
+        _deny("native_demo_preledger_retirement_owner_changed")
+    _HANDLES.pop(cap)
+
+
 def _retain(state):
     # Strong tombstones are never replaced by cleanup or a retry. No DB write,
     # Arm, clear-stop or automatic new request occurs during failure handling.

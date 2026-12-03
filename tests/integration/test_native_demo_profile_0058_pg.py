@@ -1584,3 +1584,13 @@ async def test_actual0058_native_g12_custody_six_sessions_keep_real_head(
     assert len(result["stages"]) == 6
     assert {row["database_head"] for row in result["stages"]} == {"0058"}
     await record_custody_if_requested(result, case=request.node.name)
+
+
+async def test_actual0058_preledger_release_expires_armed_owner(_actual58_demo_lab):
+    """Declared synthetic Arm, genuine durable release and fresh acquisition."""
+    from tests.integration import (
+        native_demo_configuration_process_restart_0061_pg as recovery,
+    )
+
+    owner, selected, _ = _actual58_demo_lab
+    await recovery._assert_armed_preledger_release_0058(owner, selected)

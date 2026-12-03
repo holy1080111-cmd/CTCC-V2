@@ -14,6 +14,7 @@ from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 from weakref import WeakKeyDictionary, finalize
 
@@ -43,6 +44,7 @@ from app.trade_qualification import native_account_risk_assembly_v1 as account
 from app.trade_qualification import native_continuation_guard_v1 as source_guard
 from app.trade_qualification import owned_current_original_prefix_v1 as local
 from app.trade_qualification.account_runtime import ControlledDemoAccountSession
+from app.trade_qualification.models import GATE_ORDER, GateAssessment, QualificationGate
 from app.trade_qualification.reservations import LedgerScope
 
 _SOURCE_KEY_V2 = object()
@@ -51,10 +53,44 @@ _HOLDS = {}
 _UNKNOWN = {}
 _OWNERS = WeakKeyDictionary()
 _BORROWERS = WeakKeyDictionary()
+_NORMAL_PRECURSOR_OUTCOMES = frozenset(
+    {
+        ("WAIT", "source_direction_neutral"),
+        ("WAIT", "source_setup_predicates_rejected"),
+        ("WAIT", "original_event_missing_or_rejected"),
+        ("WAIT", "setup_expired"),
+        ("CANCEL", "original_event_invalidated"),
+        ("CANCEL", "fixed_initial_entry_outside_original_zone"),
+        ("NO_TRADE", "source_regime_strategy_not_allowed"),
+        ("NO_TRADE", "high_vol_strategy_not_allowed"),
+    }
+)
+_NORMAL_GATE_OUTCOMES = {
+    (QualificationGate.TIMING, "too_early_no_trigger"): "WAIT",
+    (QualificationGate.TIMING, "trigger_expired"): "CANCEL",
+    (QualificationGate.TIMING, "entry_window_expired"): "CANCEL",
+    (QualificationGate.TIMING, "late_entry"): "CANCEL",
+    (QualificationGate.TIMING, "impulse_already_extended"): "CANCEL",
+    (QualificationGate.LOCATION, "entry_zone_expired"): "CANCEL",
+    (QualificationGate.LOCATION, "reference_outside_entry_zone"): "CANCEL",
+    (QualificationGate.LOCATION, "entry_drift_exceeds_limit"): "CANCEL",
+    (QualificationGate.STOP, "no_valid_structural_bracket"): "NO_TRADE",
+    (QualificationGate.TARGET, "structural_target_invalid"): "NO_TRADE",
+    (QualificationGate.ECONOMICS, "net_rr_below_minimum"): "NO_TRADE",
+}
 
 
 class NativeOriginalLocalError(ValueError):
     """Only source-safe closed codes leave this native continuation."""
+
+
+@dataclass(frozen=True, slots=True)
+class NativeOriginalLocalNoTradeV2:
+    """An expected, source-derived decision before G12 or any ledger write."""
+
+    issued_owner: account.OwnedIssuedAccountRevisionV1 = field(repr=False)
+    action: Literal["WAIT", "CANCEL", "NO_TRADE"]
+    code: str
 
 
 def _deny(code="native_original55_local_unavailable"):
@@ -279,6 +315,55 @@ def _settle(binding, original_error=None):
         _raise_safe(error, "native_original55_release_unknown")
 
 
+def _precursor_no_trade(original, g1, issued_owner):
+    if (
+        type(original)
+        not in (
+            local.precursor.OriginalCandidatePrecursorV2,
+            local.precursor.OwnedOriginalCandidatePrecursorV3,
+        )
+        or original.intent is not None
+        or g1.passed is not True
+    ):
+        return None
+    proof = decode(original.receipt_json, local.precursor._MAX_RECEIPT)
+    action, code = proof.get("action"), proof.get("code")
+    if (
+        local.precursor.journal.canonical(proof) == original.receipt_json
+        and proof.get("precursor_derived") is False
+        and "intent" in proof
+        and proof["intent"] is None
+        and proof.get("admission") == "DENY"
+        and proof.get("execution_authority") is False
+        and proof.get("g1", {}).get("passed") is True
+        and proof["g1"].get("evaluation_sha256") == g1.evaluation_sha256
+        and type(action) is type(code) is str
+        and (action, code) in _NORMAL_PRECURSOR_OUTCOMES
+    ):
+        return NativeOriginalLocalNoTradeV2(issued_owner, action, code)
+    return None
+
+
+def _gate_no_trade(gates, issued_owner):
+    if (
+        type(gates) is not tuple
+        or not 6 <= len(gates) <= 10
+        or any(type(gate) is not GateAssessment for gate in gates)
+        or any(
+            gate.gate is not expected
+            for gate, expected in zip(gates, GATE_ORDER[: len(gates)], strict=True)
+        )
+        or any(gate.passed is not True for gate in gates[:-1])
+        or gates[-1].passed is not False
+    ):
+        return None
+    denied = gates[-1]
+    action = _NORMAL_GATE_OUTCOMES.get((denied.gate, denied.code))
+    if action is not None:
+        return NativeOriginalLocalNoTradeV2(issued_owner, action, denied.code)
+    return None
+
+
 def _prepare_math(record):
     value, _frozen, stamp, _pin = _source(record)
     packet, context = _public(record)
@@ -319,12 +404,17 @@ def _prepare_math(record):
             owned_family=record["strategy"] not in local._BASE_STRATEGIES,
         ),
     )
+    no_trade = _precursor_no_trade(original, g1, record["issued_handle"])
+    if no_trade is not None:
+        return no_trade
     replay = (packet, value.current_record, context, g1, original, created, deadline)
     computed = _computed_family_v2(record, replay)
     raw_policy = _policy_family_v2(record)
     numeric = decode(raw_policy)
     if computed.result.raw_score < numeric["minimum_score"]:
-        _deny("native_original55_score_below_configured_minimum")
+        return NativeOriginalLocalNoTradeV2(
+            record["issued_handle"], "NO_TRADE", "score_below_configured_minimum"
+        )
     rules = local.derive_captured_instrument_rules(
         value.current_record.packet,
         instrument_id=record["instrument_id"],
@@ -698,7 +788,10 @@ async def _capture(binding):
                 record.pop("pending_public"), key=_PUBLIC_KEY_V2
             )
             record["public_expiry"] = record["public_state"]["expires_at"]
-            _prepare_math(record)
+            no_trade = _prepare_math(record)
+            if type(no_trade) is NativeOriginalLocalNoTradeV2:
+                _source(record)
+                return no_trade
             stamp = native_stamp()
             shorter = min(
                 (record["deadline"] - utc_from_ns(stamp["utc_ns"])).total_seconds(),
@@ -749,6 +842,10 @@ async def _capture(binding):
             evaluated = _clock()
             result = _local_math_family_v2(record, second, observed_at=evaluated)
             if len(result.gates) != 10 or not all(gate.passed for gate in result.gates):
+                no_trade = _gate_no_trade(result.gates, record["issued_handle"])
+                if no_trade is not None:
+                    _source(record)
+                    return no_trade
                 _deny("native_original55_local_gates_rejected")
             result_json = canonical(result.model_dump(mode="json"))
             record.update(

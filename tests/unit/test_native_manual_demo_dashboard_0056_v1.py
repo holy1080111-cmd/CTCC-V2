@@ -21,6 +21,7 @@ from app.demo_automation.native_requests_v2 import (
     NativeDemoClearStopRequestV2,
     NativeDemoConfigureLeverageRequestV1,
     NativeDemoCounterInitializationRequestV2,
+    NativeDemoNoTradeResultV1,
     NativeDemoProtectedEntryResultV1,
     NativeDemoRecoveryResultV1,
     NativeDemoStrategyV2,
@@ -505,6 +506,118 @@ def test_protected_hold_reconcile_is_bound_to_original_reservation_and_fresh_rea
                 "held": hold.model_dump(),
                 "historical": historical.model_dump(),
                 "matched": matched.model_dump(),
+            }
+        ),
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+_NO_TRADE_DOM_PROBE = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const {script, config, armResult, holdResult} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const controls = new Map();
+const control = () => ({
+  value:'', disabled:false, hidden:true, events:{},
+  addEventListener(name, listener) { this.events[name] = listener; },
+  replaceChildren(...children) { this.children = children; }
+});
+function get(id) {
+  if (!controls.has(id)) controls.set(id, control());
+  return controls.get(id);
+}
+const root = '/api/demo-automation';
+const statusRoute = root + '/status';
+const journalRoute = root + '/native/journal?limit=100&version=2';
+const calls = [];
+const replies = [];
+vm.runInNewContext(script, {
+  document: {getElementById: get, createElement: control},
+  fetch: async (path, options) => {
+    calls.push({path, method:options.method});
+    const [expected, answer] = replies.shift();
+    assert.equal(path, expected);
+    return {ok:true, headers:{get:() => 'application/json'}, text:async () => JSON.stringify(answer)};
+  }
+});
+function click(id, ...responses) {
+  assert.equal(get(id).disabled, false, id);
+  replies.push(...responses);
+  return get(id).events.click();
+}
+const status = {recovered:true, armed:false, emergency_stop:false, locked:false};
+const journal = {
+  schema_version:'ctcc.native_journal_readout.v2', database_head:'0058',
+  account_binding_sha256:'d'.repeat(64), execution_authority:false,
+  order_retry_authority:false, account_complete:false, entries:[],
+  pending_leverage_configurations:[], total_native:0, unresolved_native:0,
+  unresolved_other:0, truncated:false, limit:100
+};
+function orderPhrases(holding) {
+  get('instrument').value = config.symbols[0];
+  get('strategy').value = config.strategies[0];
+  get('contracts').value = '1';
+  get('leverage').value = '3';
+  get('armPhrase').value = config.phrases.arm;
+  get('executePhrase').value = config.phrases.execute;
+  if (holding) get('holdPhrase').value = config.phrases.hold;
+}
+(async () => {
+  get('token').value = 't'.repeat(32);
+  get('token').events.input();
+  await click('refresh', [statusRoute,status]);
+  await click('loadJournal', [journalRoute,journal]);
+  orderPhrases(false);
+  await click('armExecute', [root+'/native/arm-execute',armResult], [statusRoute,status], [journalRoute,journal]);
+  assert.equal(get('uncertain').hidden, true);
+  assert.equal(get('armPhrase').value, '');
+  assert.equal(get('executePhrase').value, '');
+  assert.equal(get('armExecute').disabled, false);
+  assert.ok(get('resultMessage').textContent.includes('沒有風險預留或送單'));
+  assert.ok(get('journalMessage').textContent.includes('待對帳 0 筆'));
+  assert.equal(get('recoveredState').textContent, '已恢復');
+  orderPhrases(true);
+  await click('entryHold', [root+'/native/entry-hold',holdResult], [statusRoute,status], [journalRoute,journal]);
+  assert.equal(get('uncertain').hidden, true);
+  assert.equal(get('armPhrase').value, '');
+  assert.equal(get('executePhrase').value, '');
+  assert.equal(get('holdPhrase').value, '');
+  assert.equal(get('entryHold').disabled, false);
+  assert.ok(get('resultMessage').textContent.includes('沒有風險預留或送單'));
+  orderPhrases(false);
+  await click('armExecute', [root+'/native/arm-execute',{...armResult, disarm_confirmed:false}]);
+  assert.equal(get('uncertain').hidden, false);
+  assert.equal(get('armExecute').disabled, true);
+  assert.equal(calls.filter(item => item.method === 'POST').length, 3);
+  assert.equal(replies.length, 0);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+
+
+def test_browser_accepts_only_exact_preledger_no_trade_and_refreshes_reads():
+    _, _, script, _, config = rendered()
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the browser-script regression")
+    arm = NativeDemoNoTradeResultV1(
+        invocation_id="a" * 32, action="arm_execute", decision="WAIT"
+    )
+    hold = NativeDemoNoTradeResultV1(
+        invocation_id="b" * 32, action="entry_hold", decision="CANCEL"
+    )
+    result = subprocess.run(
+        [node, "-e", _NO_TRADE_DOM_PROBE],
+        input=json.dumps(
+            {
+                "script": script,
+                "config": config,
+                "armResult": arm.model_dump(),
+                "holdResult": hold.model_dump(),
             }
         ),
         text=True,

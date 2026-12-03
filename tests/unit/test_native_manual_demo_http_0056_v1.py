@@ -13,6 +13,7 @@ from app.api import security
 from app.api.routers import demo_automation as demo
 from app.demo_automation.native_requests_v2 import (
     PROTECTED_ENTRY_CONFIRMATION_V1,
+    NativeDemoNoTradeResultV1,
     NativeDemoProtectedEntryRequestV1,
 )
 from app.domain.demo_automation import ARM_PHRASE, EXECUTE_PHRASE
@@ -166,6 +167,55 @@ async def test_synthetic_http_normal_holding_uses_distinct_model_and_returns_rec
     assert response.json()["execution_complete"] is False
     assert type(action.await_args.args[0]) is NativeDemoProtectedEntryRequestV1
     assert action.await_args.kwargs == {"operator_token": TOKEN}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "expected_action"),
+    [
+        ("/api/demo-automation/native/arm-execute", "arm_execute"),
+        ("/api/demo-automation/native/entry-hold", "entry_hold"),
+    ],
+)
+async def test_native_no_trade_response_requires_exact_typed_preledger_result_and_route(
+    monkeypatch, path, expected_action
+):
+    instance = app(monkeypatch, head="0058")
+    body = {
+        "instrument_id": "BTC-USDT-SWAP",
+        "strategy": "trend_pullback",
+        "contracts": "1",
+        "leverage": 3,
+        "arm_confirmation": ARM_PHRASE,
+        "execute_confirmation": EXECUTE_PHRASE,
+    }
+    if expected_action == "entry_hold":
+        body["hold_confirmation"] = PROTECTED_ENTRY_CONFIRMATION_V1
+    result = NativeDemoNoTradeResultV1(
+        invocation_id="a" * 32, action=expected_action, decision="NO_TRADE"
+    )
+    action = AsyncMock(return_value=result)
+    monkeypatch.setattr(demo.safe_demo_automation, "perform_native_action_v2", action)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=instance), base_url="http://test"
+    ) as client:
+        response = await client.post(path, headers={"X-CTCC-Token": TOKEN}, json=body)
+        assert response.status_code == 200
+        assert response.json() == result.model_dump()
+        action.return_value = result.model_copy(
+            update={
+                "action": (
+                    "entry_hold" if expected_action == "arm_execute" else "arm_execute"
+                )
+            }
+        )
+        wrong_action = await client.post(
+            path, headers={"X-CTCC-Token": TOKEN}, json=body
+        )
+        assert wrong_action.status_code == 409
+        action.return_value = result.model_dump()
+        untyped = await client.post(path, headers={"X-CTCC-Token": TOKEN}, json=body)
+        assert untyped.status_code == 409
 
 
 def test_manual_and_monitor_profiles_cannot_be_combined(monkeypatch):

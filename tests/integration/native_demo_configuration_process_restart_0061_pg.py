@@ -532,6 +532,154 @@ async def _assert_stopped_legacy_exposure_0063(owner, selected):
     await observe(flat)
 
 
+async def _assert_armed_preledger_release_0058(owner, selected):
+    from datetime import UTC, timedelta
+
+    from app.database.repositories.demo_control_current56_v1 import (
+        DemoControlRepository0056V1,
+    )
+    from app.trade_qualification import demo_control as control
+    from app.trade_qualification import native_demo_control_owner_v2 as facade
+    from app.trade_qualification.demo_control_runtime import DemoControlOwner
+    from tests.controlled_writer_coverage_fixtures import _store_control_fixture
+
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0058
+    )
+    scope = control.ControlScope("demo", "730053")
+    pins = control.ControlPins("1" * 64, "2" * 64, "3" * 64)
+    clock = text("SELECT pg_catalog.clock_timestamp()")
+    seed_command = sha(b"preledger release expired fixture start")
+    async with owner.begin() as connection:
+        now = await connection.scalar(clock)
+        seed = control.acquire(
+            None,
+            scope=scope,
+            owner_sha256=sha(b"preledger release expired fixture owner"),
+            pins=pins,
+            now=now - timedelta(seconds=control.LEASE_SECONDS + 1),
+        )
+        seed_event = await _store_control_fixture(
+            connection,
+            seed,
+            command_id=seed_command,
+            action="acquire",
+            previous_sha256=None,
+        )
+
+    def repository(expected_event):
+        return DemoControlRepository0056V1(
+            selected,
+            roles=roles,
+            scope=scope,
+            clock=lambda: datetime.now(UTC),
+            profile=profiles.DB0058,
+            expected_acquire_event=expected_event,
+        )
+
+    writer = repository(seed_event)
+    runtime_owner = DemoControlOwner(writer, scope, pins)
+    acquired = await runtime_owner.start()
+    assert acquired.state.revision == 2 and acquired.state.arm_request_id is None
+    arm_command = sha(b"preledger release declared synthetic Arm")
+    async with owner.begin() as connection:
+        now = await connection.scalar(clock)
+        # Only this fixture-owned database state is synthetic. The test never
+        # registers a native submission capability or changes a safety check.
+        state = control.advance(
+            acquired.state,
+            owner_sha256=runtime_owner.owner_sha256,
+            owner_epoch=acquired.state.owner_epoch,
+            expected_revision=acquired.state.revision,
+            action="arm_requested",
+            command_id=arm_command,
+            now=now,
+            arm_expires_at=min(
+                acquired.state.lease_until,
+                now + timedelta(seconds=control.MAX_ARM_SECONDS),
+            ),
+        )
+        arm_event = await _store_control_fixture(
+            connection,
+            state,
+            command_id=arm_command,
+            action="arm_requested",
+            previous_sha256=acquired.event_sha256,
+        )
+    armed = await writer.read(scope)
+    assert (armed.state, armed.event_sha256) == (state, arm_event)
+    assert armed.state.arm_intent_current(armed.observed_at)
+    # The post-retirement owner already has local Arm revoked, but its durable
+    # journal could still contain Arm. Replay the actual fixture read for it.
+    runtime_owner._observation = armed
+    assert (
+        runtime_owner.observed_arm_intent is runtime_owner.execution_authority is False
+    )
+    release = await facade._OPERATIONS["release"](runtime_owner)
+    assert release.state.revision == armed.state.revision + 1
+    assert release.state.owner_epoch == armed.state.owner_epoch
+    assert release.state.owner_sha256 == armed.state.owner_sha256
+    assert release.state.pins == armed.state.pins
+    assert release.state.emergency_stop is armed.state.emergency_stop is False
+    assert release.state.arm_request_id is release.state.arm_expires_at is None
+    assert (
+        release.state.lease_until
+        == release.state.updated_at
+        < armed.state.arm_expires_at
+    )
+    assert (
+        runtime_owner.observed_arm_intent is runtime_owner.execution_authority is False
+    )
+
+    reopened = await writer.read(scope)
+    assert (reopened.state, reopened.event_sha256) == (
+        release.state,
+        release.event_sha256,
+    )
+    successor = DemoControlOwner(repository(reopened.event_sha256), scope, pins)
+    reacquired = await successor.start()
+    assert reacquired.state.revision == release.state.revision + 1
+    assert reacquired.state.owner_epoch == release.state.owner_epoch + 1
+    assert (
+        reacquired.state.owner_sha256
+        == successor.owner_sha256
+        != release.state.owner_sha256
+    )
+    assert reacquired.state.updated_at < armed.state.lease_until
+    assert reacquired.state.arm_request_id is reacquired.state.arm_expires_at is None
+    assert successor.observed_arm_intent is successor.execution_authority is False
+
+    async with owner.begin() as connection:
+        rows = await connection.execute(
+            text("""
+                SELECT control_revision, action, previous_sha256, event_sha256
+                FROM public.demo_control_journal
+                WHERE environment='demo' AND account_id=:uid
+                ORDER BY control_revision
+            """),
+            {"uid": scope.account_id},
+        )
+        assert [tuple(row) for row in rows] == [
+            (1, "acquire", None, seed_event),
+            (2, "acquire", seed_event, acquired.event_sha256),
+            (3, "arm_requested", acquired.event_sha256, arm_event),
+            (4, "release", arm_event, release.event_sha256),
+            (5, "acquire", release.event_sha256, reacquired.event_sha256),
+        ]
+        assert (
+            await connection.scalar(
+                text("""
+            SELECT NOT EXISTS (SELECT FROM public.qualification_reservations)
+               AND NOT EXISTS (SELECT FROM public.qualification_reservation_transitions)
+               AND NOT EXISTS (SELECT FROM public.qualification_submission_outcomes)
+               AND NOT EXISTS (SELECT FROM public.orders)
+               AND NOT EXISTS (SELECT FROM public.okx_demo_order_state)
+        """)
+            )
+            is True
+        )
+
+
 async def _restart_database(endpoint):
     async with asyncio.timeout(45):
         reader, pipe = await asyncio.open_unix_connection(

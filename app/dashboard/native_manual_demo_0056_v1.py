@@ -195,6 +195,25 @@ _SCRIPT = r"""
   function accepted(action, value, body) {
     const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
     const invocation = typeof value.invocation_id === 'string' && value.invocation_id.length > 0 && value.invocation_id.length <= 128;
+    if (value.status === 'qualification_no_trade') {
+      const keys = [
+        'action', 'classification', 'decision', 'disarm_confirmed',
+        'execution_authority', 'execution_complete', 'invocation_id',
+        'order_retry_authority', 'risk_hold_retained', 'status'
+      ];
+      const expectedAction = { 'arm-execute': 'arm_execute', 'entry-hold': 'entry_hold' };
+      if (Object.hasOwn(expectedAction, action)
+          && Object.keys(value).sort().join('|') === keys.join('|')
+          && invocation && /^[a-f0-9]{32}$/.test(value.invocation_id)
+          && value.action === expectedAction[action]
+          && value.classification === 'original_gates_rejected'
+          && ['WAIT', 'CANCEL', 'NO_TRADE'].includes(value.decision)
+          && value.disarm_confirmed === true && value.risk_hold_retained === false
+          && value.execution_complete === false && value.execution_authority === false
+          && value.order_retry_authority === false) return 'qualification_no_trade';
+      latch();
+      throw Error('資格拒絕回覆無法核對，請保持停止並讀取狀態與紀錄。');
+    }
     if (action === 'entry-hold') {
       if (invocation && value.action === 'entry_hold' && value.status === 'protected_hold' && value.classification === 'original_position_protected_hold_retained' && digest(value.reservation_id) && digest(value.hold_outcome_id) && digest(value.cleanup_outcome_id) && value.risk_hold_retained === true && value.entry_authority_revoked === true && value.execution_complete === false && value.execution_authority === false && value.order_retry_authority === false) {
         protectedReservation = value.reservation_id; el('reservation').value = value.reservation_id; return;
@@ -220,6 +239,27 @@ _SCRIPT = r"""
     latch();
     throw Error('伺服器回覆與操作不符，結果不確定；請對帳。');
   }
+  async function refreshAfterNoTrade() {
+    journalPending = 'unknown';
+    clearJournal('正在重新讀取本機紀錄。');
+    forgetStatus();
+    const statusAt = statusRevision;
+    const journalAt = journalRevision;
+    const [currentStatus, currentJournal] = await Promise.allSettled([
+      request('/api/demo-automation/status'),
+      request('/api/demo-automation/native/journal?limit=100&version=2')
+    ]);
+    let statusReady = false;
+    let journalReady = false;
+    if (!safetyBusy && statusAt === statusRevision && currentStatus.status === 'fulfilled') {
+      try { renderStatus(currentStatus.value); statusReady = true; } catch (_) { forgetStatus(); }
+    }
+    if (!safetyBusy && journalAt === journalRevision && currentJournal.status === 'fulfilled') {
+      try { renderJournal(currentJournal.value); journalReady = true; }
+      catch (_) { journalPending = 'unknown'; clearJournal('本機紀錄無法核對，請手動重新讀取。'); }
+    }
+    return statusReady && journalReady;
+  }
   async function action(name, makeBody) {
     if (busy || ((uncertain || config.recovery_only) && name !== 'reconcile')) return;
     if (name !== 'reconcile' && (safetyBusy || protectedReservation !== null || journalBlocked() || !ready() || (['arm-execute','entry-hold','configure-leverage'].includes(name) && (!config.execution_enabled || status.emergency_stop !== false || status.locked !== false)))) {
@@ -232,11 +272,21 @@ _SCRIPT = r"""
     if (changesJournal) journalRevision++;
     busy = true; update();
     el('resultMessage').textContent = '已送出一次操作，等待伺服器回覆；不會自動重試。';
+    let noTradeAccepted = false;
     try {
       const value = await request('/api/demo-automation/native/' + name, 'POST', body);
       show('result', value);
-      accepted(name, value, body);
-      if (config.recovery_only && name === 'reconcile') {
+      const outcome = accepted(name, value, body);
+      if (outcome === 'qualification_no_trade') {
+        noTradeAccepted = true;
+        const refreshed = await refreshAfterNoTrade();
+        const decision = {WAIT:'等待',CANCEL:'取消',NO_TRADE:'不交易'}[value.decision];
+        const statusNote = refreshed
+          ? '目前狀態與本機紀錄已重新讀取。'
+          : '狀態或紀錄未能重新核對，請手動讀取後再操作。';
+        el('resultMessage').textContent =
+          '原始資格閘判定' + decision + '。已確認解除 Arm，沒有風險預留或送單。' + statusNote;
+      } else if (config.recovery_only && name === 'reconcile') {
         el('resultMessage').textContent = value.risk_hold_retained ? '對帳完成，這筆交易的風險額度仍保留。' : '已核對平倉，這筆交易的風險額度已解除。緊急停止仍有效。';
       } else {
         el('resultMessage').textContent = protectedReservation !== null ? '已保留原 TP／SL 保護持倉，進場權限已撤銷。請追蹤原預留 ID ' + protectedReservation + '；不會自動平倉或加單。' : name === 'reconcile' ? '已取得對帳回覆。此頁不會據此自動解除不確定鎖定或重送。' : '已收到伺服器確認回覆。繼續操作前請重新讀取狀態。';
@@ -244,7 +294,7 @@ _SCRIPT = r"""
       if (!changesJournal) forgetStatus();
     } catch (error) { el('resultMessage').textContent = error.message; }
     finally {
-      if (changesJournal) {
+      if (changesJournal && !noTradeAccepted) {
         journalPending = 'unknown';
         clearJournal('請重新讀取本機紀錄與目前狀態。');
         forgetStatus();

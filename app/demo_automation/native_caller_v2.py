@@ -29,6 +29,7 @@ from app.demo_automation.native_requests_v2 import (
     NativeDemoConfigureLeverageResultV1,
     NativeDemoCounterInitializationRequestV2,
     NativeDemoFilledCompleteResultV3,
+    NativeDemoNoTradeResultV1,
     NativeDemoProtectedEntryRequestV1,
     NativeDemoProtectedEntryResultV1,
     NativeDemoZeroCompleteResultV3,
@@ -873,6 +874,27 @@ async def perform_native_demo_action_v2(service, request, *, operator_token):
                         roots=_handoff_roots(state["roots"]),
                         _protected_entry_purpose=purpose,
                     )
+                    if (
+                        type(intent)
+                        is invocation.original55.NativeOriginalLocalNoTradeV2
+                    ):
+                        _need(
+                            intent.issued_owner is issued
+                            and state["issued"] is issued
+                            and state["submitted_or_unknown"] is False
+                        )
+                        _ready(service, state)
+                        _check_request_v2(request, selected)
+                        result = NativeDemoNoTradeResultV1(
+                            invocation_id=invocation_id,
+                            action="entry_hold"
+                            if state["normal_protected_entry"]
+                            else "arm_execute",
+                            decision=intent.action,
+                        )
+                        await facade._settle_retired_preledger_disarm_v1(owner, state)
+                        state["controller"], state["selection"] = None, None
+                        return result
                     state["intent"] = intent
                     await require_ctcc_token(operator_token)
                     _ready(service, state)

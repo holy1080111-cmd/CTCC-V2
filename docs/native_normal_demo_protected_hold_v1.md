@@ -26,6 +26,15 @@ round trip at `/native/arm-execute`. That acceptance action still immediately
 performs its original controlled close after a protected fill. It must not be
 described as normal holding.
 
+Both entry routes can return `qualification_no_trade` with `WAIT`, `CANCEL`
+or `NO_TRADE` when the verified original qualification stops before G12 and
+reservation. The original source is retired and the exact Control owner
+commits a release that clears its Arm and expires its lease. An independent
+database readback and successful resource cleanup are required before the
+response. An uncertain cleanup follows the emergency-stop path. The dashboard
+refreshes status and the journal after a confirmed result. Any new attempt
+requires a separate manual authorization.
+
 `POST /api/demo-automation/native/reconcile` selects the original reservation and
 opens a new bounded DATA-only source. Open-position readback requires a distinct
 fresh read session after the retained capture. It binds the fresh parent order
