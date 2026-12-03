@@ -10,7 +10,8 @@ import json
 from dataclasses import dataclass
 from decimal import Decimal
 
-from app.config.settings import Settings
+from app.config import settings as configured
+from app.config.settings import NATIVE_DEMO_RISK_PRESET_V1, Settings
 from app.trade_qualification import demo_control as control
 from app.trade_qualification import high_vol_momentum_qualification_v1 as high_vol
 from app.trade_qualification.portfolio import PortfolioRiskPolicy
@@ -22,13 +23,13 @@ MARGIN_CEILING = Decimal("0.60")
 BUCKET_CEILING = Decimal(300)
 LEVERAGE_CEILINGS = (3, 5, 8, 10, 20)
 
-_ENABLED = (
+_NATIVE_MATH_SWITCHES = (
     "okx_demo_score_risk_enabled",
     "okx_demo_capital_bucket_enabled",
     "okx_demo_structural_dynamic_leverage_enabled",
     "okx_demo_continuous_session_enabled",
-    "okx_demo_require_protection",
 )
+_ENABLED = (*_NATIVE_MATH_SWITCHES, "okx_demo_require_protection")
 _RISK_TIERS = (
     "okx_demo_structural_low_risk_pct",
     "okx_demo_structural_medium_risk_pct",
@@ -108,7 +109,47 @@ class OwnedDemoRiskPolicyIdentity:
         return False
 
 
-def freeze_demo_risk_config(settings: Settings) -> OwnedDemoRiskPolicyIdentity:
+def _native_risk_preset_projection(settings: Settings) -> Settings:
+    from app.core.native_manual_demo_lifespan_0056_v1 import (
+        require_manual_demo_settings_0056_v1,
+    )
+
+    # The native calculators share the existing score/ladder implementation.
+    # Leave all legacy service settings, including its trade pacing, untouched.
+    if (
+        type(settings) is not Settings
+        or settings.ctcc_native_demo_risk_preset != NATIVE_DEMO_RISK_PRESET_V1
+        or set(settings.__dict__) != set(Settings.model_fields)
+        or settings.__pydantic_extra__
+        or any(getattr(settings, name) is not False for name in _NATIVE_MATH_SWITCHES)
+        or settings.okx_demo_max_open_positions != 2
+        or settings.okx_demo_trade_cooldown_seconds
+        != Settings.model_fields["okx_demo_trade_cooldown_seconds"].default
+    ):
+        _deny("owned_risk_native_preset_scope_invalid")
+    require_manual_demo_settings_0056_v1(settings)
+    # Supply every default at init priority to exclude ambient settings. Copy
+    # only risk inputs and the nonsecret HighVol profile into this instance.
+    values = {
+        name: field.get_default(call_default_factory=True)
+        for name, field in Settings.model_fields.items()
+    }
+    for name in (*_ENABLED, *_DECIMALS, *_INTEGERS, "ctcc_demo_high_vol_momentum_v2"):
+        values[name] = settings.__dict__[name]
+    values.update(dict.fromkeys(_NATIVE_MATH_SWITCHES, True))
+    values["okx_demo_trade_cooldown_seconds"] = 0
+    return Settings(_env_file=None, **values)
+
+
+def validate_native_risk_preset_v1(settings: Settings) -> None:
+    """Validate installed profile DATA before creating or opening the tool."""
+    projection = _native_risk_preset_projection(settings)
+    _freeze_demo_risk_config(projection, native_preset=NATIVE_DEMO_RISK_PRESET_V1)
+
+
+def _freeze_demo_risk_config(
+    settings: Settings, *, native_preset: str | None = None
+) -> OwnedDemoRiskPolicyIdentity:
     """Freeze only explicitly selected nonsecret Settings fields, fail closed.
 
     An exact Settings record is necessary but does not authenticate environment,
@@ -184,11 +225,33 @@ def freeze_demo_risk_config(settings: Settings) -> OwnedDemoRiskPolicyIdentity:
     profile = high_vol.configured_profile_sha256_v1(settings)
     if profile is not None:
         document["high_vol_profile_sha256"] = profile
+    if native_preset is not None:
+        document["native_demo_risk_preset"] = native_preset
     raw = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return OwnedDemoRiskPolicyIdentity(
         canonical_json=raw,
         sha256=hashlib.sha256(raw.encode("ascii")).hexdigest(),
     )
+
+
+def prepare_native_demo_risk_config_v1(
+    settings: Settings,
+) -> tuple[Settings, OwnedDemoRiskPolicyIdentity]:
+    """Return validated settings and identity for the native math seams only."""
+    if type(settings) is not Settings:
+        _deny("owned_risk_exact_settings_required")
+    preset = settings.ctcc_native_demo_risk_preset
+    if preset is None:
+        return settings, _freeze_demo_risk_config(settings)
+    if settings is not configured.get_settings():
+        _deny("owned_risk_native_preset_settings_unbound")
+    projection = _native_risk_preset_projection(settings)
+    return projection, _freeze_demo_risk_config(projection, native_preset=preset)
+
+
+def freeze_demo_risk_config(settings: Settings) -> OwnedDemoRiskPolicyIdentity:
+    """Freeze the native risk identity without changing the configured Settings."""
+    return prepare_native_demo_risk_config_v1(settings)[1]
 
 
 def guard_owned_risk_policy_identity(

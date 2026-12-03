@@ -153,3 +153,59 @@ async def test_direct_ready_armed_automation_cannot_reach_private_http(scheduled
         finally:
             service._stop.set()
             await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "native_mode",
+    ("ctcc_native_demo_manual_lifespan_0056_v1", "ctcc_native_only_lifespan_v1"),
+)
+async def test_native_runtime_rejects_legacy_control_without_mutating_retained_lock(
+    native_mode,
+):
+    class NoLegacyReconciliation(FakeDemo):
+        async def reconcile(self):
+            pytest.fail("native mode entered the legacy reconciliation path")
+
+    repository = MemoryAutomationRepository()
+    service = SafeDemoAutomation(
+        settings=configured_settings(environment="development", **{native_mode: True}),
+        strategy_service=FakeStrategy(candidate()),
+        demo_service=NoLegacyReconciliation(),
+        public_client=FakePublic(),
+        market_hub=FakeHub(),
+        market_client=FakeClient(),
+        repository=repository,
+        local_checkpoint_repository=MemoryLocalCheckpointRepository(),
+        strategy_control_repository=_LegacyStrategySelection(),
+    )
+    await service.recover()
+    state_before_restart = await repository.load_state()
+    state_before_restart.update(
+        emergency_stop=True,
+        locked=True,
+        lock_reasons=["daily_trade_count_limit_reached"],
+    )
+    await repository.save_state(state_before_restart)
+    await service.recover()
+    stopped = await repository.load_state()
+    assert stopped["armed"] is False
+    assert stopped["emergency_stop"] is True
+    assert stopped["locked"] is True
+    assert "daily_trade_count_limit_reached" in stopped["lock_reasons"]
+
+    for operation in (service.arm, service.start, service.clear_emergency_stop):
+        with pytest.raises(
+            DemoAutomationSafetyError, match="native_demo_owned_order_control_required"
+        ):
+            await operation()
+    with pytest.raises(
+        DemoAutomationSafetyError, match="native_demo_owned_order_control_required"
+    ):
+        await service.run_once(execute=True)
+
+    assert await repository.load_state() == stopped
+    assert (await service.status()).armed is False
+    assert service.running is False
+    assert service.demo_service.leverage_calls == []
+    assert service.demo_service.place_calls == []

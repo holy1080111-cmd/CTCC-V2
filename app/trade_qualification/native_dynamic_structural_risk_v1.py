@@ -108,7 +108,7 @@ def evaluate_native_dynamic_risk_data_v1(
     upper limits. A lower actually configured step remains legal if the fixed
     quantity passes its tier risk and every independent G11/ledger hard cap.
     """
-    identity = risk_config.freeze_demo_risk_config(settings)
+    settings, identity = risk_config.prepare_native_demo_risk_config_v1(settings)
     if (
         type(analysis) is not MultiTimeframeAnalysis
         or type(claims) is not claims_codec.FiniteAccountLedgerClaimsV1

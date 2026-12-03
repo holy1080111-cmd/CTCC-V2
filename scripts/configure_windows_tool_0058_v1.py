@@ -231,8 +231,12 @@ def configure(package_root, identity, mode, port):
     if mode == "paper":
         return _configure_paper(package_root, identity, port)
 
-    from app.config.settings import Settings
-    from app.config.windows_tool_profile_0058_v1 import SCHEMA, _values
+    from app.config.settings import NATIVE_DEMO_RISK_PRESET_V1, Settings
+    from app.config.windows_tool_profile_0058_v1 import (
+        DEMO_RISK_PRESET_KEY,
+        SCHEMA,
+        build_profile_settings,
+    )
     from app.trade_evidence.native_private_root_v2 import (
         mkdir_private_evidence_child_v2,
     )
@@ -273,6 +277,10 @@ def configure(package_root, identity, mode, port):
             ).strip()
             package.need(selected_profile in ("", "1", "2"))
             values["ctcc_demo_high_vol_momentum_v2"] = selected_profile == "2"
+            values[DEMO_RISK_PRESET_KEY] = NATIVE_DEMO_RISK_PRESET_V1
+            print(
+                "風控設定最多 2 個部位。原生資格採用動態槓桿，既有交易節流維持原設定。"
+            )
             print("策略設定只會寫入新設定檔；仍需完整對帳、空倉檢查與人工啟動。")
             _link_existing_notion(values, root)
     if mode == "live":
@@ -308,7 +316,7 @@ def configure(package_root, identity, mode, port):
     }
     # Validation only. This does not import a runtime, create a database engine,
     # open an account, initialize counters, recover, clear a stop or grant Arm.
-    settings = Settings(_env_file=None, **_values(Settings, document))
+    settings = build_profile_settings(Settings, document)
     if mode in REPORT_MODES:
         from app.config.windows_tool_profile_0058_v1 import verify_report63_paths
 

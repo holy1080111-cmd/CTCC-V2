@@ -477,6 +477,148 @@ def test_demo_source_settings_use_only_request_owned_capabilities():
     assert result.okx_demo_read_max_retries == result.okx_public_max_retries == 0
 
 
+def test_native_demo_risk_preset_keeps_runtime_fences_and_freezes_scoped_math(
+    monkeypatch,
+):
+    from app.core.native_manual_demo_lifespan_0056_v1 import (
+        require_manual_demo_settings_0056_v1,
+    )
+    from app.demo_automation import risk_profile
+    from app.trade_qualification import owned_demo_risk_policy as risk_policy
+
+    switches = (
+        "okx_demo_score_risk_enabled",
+        "okx_demo_capital_bucket_enabled",
+        "okx_demo_structural_dynamic_leverage_enabled",
+        "okx_demo_continuous_session_enabled",
+    )
+    preset = configuration.NATIVE_DEMO_RISK_PRESET_V1
+    monkeypatch.setenv("CTCC_NATIVE_DEMO_RISK_PRESET", "ambient_malformed")
+    monkeypatch.setenv("OKX_DEMO_CONTINUOUS_SESSION_ENABLED", "true")
+    monkeypatch.setenv("OKX_DEMO_TRADE_COOLDOWN_SECONDS", "0")
+
+    doc = document("demo")
+    doc["settings"].update(
+        okx_demo_api_key="synthetic_key",
+        okx_demo_api_secret="synthetic_secret",
+        okx_demo_api_passphrase="synthetic_passphrase",
+    )
+    old = profile.build_profile_settings(configuration.Settings, doc)
+    assert old.ctcc_native_demo_risk_preset is None
+    assert old.okx_demo_max_open_positions == 1
+    require_manual_demo_settings_0056_v1(old)
+    with pytest.raises(
+        risk_policy.OwnedRiskPolicyError, match="owned_risk_required_guard_disabled"
+    ):
+        risk_policy.prepare_native_demo_risk_config_v1(old)
+
+    doc["settings"][profile.DEMO_RISK_PRESET_KEY] = preset
+    actual = profile.build_profile_settings(configuration.Settings, doc)
+    require_manual_demo_settings_0056_v1(actual)
+    assert actual.ctcc_native_demo_risk_preset == preset
+    assert actual.okx_demo_max_open_positions == 2
+    assert actual.okx_demo_trade_cooldown_seconds == 1800
+    assert all(getattr(actual, name) is False for name in switches)
+    assert actual.okx_live_allow_order_writes is actual.okx_live_auto_execution is False
+    assert actual.okx_demo_allow_order_writes is old.okx_demo_allow_order_writes is True
+    assert actual.okx_demo_auto_execution is old.okx_demo_auto_execution is True
+    assert actual.okx_ws_enabled is old.okx_ws_enabled is True
+    assert actual.okx_demo_credentials_configured is actual.api_token_is_safe is True
+
+    monkeypatch.setattr(configuration, "get_settings", lambda: actual)
+    with pytest.raises(
+        risk_policy.OwnedRiskPolicyError,
+        match="owned_risk_native_preset_settings_unbound",
+    ):
+        risk_policy.prepare_native_demo_risk_config_v1(actual.model_copy())
+
+    projection, identity = risk_policy.prepare_native_demo_risk_config_v1(actual)
+    assert projection is not actual
+    assert all(getattr(projection, name) is True for name in switches)
+    assert projection.ctcc_native_demo_risk_preset is None
+    assert projection.okx_demo_trade_cooldown_seconds == 0
+    assert projection.okx_demo_max_open_positions == actual.okx_demo_max_open_positions
+    assert risk_profile.score_risk_tier(98, projection).leverage == 20
+    assert (
+        projection.ctcc_native_demo_manual_lifespan_0056_v1
+        is projection.okx_demo_allow_order_writes
+        is projection.okx_demo_auto_execution
+        is projection.okx_ws_enabled
+        is projection.notion_outbox_enabled
+        is projection.submission_outbox_enabled
+        is False
+    )
+    assert projection.api_token_value == projection.notion_outbox_token_file == ""
+    assert projection.okx_demo_credentials_configured is False
+    digest_data = json.loads(identity.canonical_json)
+    assert digest_data["native_demo_risk_preset"] == preset
+    assert digest_data["settings"]["okx_demo_structural_extreme_risk_pct"] == "0.005"
+    assert digest_data["settings"]["okx_demo_portfolio_max_risk_pct"] == "0.01"
+    assert digest_data["settings"]["okx_demo_portfolio_max_margin_pct"] == "0.6"
+    assert digest_data["settings"]["okx_demo_position_margin_bucket_usdt"] == "300"
+    assert identity == risk_policy.freeze_demo_risk_config(actual)
+    assert identity.execution_authority is False
+    assert all(getattr(actual, name) is False for name in switches)
+    assert actual.okx_demo_trade_cooldown_seconds == 1800
+
+
+@pytest.mark.parametrize(
+    ("mode", "field", "value"),
+    [
+        *(
+            (
+                mode,
+                profile.DEMO_RISK_PRESET_KEY,
+                configuration.NATIVE_DEMO_RISK_PRESET_V1,
+            )
+            for mode in (
+                "demo",
+                "analysis",
+                "demo-recovery",
+                *profile.REPORT_MODES,
+                "live",
+            )
+        ),
+        ("demo", profile.DEMO_RISK_PRESET_KEY, "unknown"),
+        ("demo", profile.DEMO_RISK_PRESET_KEY, None),
+        (
+            "demo",
+            "ctcc_native_demo_risk_preset",
+            configuration.NATIVE_DEMO_RISK_PRESET_V1,
+        ),
+        ("demo", "okx_demo_continuous_session_enabled", True),
+    ],
+)
+def test_native_demo_risk_preset_is_a_closed_demo_profile_field(
+    monkeypatch, tmp_path, mode, field, value
+):
+    root = tmp_path / "package"
+    monkeypatch.setattr(
+        profile,
+        "__file__",
+        str(root / "source/app/config/windows_tool_profile_0058_v1.py"),
+    )
+    data = {
+        "schema": profile.SCHEMA,
+        "package_identity_sha256": "a" * 64,
+        **document(mode, package_root=str(root)),
+    }
+    if mode in profile.REPORT_MODES:
+        data["settings"] = dict.fromkeys(profile._REPORT_SETTINGS, "synthetic")
+    data["settings"][field] = value
+    monkeypatch.setattr(profile, "_private", Mock(return_value=tool.canonical(data)))
+    monkeypatch.setattr(tool, "verify", Mock())
+
+    if mode == "demo" and (field, value) == (
+        profile.DEMO_RISK_PRESET_KEY,
+        configuration.NATIVE_DEMO_RISK_PRESET_V1,
+    ):
+        assert profile.read_profile(tmp_path / "profile.json") == data
+    else:
+        with pytest.raises(tool.WindowsToolRefused):
+            profile.read_profile(tmp_path / "profile.json")
+
+
 def test_demo_recovery_source_settings_keep_all_venue_writes_and_workers_disabled():
     from app.core.native_manual_demo_lifespan_0056_v1 import (
         require_manual_demo_recovery_only_settings_0059_v1,

@@ -14,6 +14,7 @@ from app.exchange.okx.symbols import (
 
 _REVIEWED_DEMO_SYMBOLS_CSV = ",".join(REVIEWED_DEMO_INSTRUMENT_IDS)
 _LIVE_BOUNDARY_SYMBOLS_CSV = ",".join(LIVE_BOUNDARY_INSTRUMENT_IDS)
+NATIVE_DEMO_RISK_PRESET_V1 = "native-demo-structural-v1"
 
 
 def _normalized_symbol_list(value: str) -> list[str]:
@@ -243,6 +244,8 @@ class Settings(BaseSettings):
     # This changes the frozen policy identity and never Arms or opens a legacy
     # overlay path. Flat rollout, current source and every common gate still apply.
     ctcc_demo_high_vol_momentum_v2: bool = False
+    # Only the verified Windows Demo profile loader selects this native preset.
+    ctcc_native_demo_risk_preset: Literal["native-demo-structural-v1"] | None = None
     okx_demo_scan_symbols: str = _REVIEWED_DEMO_SYMBOLS_CSV
     okx_demo_scan_interval_seconds: int = Field(default=300, ge=60, le=86_400)
     okx_demo_scan_initial_delay_seconds: int = Field(default=10, ge=0, le=600)
@@ -1073,4 +1076,4 @@ def get_settings() -> Settings:
         from app.config.windows_tool_profile_0058_v1 import load_settings
 
         return load_settings(Settings, filename)
-    return Settings()
+    return Settings(ctcc_native_demo_risk_preset=None)

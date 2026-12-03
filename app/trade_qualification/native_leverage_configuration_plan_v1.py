@@ -151,7 +151,7 @@ def select_flat_configuration_plan_data_v1(
         and member.leverage == actual
     )
     configured = int(actual)
-    identity = risk_config.freeze_demo_risk_config(settings)
+    settings, identity = risk_config.prepare_native_demo_risk_config_v1(settings)
     with localcontext(Context(prec=100)):
         entry = _number(result.candidate_entry)
         cost = max(

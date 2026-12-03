@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from app.config.settings import NATIVE_DEMO_RISK_PRESET_V1
 from scripts import windows_tool_0058_v1 as package
 
 ENVIRONMENT_NAME = "CTCC_WINDOWS_TOOL_CONFIG_FILE"
@@ -15,6 +16,7 @@ LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME = "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_SHA256"
 SCHEMA = "ctcc.windows_tool.physical0058.private_profile.v1"
 REPORT63_MODE = "report-0063"
 REPORT64_MODE = "report-0064"
+DEMO_RISK_PRESET_KEY = "ctcc_demo_risk_preset"
 REPORT_MODES = (REPORT63_MODE, REPORT64_MODE)
 _REPORT_SCOPE = ContextVar("ctcc_windows_report_scope", default=None)
 _COMMON = frozenset({"api_token"})
@@ -49,6 +51,7 @@ _DEMO_RECOVERY = frozenset(
 _DEMO = _DEMO_RECOVERY | frozenset(
     {
         "ctcc_demo_high_vol_momentum_v2",
+        DEMO_RISK_PRESET_KEY,
         "submission_outbox_enabled",
         "submission_outbox_root",
         "notion_outbox_enabled",
@@ -68,6 +71,16 @@ _LIVE = frozenset(
         "okx_live_rest_base_url",
     }
 )
+
+
+def _demo_risk_preset(mode, settings):
+    if DEMO_RISK_PRESET_KEY not in settings:
+        return None
+    preset = settings[DEMO_RISK_PRESET_KEY]
+    package.need(
+        mode == "demo" and type(preset) is str and preset == NATIVE_DEMO_RISK_PRESET_V1
+    )
+    return preset
 
 
 def _private(path):
@@ -117,6 +130,7 @@ def read_profile(path):
     )
     package.verify(root, document["package_identity_sha256"])
     settings = document["settings"]
+    _demo_risk_preset(document["mode"], settings)
     if document["mode"] in REPORT_MODES:
         package.need(set(settings) == _REPORT_SETTINGS)
         package.need(
@@ -196,9 +210,33 @@ def _values(settings_type, document):
             notion_outbox_enabled=True,
             notion_outbox_root=document["settings"]["submission_outbox_root"],
         )
-    values.update(document["settings"])
+    settings = document["settings"]
+    preset = _demo_risk_preset(document["mode"], settings)
+    package.need("ctcc_native_demo_risk_preset" not in settings)
+    values.update(
+        {
+            name: value
+            for name, value in settings.items()
+            if name != DEMO_RISK_PRESET_KEY
+        }
+    )
+    if preset is not None:
+        values.update(
+            ctcc_native_demo_risk_preset=preset, okx_demo_max_open_positions=2
+        )
     package.need(set(values) == set(settings_type.model_fields))
     return values
+
+
+def build_profile_settings(settings_type, document):
+    settings = settings_type(_env_file=None, **_values(settings_type, document))
+    if settings.ctcc_native_demo_risk_preset is not None:
+        from app.trade_qualification.owned_demo_risk_policy import (
+            validate_native_risk_preset_v1,
+        )
+
+        validate_native_risk_preset_v1(settings)
+    return settings
 
 
 def verify_report63_paths(settings):
@@ -269,7 +307,7 @@ def load_settings(settings_type, filename):
         document = read_profile(Path(filename))
         mode = document["mode"]
         package.need(_REPORT_SCOPE.get() == (mode if mode in REPORT_MODES else None))
-        result = settings_type(_env_file=None, **_values(settings_type, document))
+        result = build_profile_settings(settings_type, document)
         if document["mode"] in ("demo", "demo-recovery"):
             from app.core.native_manual_demo_lifespan_0056_v1 import (
                 require_manual_demo_recovery_only_settings_0059_v1,

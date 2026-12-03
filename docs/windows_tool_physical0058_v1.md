@@ -77,10 +77,20 @@ prints them. It creates a NEW NTFS directory under LocalAppData with only the
 current user/System granted access. No machine policy or existing ACL changes.
 Configure each desired tool separately, using different loopback ports.
 The Demo wizard offers Standard (default) or the canonical HighVol Momentum
-profile. This only selects the new immutable configuration. It neither changes
-an existing Control policy nor bypasses complete reconciliation, flat start,
-the current policy pin or a separate manual Arm. HighVol uses the same risk,
-qualification, publication, recheck, reservation, intent and submission chain.
+profile. Both choices write a versioned risk preset to the new private Demo
+profile. Its limits include two open positions, 0.5% structural stop risk per
+trade, 1% aggregate stop risk, a USDT 300 margin bucket and a 60% aggregate
+margin ceiling. The 3x, 5x, 8x, 10x and 20x steps cap the leverage available to
+each risk tier. Each candidate must still meet the current portfolio limits.
+
+The preset enables the scoped risk calculation for native qualification. The
+calculation uses zero timed cooldown internally. Legacy automation keeps its
+existing timed cooldown and trade-count state. The preset requires complete
+reconciliation, a flat start, the corresponding Control policy pin and a
+separate manual Arm for execution. Earlier Demo profiles remain readable and
+require a new wizard profile to enter this native qualification path. HighVol
+uses the same risk, publication, recheck, reservation, intent and submission
+chain.
 
 ```powershell
 .\scripts\Install-CTCC-0058.ps1 -Mode Configure -Tool analysis -Port 8128 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
@@ -88,7 +98,8 @@ qualification, publication, recheck, reservation, intent and submission chain.
 .\scripts\Install-CTCC-0058.ps1 -Mode Configure -Tool live -Port 8130 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
 ```
 
-The wizard prints only the resulting private file locations. The local API
+The wizard prints the resulting private file locations and nonsecret setup
+status. The local API
 token remains in the private `api_token` file; paste it only into the local
 tool password field, never chat, a URL, logs or a report. The page holds it in
 memory. Notion worker flags default OFF; existing reviewed destination/token

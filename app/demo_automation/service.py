@@ -469,6 +469,7 @@ class SafeDemoAutomation:
     async def _arm_checked(
         self, generation: int, read_session: Any, structural_enabled: bool
     ) -> DemoAutomationStatus:
+        self._require_legacy_order_control()
         local_scope = None
         local_before = None
         initial_identity = None
@@ -844,6 +845,7 @@ class SafeDemoAutomation:
         return await self.status()
 
     async def clear_emergency_stop(self) -> DemoAutomationStatus:
+        self._require_legacy_order_control()
         if not self._recovered:
             raise DemoAutomationSafetyError("demo_automation_recovery_not_completed")
         generation = self._control_generation
@@ -927,6 +929,7 @@ class SafeDemoAutomation:
         return await self.status()
 
     async def start(self) -> DemoAutomationStatus:
+        self._require_legacy_order_control()
         self._clear_disabled_continuous_session_locks()
         self._ensure_execute_ready()
         if not self._recovered:
@@ -4031,8 +4034,20 @@ class SafeDemoAutomation:
             parsed = parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC)
 
+    def _native_order_control_required(self) -> bool:
+        return (
+            self.settings.ctcc_native_demo_manual_lifespan_0056_v1 is not False
+            or self.settings.ctcc_native_only_lifespan_v1 is not False
+        )
+
+    def _require_legacy_order_control(self) -> None:
+        if self._native_order_control_required():
+            raise DemoAutomationSafetyError("native_demo_owned_order_control_required")
+
     def _configuration_blockers(self) -> list[str]:
         blockers: list[str] = []
+        if self._native_order_control_required():
+            blockers.append("native_demo_owned_order_control_required")
         if (
             self.settings.okx_demo_capital_bucket_enabled
             and not self.settings.okx_demo_score_risk_enabled
@@ -4061,6 +4076,7 @@ class SafeDemoAutomation:
     def _ensure_execute_ready(
         self, *, allow_session_lock_refresh: bool = False
     ) -> None:
+        self._require_legacy_order_control()
         losses = self._loss_limit_reasons()
         if losses:
             self._state["lock_reasons"] = sorted(
