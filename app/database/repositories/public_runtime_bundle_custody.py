@@ -1068,6 +1068,7 @@ async def _current0055_custody_schema_identity(
     expected_head,
     report_only_0060=False,
     configuration_recovery_0061=False,
+    post_configuration_0062=False,
 ):
     """Unchanged actual55 metadata on THIS custody role, not a writer projection.
 
@@ -1087,6 +1088,7 @@ async def _current0055_custody_schema_identity(
     if expected_head not in ("0055", "0056", "0057", "0058", "0059") and not (
         (expected_head == "0060" and report_only_0060 is True)
         or (expected_head == "0061" and configuration_recovery_0061 is True)
+        or (expected_head == "0062" and post_configuration_0062 is True)
     ):
         deny()
     baseline = current55._required_baseline()
@@ -1250,7 +1252,11 @@ class RuntimeBundleCustodyRepository:
 
     @staticmethod
     async def _catalog(
-        session, *, report_only_0060=False, configuration_recovery_0061=False
+        session,
+        *,
+        report_only_0060=False,
+        configuration_recovery_0061=False,
+        post_configuration_0062=False,
     ):
         # This shared entry runs inside every controlled custody transaction,
         # before its first role/catalog query. Native caller/pooled settings
@@ -1258,12 +1264,18 @@ class RuntimeBundleCustodyRepository:
         if (
             type(report_only_0060) is not bool
             or type(configuration_recovery_0061) is not bool
-            or (report_only_0060 and configuration_recovery_0061)
+            or type(post_configuration_0062) is not bool
+            or sum(
+                (report_only_0060, configuration_recovery_0061, post_configuration_0062)
+            )
+            > 1
         ):
             raise RuntimeBundleCustodyError(
                 "runtime_bundle_custody_unavailable", diagnostic_category="role_query"
             )
-        if (report_only_0060 or configuration_recovery_0061) and (
+        if (
+            report_only_0060 or configuration_recovery_0061 or post_configuration_0062
+        ) and (
             await _catalog_query(
                 session,
                 text("SELECT pg_catalog.current_setting('transaction_read_only')"),
@@ -1346,6 +1358,7 @@ class RuntimeBundleCustodyRepository:
                 }
                 and not (migration_head == "0060" and report_only_0060)
                 and not (migration_head == "0061" and configuration_recovery_0061)
+                and not (migration_head == "0062" and post_configuration_0062)
             ):
                 raise RuntimeBundleCustodyError(
                     "runtime_bundle_custody_unavailable",
@@ -1364,6 +1377,10 @@ class RuntimeBundleCustodyRepository:
                 "runtime_bundle_custody_unavailable", diagnostic_category="role_query"
             )
         if (migration_head == "0061") != configuration_recovery_0061:
+            raise RuntimeBundleCustodyError(
+                "runtime_bundle_custody_unavailable", diagnostic_category="role_query"
+            )
+        if (migration_head == "0062") != post_configuration_0062:
             raise RuntimeBundleCustodyError(
                 "runtime_bundle_custody_unavailable", diagnostic_category="role_query"
             )
@@ -1427,6 +1444,7 @@ class RuntimeBundleCustodyRepository:
                             "0059",
                             "0060",
                             "0061",
+                            "0062",
                         }
                         else _INCOMING_CUSTODY_FK_SQL
                     ),
@@ -1434,7 +1452,16 @@ class RuntimeBundleCustodyRepository:
                 )
             ).all()
         )
-        if migration_head in {"0055", "0056", "0057", "0058", "0059", "0060", "0061"}:
+        if migration_head in {
+            "0055",
+            "0056",
+            "0057",
+            "0058",
+            "0059",
+            "0060",
+            "0061",
+            "0062",
+        }:
             current55_identity = await _current0055_custody_schema_identity(
                 session,
                 role,
@@ -1444,6 +1471,9 @@ class RuntimeBundleCustodyRepository:
                     {"configuration_recovery_0061": True}
                     if configuration_recovery_0061
                     else {}
+                ),
+                **(
+                    {"post_configuration_0062": True} if post_configuration_0062 else {}
                 ),
             )
             # Actual55/56 add no direct custody FK. Reuse only this unchanged

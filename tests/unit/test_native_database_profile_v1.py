@@ -209,3 +209,22 @@ def test_recovery_profile_keeps_exact_real_head_and_prior_role_grants():
     query = inherited.actor_catalog_sql(profiles.DB0061)
     assert "'schema','ctcc.collector_current0061.actual_inherited_catalog.v1'" in query
     assert "FROM public.alembic_version" in query
+
+
+def test_forward_profile_is_distinct_data_with_inherited_cold_catalog_and_acl():
+    names = ("demo_writer", "demo_custody", "demo_frame")
+    assert profiles.from_head("0062") is profiles.DB0062
+    assert profiles.grant_plan(profiles.DB0062, names) == profiles.grant_plan(
+        profiles.DB0061, names
+    )
+    assert len(profiles.grant_plan(profiles.DB0062, names)) == 46
+    assert profiles.reservation_update_body(
+        profiles.DB0062
+    ) == profiles.reservation_update_body(profiles.DB0061)
+    assert profiles.arguments(profiles.DB0062) == {"profile": profiles.DB0062}
+    query = inherited.actor_catalog_sql(profiles.DB0062)
+    assert "'schema','ctcc.collector_current0062.actual_inherited_catalog.v1'" in query
+    assert "'g12_0057'" in query
+    assert "'native_protective58'" in query
+    assert "qualification_native_retrospective_report_eligible_v60" in query
+    assert "FROM public.alembic_version" in query

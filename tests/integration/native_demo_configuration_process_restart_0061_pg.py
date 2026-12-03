@@ -14,6 +14,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -321,6 +324,99 @@ async def _snapshot(owner):
         )
         assert ledger is not None and len(history) >= 2
         return process, sha(peer), intent, control, event, history, shared, ledger
+
+
+async def _refuse_pending_operational_migration(owner, prepared):
+    from scripts import current0062_migration_pin
+
+    graph = ScriptDirectory.from_config(
+        current0062_migration_pin.successor_migration_config_v1(ROOT)
+    )
+    with pytest.raises(ValueError, match="operational62_local_state_unresolved"):
+        async with owner.begin() as connection:
+            await connection.run_sync(owner61._migrate_to, graph, "0061", "0062")
+    async with owner.begin() as connection:
+        assert (
+            await connection.scalar(
+                text("SELECT version_num FROM public.alembic_version")
+            )
+            == "0061"
+        )
+        assert await demo._cold_configuration_storage(connection) == (prepared, None)
+    return graph
+
+
+async def _assert_operational_migration_roundtrip(
+    owner, selected, graph, stopped, intent, result
+):
+    async def verify_retained_after_transition(head):
+        async with owner.begin() as connection:
+            assert (
+                await connection.scalar(
+                    text("SELECT version_num FROM public.alembic_version")
+                )
+                == head
+            )
+            assert await demo._cold_configuration_storage(connection) == (
+                intent,
+                result,
+            )
+            account_control = (
+                await connection.execute(
+                    text("""
+                    SELECT c.control_revision, c.emergency_stop, c.arm_request_id,
+                           c.arm_expires_at, s.account_revision, s.ledger_revision,
+                           s.claims_json, s.claims_sha256
+                    FROM public.demo_account_controls c
+                    JOIN public.qualification_account_scopes s USING (environment, account_id)
+                    WHERE c.environment='demo' AND c.account_id=:uid AND s.settlement_currency='USDT'
+                    """),
+                    {"uid": stopped.state.scope.account_id},
+                )
+            ).one()
+            assert tuple(account_control) == (
+                stopped.state.revision,
+                True,
+                None,
+                None,
+                0,
+                2,
+                None,
+                None,
+            )
+            shared_control = (
+                await connection.execute(
+                    text("""
+                    SELECT control_revision, armed, emergency_stop, locked, restart_latch_required
+                    FROM public.demo_automation_state WHERE id=1
+                    """)
+                )
+            ).one()
+            assert tuple(shared_control) == (2, False, True, True, True)
+
+    def downgrade_operational(connection):
+        migration = MigrationContext.configure(
+            connection,
+            opts={"fn": lambda heads, _: graph._downgrade_revs("0061", heads)},
+        )
+        assert migration.get_current_heads() == ("0062",)
+        with Operations.context(migration), migration.begin_transaction():
+            migration.run_migrations()
+
+    async with owner.begin() as connection:
+        await connection.run_sync(owner61._migrate_to, graph, "0061", "0062")
+    await verify_retained_after_transition("0062")
+    async with owner.begin() as connection:
+        await connection.run_sync(downgrade_operational)
+    await verify_retained_after_transition("0061")
+    async with owner.begin() as connection:
+        await connection.run_sync(owner61._migrate_to, graph, "0061", "0062")
+    await verify_retained_after_transition("0062")
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.from_head("0062")
+    )
+    assert roles.observation.database_head == "0062"
+    assert roles.startup_admission is roles.execution_authority is False
 
 
 async def _restart_database(endpoint):

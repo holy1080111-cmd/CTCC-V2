@@ -38,6 +38,7 @@ COPY migrations ./migrations
 COPY migrations_successor ./migrations_successor
 COPY migrations_report_successor ./migrations_report_successor
 COPY migrations_configuration_successor ./migrations_configuration_successor
+COPY migrations_operational_successor ./migrations_operational_successor
 COPY alembic.ini ./
 COPY tests ./tests
 COPY scripts ./scripts

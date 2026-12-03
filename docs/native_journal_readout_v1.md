@@ -68,6 +68,20 @@ A cold result records no attempt in the CTCC ledger.
 Attempted, verified-pending and unknown configurations remain held. Stop stays
 active. Exchange flatness requires its own account reconciliation.
 
+### Stopped database transition after recovery
+
+The explicit DB0062 migration graph extends DB0061. The owner transaction
+locks the version and exposure tables, checks both persisted Stop latches and
+the Control journal head, and requires the absence of active local exposure,
+reservations and configuration intents. It verifies the installed recovery,
+protection and reporting definitions. The only data change is the Alembic
+revision. Returning to DB0061 has the same stopped-state requirements and
+preserves the cold result.
+
+DB0062 identifies a locally reconciled database at the time of migration. Live
+account reconciliation and normal service admission still require separate
+checks. The standard installer and default Alembic graph remain on DB0058.
+
 Validation is scoped: 37 local DATA/HTTP/UI contract tests and nine executable
 synthetic DOM scenarios passed without database or exchange requests. The local
 SQL query still requires the final isolated PostgreSQL integration run; these

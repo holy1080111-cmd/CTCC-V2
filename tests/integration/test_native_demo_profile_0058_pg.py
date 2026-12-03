@@ -1431,6 +1431,9 @@ async def test_actual0058_prepared_leverage_cold_recovery_at_0061(
 ):
     """Persist under 0058, abandon process handles, restore only the no-send ledger."""
     from scripts import native_owner_upgrade_0061_v1 as owner61
+    from tests.integration import (
+        native_demo_configuration_process_restart_0061_pg as recovery,
+    )
 
     owner, selected, names = _actual58_demo_lab
     roles = await observe_restricted_native_roles_0056_witness_v1(
@@ -1474,6 +1477,9 @@ async def test_actual0058_prepared_leverage_cold_recovery_at_0061(
         owner, names, owner61
     )
     assert retained == saved
+    operational_graph = await recovery._refuse_pending_operational_migration(
+        owner, saved
+    )
     with pytest.raises(cold.NativeLeverageColdConfigurationRefused):
         await cold.reconcile_expired_prepared_leverage_configuration_0061_v1(
             selected, roles, scope, intent_id
@@ -1555,6 +1561,10 @@ async def test_actual0058_prepared_leverage_cold_recovery_at_0061(
             == "0061"
         )
         assert await _cold_configuration_storage(connection) == (prepared_after, result)
+
+    await recovery._assert_operational_migration_roundtrip(
+        owner, selected, operational_graph, stopped, prepared_after, result
+    )
 
 
 async def test_actual0058_native_g12_custody_six_sessions_keep_real_head(

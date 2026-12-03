@@ -9,6 +9,7 @@ import pytest
 from alembic.script import ScriptDirectory
 
 from scripts import current0061_migration_pin as pin
+from scripts import current0062_migration_pin as operational_pin
 from scripts.verify_migration_identity import source_identity
 
 migration = import_module(
@@ -16,6 +17,19 @@ migration = import_module(
 )
 ROOT = Path(__file__).resolve().parents[2]
 ZERO_ROWS_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+def test_operational_transition_is_an_explicit_single_edge_after_cold_recovery():
+    config = operational_pin.successor_migration_config_v1(ROOT)
+    graph = ScriptDirectory.from_config(config)
+    assert graph.get_heads() == ["0062"]
+    transition = graph.get_revision("0062")
+    assert transition.down_revision == "0061"
+    assert Path(transition.path) == ROOT / operational_pin.MIGRATION_PATH
+    assert ScriptDirectory.from_config(
+        pin.successor_migration_config_v1(ROOT)
+    ).get_heads() == ["0061"]
+    assert source_identity(ROOT).head == "0058"
 
 
 class OwnerFixture:

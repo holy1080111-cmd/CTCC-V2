@@ -29,7 +29,7 @@ def catalog_sql(profile):
     """Select the physical report functions for one explicit database head."""
     if profile in (profiles.DB0058, profiles.DB0059):
         return CATALOG_SQL
-    if profile not in (profiles.DB0060, profiles.DB0061):
+    if profile not in (profiles.DB0060, profiles.DB0061, profiles.DB0062):
         _deny()
     old = ancestor._NEW_FUNCTIONS
     if CATALOG_SQL.count(old) != 1:
@@ -47,9 +47,10 @@ def observe_catalog(
         profiles.DB0059,
         profiles.DB0060,
         profiles.DB0061,
+        profiles.DB0062,
     ):
         _deny()
-    if profile in (profiles.DB0060, profiles.DB0061):
+    if profile in (profiles.DB0060, profiles.DB0061, profiles.DB0062):
         retrospective60.statements()
         if type(writer) is not int or not 0 < writer < 2**32 or writer == owner:
             _deny()
@@ -77,7 +78,7 @@ def observe_catalog(
             args,
             returns,
             retrospective60.ELIGIBLE_SQL
-            if profile in (profiles.DB0060, profiles.DB0061)
+            if profile in (profiles.DB0060, profiles.DB0061, profiles.DB0062)
             and name == "qualification_native_report_eligible_v55"
             else current.ELIGIBLE_SQL
             if name == "qualification_native_report_eligible_v55"
@@ -87,7 +88,7 @@ def observe_catalog(
         )
         for name, args, returns, sql, delimiter, public in schema.FUNCTIONS
     )
-    if profile in (profiles.DB0060, profiles.DB0061):
+    if profile in (profiles.DB0060, profiles.DB0061, profiles.DB0062):
         specs += (
             (
                 retrospective60.FUNCTION,
@@ -120,7 +121,7 @@ def observe_catalog(
         if public:
             acl.insert(0, [0, owner, "EXECUTE", False])
         if (
-            profile in (profiles.DB0060, profiles.DB0061)
+            profile in (profiles.DB0060, profiles.DB0061, profiles.DB0062)
             and row["name"] == retrospective60.FUNCTION
         ):
             acl.append([writer, owner, "EXECUTE", False])

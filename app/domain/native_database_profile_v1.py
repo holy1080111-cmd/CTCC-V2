@@ -15,6 +15,7 @@ class NativeDatabaseProfileV1(Enum):
     DB0059 = "0059"
     DB0060 = "0060"
     DB0061 = "0061"
+    DB0062 = "0062"
 
 
 DB0056 = NativeDatabaseProfileV1.DB0056
@@ -23,6 +24,7 @@ DB0058 = NativeDatabaseProfileV1.DB0058
 DB0059 = NativeDatabaseProfileV1.DB0059
 DB0060 = NativeDatabaseProfileV1.DB0060
 DB0061 = NativeDatabaseProfileV1.DB0061
+DB0062 = NativeDatabaseProfileV1.DB0062
 
 
 def checked(profile: NativeDatabaseProfileV1) -> NativeDatabaseProfileV1:
@@ -44,6 +46,7 @@ def from_head(value: str) -> NativeDatabaseProfileV1:
         "0059",
         "0060",
         "0061",
+        "0062",
     ):
         raise ValueError("native_database_profile_unsupported") from None
     return NativeDatabaseProfileV1(value)
@@ -52,7 +55,7 @@ def from_head(value: str) -> NativeDatabaseProfileV1:
 def reservation_update_body(profile: NativeDatabaseProfileV1) -> str:
     """Exact source pin, meaningful only inside a genuine held catalog check."""
     checked(profile)
-    if profile in (DB0059, DB0060, DB0061):
+    if profile in (DB0059, DB0060, DB0061, DB0062):
         from app.domain.native_retrospective_oco_schema_v59 import CURRENT_BODY_SHA256
     elif profile is DB0058:
         from app.domain.native_protective_hold_schema_v58 import CURRENT_BODY_SHA256
@@ -91,14 +94,14 @@ def grant_plan(profile, names):
     plan = inherited + lifecycle
     if len(plan) != 42:
         raise ValueError("native_database_profile_acl_changed") from None
-    if profile in (DB0057, DB0058, DB0059, DB0060, DB0061):
+    if profile in (DB0057, DB0058, DB0059, DB0060, DB0061, DB0062):
         from scripts import current0057_native_g12_acl_v1 as successor
 
         checked_previous, delta = successor._plans(*names)
         if checked_previous != plan or len(delta) != 2:
             raise ValueError("native_database_profile_acl_changed") from None
         plan += delta
-    if profile in (DB0059, DB0060, DB0061):
+    if profile in (DB0059, DB0060, DB0061, DB0062):
         from app.domain import native_retrospective_oco_schema_v59 as closure
         from scripts.current0055_runtime_grants import _Grant
 
@@ -110,7 +113,7 @@ def grant_plan(profile, names):
                 names[0],
             ),
         )
-    if profile in (DB0060, DB0061):
+    if profile in (DB0060, DB0061, DB0062):
         from app.domain import native_retrospective_report_schema_v60 as reporting
         from scripts.current0055_runtime_grants import _Grant
 
@@ -147,7 +150,7 @@ async def require_exact_acl(
             read_only=read_only,
             **(
                 {"profile": profile}
-                if profile in (DB0058, DB0059, DB0060, DB0061)
+                if profile in (DB0058, DB0059, DB0060, DB0061, DB0062)
                 else {}
             ),
         )
@@ -164,18 +167,22 @@ def require_migration(profile, source: Path):
     from scripts.verify_migration_identity import source_identity
 
     identity = source_identity(source)
-    if profile in (DB0059, DB0060, DB0061):
+    if profile in (DB0059, DB0060, DB0061, DB0062):
         from scripts.current0059_migration_pin import successor_migration_config_v1
 
         successor_migration_config_v1(source)
-    if profile in (DB0060, DB0061):
+    if profile in (DB0060, DB0061, DB0062):
         from scripts.current0060_migration_pin import successor_migration_config_v1
 
         successor_migration_config_v1(source)
-    if profile is DB0061:
+    if profile in (DB0061, DB0062):
         from scripts import current0061_migration_pin as cold
 
         cold.successor_migration_config_v1(source)
+    if profile is DB0062:
+        from scripts import current0062_migration_pin as operational
+
+        operational.successor_migration_config_v1(source)
     choices = {DB0056: previous, DB0057: successor, DB0058: protective}
     actual = from_head(identity.head)
     if actual not in choices:
@@ -193,7 +200,7 @@ def require_migration(profile, source: Path):
         or len(files) != expected.MIGRATION_INVENTORY_COUNT
         or tuple(choices).index(actual)
         < tuple(choices).index(
-            DB0058 if profile in (DB0059, DB0060, DB0061) else profile
+            DB0058 if profile in (DB0059, DB0060, DB0061, DB0062) else profile
         )
         or source_identity(source) != identity
     ):
