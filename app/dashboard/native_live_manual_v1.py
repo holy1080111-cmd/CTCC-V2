@@ -91,7 +91,12 @@ padding:18px 0}dl{display:grid;grid-template-columns:140px 1fr;gap:10px}dd{margi
 </main><script nonce="__NONCE__">
 'use strict';
 const el=id=>document.getElementById(id);
-let current=null,timer=null,busy=false;
+ let current=null,timer=null,busy=false,stopping=false,statusKnown=false;
+ let issuedRevision=0,visibleRevision=0,stopIntent=null;
+ const activeStates=new Set(['PREPARING_READ_ONLY','AWAITING_HUMAN_ARM','RUNNING_ONCE',
+  'STOP_REQUESTED','RECONCILING_READ_ONLY']);
+ const terminalStates=new Set(['ZERO_FILL_FLAT','PROTECTED_HOLD','UNCERTAIN','RECONCILED_FLAT',
+  'WAIT','CANCELLED','EXPIRED','STOPPED_BEFORE_ARM']);
 const names={NOT_CHECKED:'尚未檢查',CHECKING_PRIVATE_SETUP:'正在檢查私人設定',
 NOT_CONFIGURED:'尚未完成 Live 私人設定',PRIVATE_SETUP_OR_STOP_UNCONFIRMED:'設定或停止狀態尚未確認',
 STOPPED_DEFAULT_OFF:'已確認停止，Live 預設關閉',PREPARING_READ_ONLY:'正在讀取並準備授權',
@@ -104,6 +109,15 @@ STOPPED_BEFORE_ARM:'已停止，未送出訂單'};
 const label=value=>names[value]||'狀態尚未確認';
 function clearPhrases(){for(const id of ['armPhrase','clearPhrase','exitPhrase'])el(id).value='';}
 function notice(text){el('notice').textContent=text;}
+ function activeOperation(){
+  const job=current?.job;
+  return job&&activeStates.has(job.status)?job.operation_id:null;
+ }
+ function visibleChallenge(){
+  const job=current?.job;
+  return statusKnown&&!stopping&&job?.operation_id!==stopIntent&&
+   job?.status==='AWAITING_HUMAN_ARM'?job.challenge:null;
+ }
 async function api(path,body){
  const token=el('token').value;if(!token)throw new Error('請先輸入本機工具存取密碼。');
  const response=await fetch('/api/live-tool/'+path,{method:body===undefined?'GET':'POST',
@@ -115,20 +129,29 @@ async function api(path,body){
  return await response.json();
 }
 function refreshButtons(){
- const active=!!(current&&current.job&&['PREPARING_READ_ONLY','AWAITING_HUMAN_ARM',
-  'RUNNING_ONCE','STOP_REQUESTED','RECONCILING_READ_ONLY'].includes(current.job.status));
- el('prepare').disabled=busy||active||!current?.startup_inhibit_confirmed;
- el('check').disabled=busy||active;el('stop').disabled=busy||!active;
- const c=current?.job?.challenge;
- el('approve').disabled=busy||!c||current.job.status!=='AWAITING_HUMAN_ARM'||
+  const active=activeOperation()!==null,c=visibleChallenge();
+  el('prepare').disabled=busy||stopping||active||!statusKnown||!current?.startup_inhibit_confirmed;
+  el('check').disabled=busy||stopping||active;
+  el('stop').disabled=stopping||!active||current.job.status==='STOP_REQUESTED';
+  el('approval').hidden=!c;
+  el('approve').disabled=busy||!c||
   el('armPhrase').value!==c.arm_phrase||el('clearPhrase').value!==c.clear_stop_phrase||
   el('exitPhrase').value!==c.controlled_exit_phrase;
 }
-function render(value){
+ function scheduleStatus(){
+  if(timer!==null)clearTimeout(timer);
+  timer=activeOperation()!==null&&!stopping?setTimeout(poll,1500):null;
+ }
+ function render(value,revision){
+  if(revision<visibleRevision)return;
+  const job=value?.job;
+  if(value?.execution_authority!==false||typeof value.startup_inhibit_confirmed!=='boolean'||
+     (job!==null&&(!job||typeof job.operation_id!=='string'||!/^[a-f0-9]{32}$/.test(job.operation_id)||
+       (!activeStates.has(job.status)&&!terminalStates.has(job.status)))))throw new Error('狀態尚未確認。');
+  visibleRevision=revision;statusKnown=true;
  const previous=current?.job?.challenge?.challenge_id;current=value;
- const job=value.job,c=job?.challenge;el('state').textContent=label(job?.status||value.setup_status);
+  const c=visibleChallenge();el('state').textContent=label(job?.status||value.setup_status);
  if(previous!==c?.challenge_id)clearPhrases();
- el('approval').hidden=!c||job.status!=='AWAITING_HUMAN_ARM';
  if(c){el('account').textContent=c.account_label;el('trade').textContent=c.instrument_id+' · '+
   (c.direction==='long'?'做多':'做空');
   el('caps').textContent='單筆風險 '+c.caps[0]+' USDT；總風險 '+c.caps[1]+
@@ -143,25 +166,48 @@ function render(value){
   '。保護：'+(job.result.protection_verified===true?'已確認':'未確認')+
   '；停止狀態：'+(job.result.emergency_stop===true?'已停止':'尚未確認'):''):
   '尚未執行。Micro Live 驗收尚未完成。';
- refreshButtons();if(timer)clearTimeout(timer);
- if(job&&['PREPARING_READ_ONLY','AWAITING_HUMAN_ARM','RUNNING_ONCE','STOP_REQUESTED',
-  'RECONCILING_READ_ONLY'].includes(job.status))timer=setTimeout(poll,1500);
+  refreshButtons();scheduleStatus();
 }
-async function poll(){try{render(await api('status'));}catch(e){notice(e.message);}}
-async function action(fn){if(busy)return;busy=true;refreshButtons();
- try{await fn();notice('已更新。');}catch(e){notice(e.message);}
+ function showUnknown(revision,message){
+  if(revision<visibleRevision)return;
+  visibleRevision=revision;statusKnown=false;clearPhrases();
+  el('state').textContent=label(null);notice(message);refreshButtons();scheduleStatus();
+ }
+ async function poll(){
+  if(stopping)return;
+  const revision=++issuedRevision;
+  try{render(await api('status'),revision);}
+  catch(e){showUnknown(revision,e.message);}
+ }
+ async function action(fn){if(busy||stopping)return;busy=true;refreshButtons();
+  const revision=++issuedRevision;
+  try{await fn(revision);if(revision>=visibleRevision)notice('已更新。');}
+  catch(e){showUnknown(revision,e.message);}
  finally{busy=false;refreshButtons();}}
-el('check').addEventListener('click',()=>action(async()=>render(await api('check-setup',{}))));
-el('refresh').addEventListener('click',()=>action(poll));
-el('prepare').addEventListener('click',()=>action(async()=>render(await api('prepare',{
+ async function stop(){
+  if(el('stop').disabled)return;
+  const operation_id=activeOperation(),revision=++issuedRevision;
+  // Earlier requests cannot restore the challenge while Stop is unresolved.
+  stopping=true;stopIntent=operation_id;visibleRevision=revision;statusKnown=false;
+  clearPhrases();refreshButtons();scheduleStatus();
+  try{
+   const value=await api('stop',{operation_id});
+   if(value?.job?.operation_id!==operation_id||(value.job.status!=='STOP_REQUESTED'&&!terminalStates.has(value.job.status)))
+    throw new Error('停止狀態尚未確認。');
+   render(value,revision);notice('已更新。');
+  }catch(_){showUnknown(revision,'停止狀態尚未確認。請更新狀態或重新要求停止。');}
+  finally{stopping=false;refreshButtons();scheduleStatus();}
+ }
+ el('check').addEventListener('click',()=>action(async revision=>render(await api('check-setup',{}),revision)));
+ el('refresh').addEventListener('click',poll);
+ el('prepare').addEventListener('click',()=>action(async revision=>render(await api('prepare',{
  instrument_id:el('instrument').value,strategy:el('strategy').value,direction:el('direction').value,
- controlled_exit_requested:el('exitRequested').checked}))));
-el('approve').addEventListener('click',()=>action(async()=>{
+  controlled_exit_requested:el('exitRequested').checked}),revision)));
+ el('approve').addEventListener('click',()=>action(async revision=>{
  const job=current.job,body={operation_id:job.operation_id,challenge_id:job.challenge.challenge_id,
   arm_phrase:el('armPhrase').value,clear_stop_phrase:el('clearPhrase').value,
-  controlled_exit_phrase:el('exitPhrase').value};clearPhrases();render(await api('approve',body));}));
-el('stop').addEventListener('click',()=>action(async()=>{
- clearPhrases();render(await api('stop',{operation_id:current.job.operation_id}));}));
+   controlled_exit_phrase:el('exitPhrase').value};clearPhrases();render(await api('approve',body),revision);}));
+ el('stop').addEventListener('click',stop);
 for(const id of ['armPhrase','clearPhrase','exitPhrase'])el(id).addEventListener('input',refreshButtons);
 el('readJournal').addEventListener('click',()=>action(async()=>{
  const data=await api('journal');el('journalRows').replaceChildren();
@@ -169,8 +215,8 @@ el('readJournal').addEventListener('click',()=>action(async()=>{
  for(const row of data.items){const article=document.createElement('article'),title=document.createElement('p'),
   identity=document.createElement('p'),button=document.createElement('button');
   title.textContent=label(row.status);identity.className='mono';identity.textContent=row.reservation_id;
-  button.textContent='重新讀取並對帳';button.addEventListener('click',()=>action(async()=>
-   render(await api('reconcile',{reservation_id:row.reservation_id}))));
+   button.textContent='重新讀取並對帳';button.addEventListener('click',()=>action(async revision=>
+    render(await api('reconcile',{reservation_id:row.reservation_id}),revision)));
   article.append(title,identity,button);el('journalRows').append(article);}
 }));
 window.addEventListener('pagehide',()=>{clearPhrases();el('token').value='';if(timer)clearTimeout(timer);});
