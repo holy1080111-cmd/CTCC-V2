@@ -534,6 +534,73 @@ def test_runtime_operation_lock_excludes_second_process_and_recovers_after_exit(
         assert (tmp_path / "runtime-operation.lock").is_file()
 
 
+@pytest.mark.parametrize(("resolve", "exit_code"), [(False, 0), (True, 3)])
+def test_packaged_configuration_recovery_holds_runtime_lock_and_preserves_exit_code(
+    tmp_path, monkeypatch, capsys, resolve, exit_code
+):
+    from scripts import recover_native_demo_leverage_0061_v1 as recovery
+
+    source = tmp_path / "source"
+    intent = "1" * 64
+    doc = document("demo-recovery", package_root=str(tmp_path))
+    monkeypatch.setattr(launcher, "configure_process", Mock(return_value=doc))
+    monkeypatch.setattr(tool, "_SOURCE", source)
+    monkeypatch.setattr(
+        launcher.sys, "executable", str(tmp_path / "runtime/Scripts/python.exe")
+    )
+    monkeypatch.setattr(launcher.sys, "prefix", str(tmp_path / "runtime"))
+    dependencies = Mock()
+    monkeypatch.setattr(tool, "verify_dependencies", dependencies)
+    monkeypatch.setattr(launcher, "build_tool", Mock(side_effect=AssertionError))
+
+    def recover(args):
+        dependencies.assert_called_once_with(tmp_path)
+        with pytest.raises(OSError), launcher.runtime_lock(tmp_path):
+            pytest.fail("configuration recovery did not hold the runtime lock")
+        assert args == ["--intent-id", intent] + (["--resolve"] if resolve else [])
+        return exit_code
+
+    run = Mock(side_effect=recover)
+    monkeypatch.setattr(recovery, "main", run)
+    arguments = [
+        "--profile",
+        str(tmp_path / "private.json"),
+        "--configuration-intent-id",
+        intent,
+    ]
+    if resolve:
+        arguments.append("--resolve-configuration")
+    assert launcher.main(arguments) == exit_code
+    run.assert_called_once()
+    launcher.build_tool.assert_not_called()
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("profile_mode", "arguments"),
+    [
+        ("demo-recovery", ["--check", "--resolve-configuration"]),
+        ("demo-recovery", ["--configuration-intent-id", "not-an-intent"]),
+        (
+            "demo-recovery",
+            ["--configuration-intent-id", "a" * 64, "--desktop-readiness-stdin"],
+        ),
+        ("demo", ["--configuration-intent-id", "a" * 64]),
+        ("analysis", ["--configuration-intent-id", "a" * 64]),
+        ("live", ["--configuration-intent-id", "a" * 64]),
+    ],
+)
+def test_configuration_recovery_refuses_wrong_action_or_profile(
+    tmp_path, monkeypatch, capsys, profile_mode, arguments
+):
+    monkeypatch.setattr(launcher, "configure_process", lambda _: document(profile_mode))
+    verify = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(tool, "verify_dependencies", verify)
+    assert launcher.main(["--profile", str(tmp_path / "private.json"), *arguments]) == 1
+    verify.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["status"] == "REFUSED"
+
+
 def test_invalid_cli_refusal_does_not_echo_private_values(capsys):
     assert (
         tool.main(

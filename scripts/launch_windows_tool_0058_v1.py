@@ -1,4 +1,4 @@
-"""Launch one fixed loopback tool from its verified private release profile."""
+"""Run an installed tool from its verified private release profile."""
 
 from __future__ import annotations
 
@@ -301,10 +301,16 @@ def main(arguments=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--serve", action="store_true")
+    mode.add_argument("--configuration-intent-id")
+    parser.add_argument("--resolve-configuration", action="store_true")
     parser.add_argument("--desktop-readiness-stdin", action="store_true")
     args = parser.parse_args(arguments)
     try:
         package.need(not args.desktop_readiness_stdin or args.serve)
+        intent_id = args.configuration_intent_id
+        package.need(not args.resolve_configuration or intent_id is not None)
+        if intent_id is not None:
+            package.need(re.fullmatch(r"[a-f0-9]{64}", intent_id) is not None)
         # FileIO.readline does not read beyond the startup frame into the
         # control channel. Everything after that frame must be EOF.
         desktop_pipe = sys.stdin.buffer.raw if args.desktop_readiness_stdin else None
@@ -318,6 +324,7 @@ def main(arguments=None):
 
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])
         document = configure_process(profile)
+        package.need(intent_id is None or document["mode"] == "demo-recovery")
         if startup is not None:
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])
         root = Path(document["package_root"])
@@ -330,6 +337,15 @@ def main(arguments=None):
         )
         package.verify_dependencies(root)
         with runtime_lock(root):
+            if intent_id is not None:
+                from scripts.recover_native_demo_leverage_0061_v1 import (
+                    main as recover_configuration,
+                )
+
+                recovery_arguments = ["--intent-id", intent_id]
+                if args.resolve_configuration:
+                    recovery_arguments.append("--resolve")
+                return recover_configuration(recovery_arguments)
             print(
                 package.canonical(
                     {

@@ -44,15 +44,27 @@ requirements still apply. The upgrade only carries an unresolved configuration
 when the original intent is expired, prepared and has neither an attempt nor
 a result, and the immutable Control journal proves a subsequent Stop.
 
-The recovery command takes the full intent ID shown in the journal. Run
-`python -m scripts.recover_native_demo_leverage_0061_v1 --intent-id <id> --resolve`
-from the exact source with the configured private Demo settings and restricted
-writer. It verifies the signed Demo account identity, the held database role,
+The recovery command takes the full intent ID shown in the journal. On Windows,
+use the installed release and its private `demo-recovery` profile.
+
+```powershell
+.\scripts\Install-CTCC-0058.ps1 -Mode RecoverConfiguration -Tool demo-recovery -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $DemoRecoveryProfile -ConfigurationIntentId $IntentId
+```
+
+This reads back an already committed result. Add `-ResolveConfiguration` to
+append one result. Exit code `3` means the outcome requires an independent
+readback. Run the command again with `-ResolveConfiguration` omitted. The
+launcher verifies the release, its installed dependencies and the private
+profile, then holds the runtime lock during recovery.
+
+From an exact source checkout with private Demo settings and the restricted
+writer, the same entry is `python -m scripts.recover_native_demo_leverage_0061_v1 --intent-id <id>`.
+Its explicit write flag is `--resolve`. Recovery verifies the signed Demo
+account identity, the held database role,
 the original intent, the absence of an attempt and the persisted Stop before
 it appends a result. An independent transaction reads back the committed result.
 
-Omit `--resolve` to observe an already committed result, including after an
-uncertain commit. A cold result records no attempt in the CTCC ledger.
+A cold result records no attempt in the CTCC ledger.
 Attempted, verified-pending and unknown configurations remain held. Stop stays
 active. Exchange flatness requires its own account reconciliation.
 

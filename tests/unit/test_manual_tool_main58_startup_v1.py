@@ -1,5 +1,6 @@
 """Actual ASGI lifespan/router composition with synthetic lower source seams."""
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,6 +10,7 @@ import pytest
 from app import main
 from app.api.routers import demo_automation as routes
 from app.core import native_manual_demo_lifespan_0056_v1 as startup
+from scripts.verify_migration_identity import database_head
 from tests.unit.test_native_journal_api_v1 import response
 from tests.unit.test_native_manual_demo_http_0056_v1 import TOKEN, app
 
@@ -89,13 +91,14 @@ async def test_unknown_head_never_exposes_manual_journal_or_ready(monkeypatch, h
         ("0059", "ctcc_db0059_requires_recovery_only_profile"),
         ("0060", "ctcc_db0060_requires_report_only_profile"),
         ("0061", "ctcc_db0061_requires_configuration_recovery_profile"),
+        ("0062", "ctcc_venue_database_profile_unsupported"),
+        ("0057", "ctcc_venue_database_profile_unsupported"),
+        ("0017", "ctcc_venue_database_profile_unsupported"),
     ),
 )
 async def test_general_venue_lifespan_cannot_open_non_trading_head(
     monkeypatch, head, code
 ):
-    from contextlib import asynccontextmanager
-
     instance = app(monkeypatch, ready=False)
     main.settings.ctcc_native_demo_manual_lifespan_0056_v1 = False
     connect = AsyncMock(return_value=head)
@@ -116,3 +119,16 @@ async def test_general_venue_lifespan_cannot_open_non_trading_head(
     connect.assert_awaited_once()
     dispose.assert_awaited_once()
     venue_startup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_general_venue_schema_accepts_the_current_database(monkeypatch):
+    read = AsyncMock(return_value="0058")
+
+    @asynccontextmanager
+    async def open_database():
+        yield SimpleNamespace(run_sync=read)
+
+    monkeypatch.setattr(main, "engine", SimpleNamespace(connect=open_database))
+    await main._require_general_venue_schema()
+    read.assert_awaited_once_with(database_head)

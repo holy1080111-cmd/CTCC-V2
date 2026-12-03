@@ -1,11 +1,13 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'Launch', 'Upgrade', 'Rollback')]
+    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
     [string] $Mode = 'Plan',
     [Parameter(Mandatory = $true)] [string] $PackageRoot,
     [string] $PackageIdentitySha256,
     [string] $Wheelhouse,
     [string] $ProfileFile,
+    [string] $ConfigurationIntentId,
+    [switch] $ResolveConfiguration,
     [ValidateSet('analysis', 'demo', 'demo-recovery', 'live', 'paper')] [string] $Tool = 'analysis',
     [ValidateRange(1024, 65535)] [int] $Port = 8128,
     [string] $Python = 'python.exe',
@@ -25,6 +27,13 @@ function Invoke-CTCCPython {
 }
 
 try {
+    if ($Mode -eq 'RecoverConfiguration') {
+        if ($Tool -ne 'demo-recovery' -or $ConfigurationIntentId -cnotmatch '\A[a-f0-9]{64}\z' -or [string]::IsNullOrWhiteSpace($ProfileFile)) {
+            throw 'CTCC_STOP:CONFIGURATION_RECOVERY_PROFILE_OR_INTENT_REQUIRED'
+        }
+    } elseif ($PSBoundParameters.ContainsKey('ConfigurationIntentId') -or $ResolveConfiguration) {
+        throw 'CTCC_STOP:CONFIGURATION_RECOVERY_MODE_REQUIRED'
+    }
     if ($Mode -in @('Plan', 'Stage', 'Upgrade')) {
         # Upgrade stages a DIFFERENT directory. It never activates a profile,
         # migrates a DB, touches old files, rolls policy out or restores Arm.
@@ -53,6 +62,15 @@ try {
         exit 0
     }
     if ([string]::IsNullOrWhiteSpace($ProfileFile)) { throw 'CTCC_STOP:PRIVATE_PROFILE_REQUIRED' }
+    if ($Mode -eq 'RecoverConfiguration') {
+        $RecoveryArguments = @('--profile', ([IO.Path]::GetFullPath($ProfileFile)), '--configuration-intent-id', $ConfigurationIntentId)
+        if ($ResolveConfiguration) { $RecoveryArguments += '--resolve-configuration' }
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $RuntimePython '-I' '-B' '-c' $Bridge $RuntimeSource 'scripts.launch_windows_tool_0058_v1' @RecoveryArguments
+        $RecoveryExitCode = $LASTEXITCODE
+        if ($RecoveryExitCode -notin @(0, 1, 3)) { throw 'CTCC_STOP:CONFIGURATION_RECOVERY_UNEXPECTED_EXIT' }
+        exit $RecoveryExitCode
+    }
     $Operation = if ($Mode -eq 'Check') { '--check' } else { '--serve' }
     $Launcher = if ($Tool -eq 'paper') { 'scripts.run_paper58_owned_v1' } else { 'scripts.launch_windows_tool_0058_v1' }
     Invoke-CTCCPython $RuntimePython $RuntimeSource $Launcher @('--profile', ([IO.Path]::GetFullPath($ProfileFile)), $Operation)

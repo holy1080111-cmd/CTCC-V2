@@ -35,6 +35,7 @@ submission_outbox_runtime = SubmissionOutboxRuntime(settings)
 
 
 async def _require_general_venue_schema():
+    from scripts.current0058_migration_pin import HEAD
     from scripts.verify_migration_identity import database_head
 
     try:
@@ -48,6 +49,8 @@ async def _require_general_venue_schema():
         raise RuntimeError("ctcc_db0060_requires_report_only_profile")
     if head == "0061":
         raise RuntimeError("ctcc_db0061_requires_configuration_recovery_profile")
+    if head != HEAD:
+        raise RuntimeError("ctcc_venue_database_profile_unsupported")
 
 
 @asynccontextmanager
