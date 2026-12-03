@@ -246,7 +246,15 @@ def _ready_document(closure_data, forensic_id, policy_sha):
     }
 
 
-async def _replay_spool(session, spool, data):
+async def _replay_spool(session, spool, data, *, physical_head="0060"):
+    _need(type(physical_head) is str and physical_head in ("0060", "0064"))
+    eligibility = _ELIGIBLE
+    if physical_head == "0064":
+        from app.domain.native_retained_report_schema_v64 import REPORT_FUNCTION
+
+        eligibility = text(
+            f"SELECT public.{REPORT_FUNCTION}(:oid,:rid,:report,:policy)"
+        )
     _need(type(spool) is Spool and spool.eligible is True)
     following = data.rows[data.closure_index + 1 :]
     _need(len(following) == 2)
@@ -274,7 +282,7 @@ async def _replay_spool(session, spool, data):
             ready.outcome_id, report_sha, policy_sha, queue(spool.queue_namespace)
         )
         and await session.scalar(
-            _ELIGIBLE,
+            eligibility,
             {
                 "oid": ready.outcome_id,
                 "rid": spool.reservation_id,
@@ -296,12 +304,17 @@ async def _replay_spool(session, spool, data):
     return ready, view, policy
 
 
-async def replay_retrospective_terminal_spool_data_v60(session, spool):
+async def replay_retrospective_terminal_spool_data_v60(
+    session, spool, *, physical_head="0060"
+):
     """Call only inside the exact verified reporting writer transaction."""
     _need(type(spool) is Spool and spool.eligible is True)
     _, reservation = await _lock_stopped_scope(session, spool.reservation_id)
     return await _replay_spool(
-        session, spool, await _load_closure_report(session, reservation)
+        session,
+        spool,
+        await _load_closure_report(session, reservation),
+        physical_head=physical_head,
     )
 
 

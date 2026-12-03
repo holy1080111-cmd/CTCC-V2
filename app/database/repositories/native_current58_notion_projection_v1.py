@@ -1,5 +1,7 @@
 """Exact restricted projection DATA for the one-use Notion issuer."""
 
+from contextlib import AsyncExitStack, asynccontextmanager
+
 from sqlalchemy import select, text
 
 from app.core import native_locked_demo_control_0056_v1 as locked
@@ -80,14 +82,24 @@ async def read_retrospective63_notion_projection_v1(binding, *, key):
         raise Current58NotionProjectionRefused(stage[0]) from None
 
 
+async def read_retrospective64_notion_projection_v1(binding, *, key):
+    """Read a retained v60 report in a verified stopped DB0064 transaction."""
+    stage = ["lease"]
+    try:
+        return await _read_restricted_notion_projection_v1(
+            binding, key=key, stage=stage, head="0064"
+        )
+    except Exception:  # noqa: BLE001 -- fixed stage only, never route or SQL data.
+        raise Current58NotionProjectionRefused(stage[0]) from None
+
+
 async def _read_current58_notion_projection_v1(binding, *, key, stage):
     return await _read_restricted_notion_projection_v1(
         binding, key=key, stage=stage, head="0058"
     )
 
 
-async def _held_stopped63(session, selected, identity, report_id, namespace):
-    """Bind the report's actual account to the current stopped DB0063 snapshot."""
+async def _stopped_report_origin(session, report_id, namespace):
     rows = (
         await session.execute(
             _STOPPED63_ORIGIN, {"report_id": report_id, "namespace": namespace}
@@ -101,36 +113,54 @@ async def _held_stopped63(session, selected, identity, report_id, namespace):
     scope = LedgerScope(
         environment=environment, account_id=uid, settlement_currency=currency
     )
-    purpose = locked.NativeWriterControlPurpose0056.PREPARE_OBSERVATION
+    return spool_id, uid, scope
+
+
+@asynccontextmanager
+async def _held_stopped_report(
+    session, selected, identity, report_id, namespace, *, head
+):
+    """Bind the real stopped account in the verified reporting transaction."""
+    reports._need(head in ("0063", "0064"))
+    spool_id, uid, scope = await _stopped_report_origin(session, report_id, namespace)
+    profile = profiles.from_head(head)
+    snapshot_sql = stopped._SNAPSHOT_0064 if head == "0064" else stopped._SNAPSHOT_0063
     async with locked.held_native_writer_control_0056_v1(
         selected,
         session,
-        control.ControlScope(environment, uid),
+        control.ControlScope(scope.environment, uid),
         roles=identity,
-        purpose=purpose,
-        profile=profiles.DB0063,
+        purpose=locked.NativeWriterControlPurpose0056.PREPARE_OBSERVATION,
+        profile=profile,
     ) as held:
-        args = {"uid": uid}
-        scopes = (await session.execute(stopped._SCOPES, args)).all()
-        held.check_held()
-        snapshot = (
-            (
-                await session.execute(
-                    stopped._SNAPSHOT_0063,
-                    {
-                        **args,
-                        "control_revision": held.observation.control.state.revision,
-                    },
+
+        async def read_stopped_digest():
+            held.check_held()
+            scopes = (await session.execute(stopped._SCOPES, {"uid": uid})).all()
+            held.check_held()
+            snapshot = (
+                (
+                    await session.execute(
+                        snapshot_sql,
+                        {
+                            "uid": uid,
+                            "control_revision": held.observation.control.state.revision,
+                        },
+                    )
                 )
+                .mappings()
+                .one()
             )
-            .mappings()
-            .one()
-        )
-        held.check_held()
-        observed = stopped._observation(
-            scopes, snapshot, held.observation, scope, database_head="0063"
-        )
-        held.check_held()
+            held.check_held()
+            observed = stopped._observation(
+                scopes, snapshot, held.observation, scope, database_head=head
+            )
+            return _stopped_digest(observed)
+
+        yield spool_id, uid, await read_stopped_digest(), read_stopped_digest
+
+
+def _stopped_digest(observed):
     document = {
         "account_binding_sha256": observed.account_binding_sha256,
         "control_revision": observed.control_revision,
@@ -143,14 +173,19 @@ async def _held_stopped63(session, selected, identity, report_id, namespace):
         "legacy_exposure": observed.legacy_exposure,
     }
     reports._need(observed.owner_only_verified is True)
-    return spool_id, uid, sha(canonical(document))
+    return sha(canonical(document))
 
 
 async def _read_restricted_notion_projection_v1(binding, *, key, stage, head):
     from app.trade_evidence import native_notion_delivery_source_v55 as source
 
     reports._need(key is source._REPOSITORY_KEY_V55)
-    if head == "0063":
+    if head == "0064":
+        replay_lease = source._replay_retrospective64_reporting_lease_v1
+        lease_key = source._RETROSPECTIVE64_KEY_V1
+        context = current.retrospective64_reporting_context_v1
+        transaction = current.retrospective64_reporting_transaction_v1
+    elif head == "0063":
         replay_lease = source._replay_retrospective63_reporting_lease_v1
         lease_key = source._RETROSPECTIVE63_KEY_V1
         context = current.retrospective63_reporting_context_v1
@@ -181,13 +216,24 @@ async def _read_restricted_notion_projection_v1(binding, *, key, stage, head):
             binding, key=reports._SOURCE_FACTORY_KEY_V55
         )
 
+    stopped_report = head in ("0063", "0064")
     stage[0] = "catalog"
-    async with transaction(cap, key=current._CONTEXT_KEY_V1) as session:
-        stopped_spool_id = stopped_uid = stopped_sha256 = None
-        if head == "0063":
+    async with (
+        transaction(cap, key=current._CONTEXT_KEY_V1) as session,
+        AsyncExitStack() as locks,
+    ):
+        stopped_spool_id = stopped_uid = stopped_sha256 = read_stopped_digest = None
+        if stopped_report:
             stage[0] = "stopped_control"
-            stopped_spool_id, stopped_uid, stopped_sha256 = await _held_stopped63(
-                session, selected, identity, report_id, namespace
+            (
+                stopped_spool_id,
+                stopped_uid,
+                stopped_sha256,
+                read_stopped_digest,
+            ) = await locks.enter_async_context(
+                _held_stopped_report(
+                    session, selected, identity, report_id, namespace, head=head
+                )
             )
             check()
         stage[0] = "spool"
@@ -204,15 +250,15 @@ async def _read_restricted_notion_projection_v1(binding, *, key, stage, head):
         reports._need(
             len(rows) == 1
             and type(rows[0]) is Spool
-            and (head != "0063" or rows[0].spool_id == stopped_spool_id)
+            and (not stopped_report or rows[0].spool_id == stopped_spool_id)
         )
         spool = rows[0]
         stage[0] = "lineage"
         outcome, report, policy = await reports._replay_native_terminal_spool(
-            session, spool
+            session, spool, physical_head="0064" if head == "0064" else None
         )
         check()
-        if head == "0063":
+        if stopped_report:
             reservation = await session.get(
                 QualificationReservation, spool.reservation_id, populate_existing=True
             )
@@ -224,7 +270,7 @@ async def _read_restricted_notion_projection_v1(binding, *, key, stage, head):
             )
             check()
         reports._need(type(report) is reports.NativeTerminalReportDataV55)
-        if head in ("0060", "0063"):
+        if head in ("0060", "0063", "0064"):
             reports._need(
                 decode(outcome.capture_json.encode(), 140000).get("version")
                 == retrospective.READY_VERSION
@@ -258,11 +304,10 @@ async def _read_restricted_notion_projection_v1(binding, *, key, stage, head):
         stage[0] = "proof"
         proof = canonical(
             {
-                "schema_version": (
-                    "ctcc.native_historical_notion_projection.v2"
-                    if head == "0063"
-                    else "ctcc.native_historical_notion_projection.v1"
-                ),
+                "schema_version": {
+                    "0063": "ctcc.native_historical_notion_projection.v2",
+                    "0064": "ctcc.native_historical_notion_projection.v3",
+                }.get(head, "ctcc.native_historical_notion_projection.v1"),
                 "database_head": head,
                 "spool_id": spool.spool_id,
                 "outcome_id": outcome.outcome_id,
@@ -279,11 +324,18 @@ async def _read_restricted_notion_projection_v1(binding, *, key, stage, head):
                 "execution_authority": False,
                 "order_retry_authority": False,
                 **(
-                    {"stopped_control_sha256": stopped_sha256} if head == "0063" else {}
+                    {"stopped_control_sha256": stopped_sha256} if stopped_report else {}
                 ),
             }
         )
         reports._need(0 < len(proof) <= 65536)
+        if head == "0064":
+            stage[0] = "stopped_control"
+            reports._need(
+                read_stopped_digest is not None
+                and await read_stopped_digest() == stopped_sha256
+            )
+            check()
         stage[0] = "commit"
     check()
     return reports.NativeNotionProjectionReadbackV55(proof, tuple(metadata), session)

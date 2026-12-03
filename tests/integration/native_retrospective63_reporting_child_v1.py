@@ -1,4 +1,4 @@
-"""Check actual stopped DB0063 Notion source without any provider request."""
+"""Check actual stopped DB0063/0064 Notion source without any provider request."""
 
 import asyncio
 import hashlib
@@ -23,6 +23,13 @@ def _need(condition):
 
 async def _check():
     _need(os.environ.get("CTCC_RETROSPECTIVE63_HERMETIC_CHILD") == "1")
+    head = os.environ["CTCC_RETROSPECTIVE63_EXPECT_HEAD"]
+    refusal = os.environ["CTCC_RETROSPECTIVE63_EXPECT_SOURCE_REFUSAL"]
+    status = {
+        ("0063", "lineage"): "EXPECTED_LINEAGE_REFUSAL",
+        ("0064", "stopped_control"): "EXPECTED_STOP_REFUSAL",
+        ("0064", ""): "PASS",
+    }[(head, refusal)]
     expected = os.environ["CTCC_EXPECTED_REPORTING_MANIFEST_SHA256"]
     manifest_path = ROOT / "MANIFEST.sha256"
     _need(
@@ -62,7 +69,11 @@ async def _check():
     from app.trade_evidence import outbox
 
     settings = get_settings()
-    leases.require_retrospective63_reporting_settings_v1(settings, delivery=True)
+    if head == "0063":
+        leases.require_retrospective63_reporting_settings_v1(settings, delivery=True)
+        acquire = source.acquire_retrospective63_notion_delivery_source_v1
+    else:
+        acquire = source.acquire_retrospective64_notion_delivery_source_v1
     _need(not settings.notion_outbox_token_file)
     root = Path(settings.notion_outbox_root)
     report_id = os.environ["CTCC_RETROSPECTIVE63_REPORT_ID"]
@@ -70,41 +81,41 @@ async def _check():
     view = outbox.validate_outbox_view(outbox.read_job(root, report_id))
     _need(view.status == "queued" and view.head.attempts == 0)
     STAGE[0] = "committed_source"
-    refusal_expected = os.environ.get("CTCC_RETROSPECTIVE63_EXPECT_STOP_REFUSAL") == "1"
     try:
-        permit = await source.acquire_retrospective63_notion_delivery_source_v1(
+        permit = await acquire(
             root=root,
             report_id=report_id,
             expected_envelope_sha256=view.envelope.envelope_sha256,
         )
     except source.NativeNotionSourceUnavailable as error:
-        if not refusal_expected:
+        if not refusal or error.stage != refusal:
             raise
-        _need(refusal_expected and error.stage == "stopped_control")
-        STAGE[0] = "refused_stopped_control"
+        STAGE[0] = (
+            "refused_lineage" if refusal == "lineage" else "refused_stopped_control"
+        )
         _need(not leases._LEASES and not leases._UNKNOWN and not source._CAPS)
         _need(not source._ISSUING and not source._UNKNOWN and not denied_socket[0])
         after = outbox.validate_outbox_view(outbox.read_job(root, report_id))
         _need(after.envelope == view.envelope and after.head == view.head)
         return {
-            "status": "EXPECTED_STOP_REFUSAL",
-            "failed_source_phase": "stopped_control",
-            "database_head": "0063",
+            "status": status,
+            "failed_source_phase": refusal,
+            "database_head": head,
             "queued_journal_unchanged": True,
             "notion_writes": 0,
             "order_writes": 0,
             "execution_authority": False,
         }
     try:
-        _need(not refusal_expected)
+        _need(not refusal)
         source.require_prepared_native_notion_source_v55(
             permit, root=root, report_ids=(report_id,)
         )
         state = source._state(permit)
         proof = json.loads(state["proof_json"])
         _need(
-            proof["schema_version"] == "ctcc.native_historical_notion_projection.v2"
-            and proof["database_head"] == "0063"
+            proof["schema_version"] == "ctcc.native_historical_notion_projection.v3"
+            and proof["database_head"] == head
             and proof["spool_id"] == spool_id
             and proof["envelope_sha256"] == view.envelope.envelope_sha256
             and re.fullmatch(r"[a-f0-9]{64}", proof["stopped_control_sha256"])
@@ -125,7 +136,8 @@ async def _check():
     _need(after.envelope == view.envelope and after.head == view.head)
     return {
         "status": "PASS",
-        "database_head": "0063",
+        "database_head": head,
+        "proof_schema": proof["schema_version"],
         "source_manifest_sha256": expected,
         "notion_projection_proof_sha256": proof_sha,
         "stopped_control_sha256": stop_sha,
@@ -159,7 +171,10 @@ def main():
             "order_writes": 0,
         }
     print(json.dumps(result, sort_keys=True))
-    return int(result["status"] not in ("PASS", "EXPECTED_STOP_REFUSAL"))
+    return int(
+        result["status"]
+        not in ("PASS", "EXPECTED_LINEAGE_REFUSAL", "EXPECTED_STOP_REFUSAL")
+    )
 
 
 if __name__ == "__main__":

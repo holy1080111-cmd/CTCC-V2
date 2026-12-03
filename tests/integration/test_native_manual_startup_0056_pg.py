@@ -149,8 +149,19 @@ async def _run_child(child_env, **changes):
         if process.returncode is None:
             process.kill()
             await process.wait()
-    assert len(stdout) <= 4096 and stderr == b""
-    return process.returncode, json.loads(stdout.strip())
+    receipt = (
+        f"returncode={process.returncode} stdout_bytes={len(stdout)} "
+        f"stderr_bytes={len(stderr)}"
+    )
+    if not 0 < len(stdout) <= 4096 or stderr:
+        pytest.fail(f"manual_startup_child_invalid_output {receipt}", pytrace=False)
+    try:
+        result = json.loads(stdout.strip())
+    except (ValueError, RecursionError):
+        pytest.fail(f"manual_startup_child_invalid_json {receipt}", pytrace=False)
+    if type(result) is not dict:
+        pytest.fail(f"manual_startup_child_invalid_json {receipt}", pytrace=False)
+    return process.returncode, result
 
 
 async def _assert_actual_stopped_startup(

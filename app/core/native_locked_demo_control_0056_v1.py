@@ -65,9 +65,9 @@ class NativeLockedDemoControl0056V1:
     writer_catalog: writer56.NativeWriter0056ObservationV1
     server_incarnation_sha256: str
     role_route_sha256: str
-    database_head: Literal["0056", "0057", "0058", "0059", "0061", "0062", "0063"] = (
-        field(default="0056")
-    )
+    database_head: Literal[
+        "0056", "0057", "0058", "0059", "0061", "0062", "0063", "0064"
+    ] = field(default="0056")
     issuance_authority: Literal[False] = field(default=False, init=False)
     execution_authority: Literal[False] = field(default=False, init=False)
 
@@ -319,8 +319,12 @@ async def held_native_writer_control_0056_v1(
                 == (purpose is NativeWriterControlPurpose0056.COLD_CONFIGURATION)
             )
             and (
-                profile not in (profiles.DB0062, profiles.DB0063)
+                profile not in (profiles.DB0062, profiles.DB0063, profiles.DB0064)
                 or purpose is NativeWriterControlPurpose0056.PREPARE_OBSERVATION
+            )
+            and (
+                profile is not profiles.DB0064
+                or type(roles) is identity56.NativeRoleIdentity0056V2
             )
             and (
                 type(roles) is RestrictedNativeRoles0056WitnessV1

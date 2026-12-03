@@ -10,6 +10,7 @@ from sqlalchemy import text
 from app.core import native_locked_demo_control_0056_v1 as locked
 from app.demo_automation import native_server_selectors_v2 as selectors
 from app.domain import native_database_profile_v1 as profiles
+from app.domain import native_retained_report_schema_v64 as retained64
 from app.domain import native_stopped_legacy_exposure_0063_v1 as legacy63
 from app.domain.source_primitives import canonical, sha
 from app.trade_qualification import demo_control as control
@@ -65,6 +66,9 @@ SELECT pg_catalog.clock_timestamp() AS observed_at,
 """
 _SNAPSHOT = text(_SNAPSHOT_SQL)
 _SNAPSHOT_0063 = text(_SNAPSHOT_SQL + f", {legacy63.SIGNATURE} AS legacy_exposure\n")
+_SNAPSHOT_0064 = text(
+    _SNAPSHOT_SQL + f", {retained64.LEGACY_SIGNATURE} AS legacy_exposure\n"
+)
 _SNAPSHOTS = MappingProxyType({"0062": _SNAPSHOT, "0063": _SNAPSHOT_0063})
 _INVENTORY = (
     "active_configurations",
@@ -92,13 +96,15 @@ class StoppedDemoLocalObservation0062V1:
     mirror_checkpoint_sha256: str | None
     inventory: tuple[tuple[str, int], ...]
     observed_at: datetime = field(compare=False)
-    database_head: Literal["0062", "0063"] = "0062"
+    database_head: Literal["0062", "0063", "0064"] = "0062"
     legacy_exposure: tuple[tuple[str, bool], ...] | None = None
     owner_only_tables: tuple[str, ...] = field(default=_OWNER_ONLY, init=False)
 
     @property
     def owner_only_verified(self) -> bool:
-        return self.database_head == "0063" and self.legacy_exposure is not None
+        return (
+            self.database_head in ("0063", "0064") and self.legacy_exposure is not None
+        )
 
 
 def _need(value):
@@ -203,7 +209,7 @@ def _legacy_exposure(raw, database_head):
         return None
     value = raw.get("legacy_exposure")
     _need(
-        database_head == "0063"
+        database_head in ("0063", "0064")
         and type(value) is dict
         and set(value) == set(_OWNER_ONLY)
         and all(present is False for present in value.values())
@@ -216,7 +222,7 @@ def _observation(scopes, raw, proof, scope, *, database_head="0062"):
     stopped = proof.control
     state = control.checked(stopped.state, control.ControlState)
     _need(
-        database_head in _SNAPSHOTS
+        database_head in ("0062", "0063", "0064")
         and proof.database_head == database_head
         and proof.issuance_authority is proof.execution_authority is False
         and state.scope == control.ControlScope(scope.environment, scope.account_id)

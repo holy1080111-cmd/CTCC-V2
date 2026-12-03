@@ -47,16 +47,16 @@ OLD = {
 }
 NEW = {
     "collector_current_0055_catalog_v1.py": "e27ea4f7ff2577b81d3f6d920436f8054266629846549e074fed9ef1668d9a04",
-    "collector_current_0056_inherited_catalog_v1.py": "a89bba7cc6f0917b65f30435f0711d374a8f4ac5be3f73ac97bcc86cdd6cad23",
+    "collector_current_0056_inherited_catalog_v1.py": "870888037730269c09618116021f0d85ec2ec3b0b6f5c49574a50a4b5f7480ed",
 }
 
 _SUCCESSOR_DEPENDENCIES = {
-    "app/core/native_role_preflight_0056_full_diagnostic_v1.py": "9ccb0b9e759724471c97d23d10345b54bc3410d0df1a008a31cb6f570e92cfac",
-    "app/core/native_role_witness_0056_v1.py": "e860e71cda0445242179fd1cbf04d0a77e95ad6553ef6ff602d28efd0724ddbb",
-    "app/domain/g12_custody_catalog_0057_v1.py": "1747b37b882079d552fb76b762c190a92bf64ef9a8bf2b940aa70ed8ee94abcd",
-    "app/domain/native_database_profile_v1.py": "b196b83d57a9e3567d572f69568e615138f20a6584e71559ecaea7e6c044d90c",
-    "app/domain/native_protective_catalog_0058_v1.py": "dda1d661607f07765fee47d5c11bcfa5d1c1f8b652f6bae4f1cf3f2327ce7826",
-    "scripts/current0057_native_g12_acl_v1.py": "d7cbd9d4ee6f356a7637f96b7cda63709eed546078c835288dc294c56c46644d",
+    "app/core/native_role_preflight_0056_full_diagnostic_v1.py": "192744015c6eba778fdf1fba644059357bdbad582d61e0d867c5764eddd3381f",
+    "app/core/native_role_witness_0056_v1.py": "d9914c6f16a974383370c2ea4b743067b60e708b0db1df2369d2be5ff4455fe6",
+    "app/domain/g12_custody_catalog_0057_v1.py": "68183e7f36efbe56e468a240ee4d4d9bbc7b4f02410b28bf2174fb93443e07ed",
+    "app/domain/native_database_profile_v1.py": "683a354882bd10ed093f4645011783e05fca08577030fdfe0668f3bbd4e8f980",
+    "app/domain/native_protective_catalog_0058_v1.py": "c0a2c1d5c42717dccf335a86cfe18e21ac701a7d09bd851390646867c99ff286",
+    "scripts/current0057_native_g12_acl_v1.py": "3a3ce0337789824758bcb9a8be9bdcd94cb429e45ad13ee74ff8090eb2125043",
 }
 
 

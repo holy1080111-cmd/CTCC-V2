@@ -634,11 +634,26 @@ def test_runtime_operation_lock_excludes_second_process_and_recovers_after_exit(
         assert (tmp_path / "runtime-operation.lock").is_file()
 
 
-def test_report63_profile_pins_queue_and_ignores_inherited_venue_settings(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("mode", "matching_scope", "other_scope"),
+    (
+        (
+            profile.REPORT63_MODE,
+            profile.report63_profile_scope,
+            profile.report64_profile_scope,
+        ),
+        (
+            profile.REPORT64_MODE,
+            profile.report64_profile_scope,
+            profile.report63_profile_scope,
+        ),
+    ),
+)
+def test_report_profile_pins_queue_and_ignores_inherited_venue_settings(
+    monkeypatch, tmp_path, mode, matching_scope, other_scope
 ):
-    data = document(profile.REPORT63_MODE)
-    data["settings"] = dict.fromkeys(profile._REPORT63, "synthetic")
+    data = document(mode)
+    data["settings"] = dict.fromkeys(profile._REPORT_SETTINGS, "synthetic")
     data["settings"]["ctcc_native_pg_tls_ca_sha256"] = "a" * 64
     data["settings"]["submission_outbox_root"] = str(tmp_path / "existing-report-queue")
     monkeypatch.setattr(profile, "read_profile", Mock(return_value=data))
@@ -652,7 +667,9 @@ def test_report63_profile_pins_queue_and_ignores_inherited_venue_settings(
     # The isolated CLI enters with an empty process settings cache.
     monkeypatch.setattr(configuration, "get_settings", Mock())
     configuration.get_settings.cache_info.return_value = SimpleNamespace(currsize=0)
-    with profile.report63_profile_scope():
+    with other_scope(), pytest.raises(tool.WindowsToolRefused):
+        profile.load_settings(configuration.Settings, path)
+    with matching_scope():
         settings = profile.load_settings(configuration.Settings, path)
     with pytest.raises(tool.WindowsToolRefused):
         profile.load_settings(configuration.Settings, path)
@@ -671,11 +688,12 @@ def test_report63_profile_pins_queue_and_ignores_inherited_venue_settings(
     assert not settings.api_token.get_secret_value()
 
 
+@pytest.mark.parametrize("mode", profile.REPORT_MODES)
 @pytest.mark.parametrize(
     "fault", (None, "embedded_credential", "missing_input", "flag")
 )
-def test_report63_profile_accepts_only_required_report_inputs(
-    monkeypatch, tmp_path, fault
+def test_report_profile_accepts_only_required_report_inputs(
+    monkeypatch, tmp_path, fault, mode
 ):
     root = tmp_path / "package"
     monkeypatch.setattr(
@@ -686,9 +704,9 @@ def test_report63_profile_accepts_only_required_report_inputs(
     data = {
         "schema": profile.SCHEMA,
         "package_identity_sha256": "a" * 64,
-        **document(profile.REPORT63_MODE, package_root=str(root)),
+        **document(mode, package_root=str(root)),
     }
-    data["settings"] = dict.fromkeys(profile._REPORT63, "synthetic")
+    data["settings"] = dict.fromkeys(profile._REPORT_SETTINGS, "synthetic")
     if fault == "embedded_credential":
         data["settings"]["okx_demo_api_key"] = "synthetic"
     elif fault == "missing_input":
@@ -704,14 +722,16 @@ def test_report63_profile_accepts_only_required_report_inputs(
         assert profile.read_profile(tmp_path / "profile.json") == data
 
 
-def test_report63_installed_check_reads_roles_without_starting_worker(
-    monkeypatch, tmp_path, capsys
+@pytest.mark.parametrize("head", ("0063", "0064"))
+def test_report_installed_check_reads_exact_roles_without_starting_worker(
+    monkeypatch, tmp_path, capsys, head
 ):
     from app.trade_evidence import native_current58_reporting_v1 as reporting
     from app.trade_evidence import runtime
 
     path = tmp_path / "profile.json"
-    doc = document(profile.REPORT63_MODE, package_root=str(tmp_path))
+    mode = f"report-{head}"
+    doc = document(mode, package_root=str(tmp_path))
     configure = Mock(return_value=doc)
     settings = object()
     monkeypatch.setattr(launcher, "configure_process", configure)
@@ -723,27 +743,58 @@ def test_report63_installed_check_reads_roles_without_starting_worker(
     monkeypatch.setattr(report_tool.sys, "prefix", str(tmp_path / "runtime"))
     monkeypatch.setattr(tool, "verify_dependencies", Mock())
     monkeypatch.setattr(profile, "verify_report63_paths", Mock())
+    version = head[-2:]
+    other_version = "64" if version == "63" else "63"
+    validate = Mock()
     monkeypatch.setattr(
-        reporting, "require_retrospective63_reporting_settings_v1", Mock()
+        reporting, f"require_retrospective{version}_reporting_settings_v1", validate
     )
     monkeypatch.setattr(reporting, "_source_manifest", Mock())
     cap = object()
     opened = AsyncMock(return_value=cap)
     closed = AsyncMock()
-    monkeypatch.setattr(reporting, "acquire_retrospective63_reporting_v1", opened)
-    monkeypatch.setattr(reporting, "close_retrospective63_reporting_v1", closed)
+    other = AsyncMock(side_effect=AssertionError("check selected a different DB head"))
+    monkeypatch.setattr(
+        reporting, f"acquire_retrospective{version}_reporting_v1", opened
+    )
+    monkeypatch.setattr(reporting, f"close_retrospective{version}_reporting_v1", closed)
+    monkeypatch.setattr(
+        reporting, f"acquire_retrospective{other_version}_reporting_v1", other
+    )
     worker = Mock(side_effect=AssertionError("check constructed a delivery worker"))
-    monkeypatch.setattr(runtime, "Retrospective63NotionOutboxRuntime", worker)
-    assert report_tool.main(["--profile", str(path), "--check"]) == 0
-    configure.assert_called_once_with(path, expected_mode=profile.REPORT63_MODE)
+    monkeypatch.setattr(runtime, f"Retrospective{version}NotionOutboxRuntime", worker)
+    args = ["--profile", str(path), "--check"]
+    if head == "0064":
+        args += ["--database-head", head]
+    assert report_tool.main(args) == 0
+    configure.assert_called_once_with(path, expected_mode=mode)
+    validate.assert_called_once_with(settings, delivery=True)
     opened.assert_awaited_once_with()
     closed.assert_awaited_once_with(cap)
+    other.assert_not_awaited()
     worker.assert_not_called()
     assert json.loads(capsys.readouterr().out) == {
-        "status": "REPORTING_DB0063_ROLES_VERIFIED",
+        "status": f"REPORTING_DB{head}_ROLES_VERIFIED",
         "execution_authority": False,
     }
     assert launcher.main(["--profile", str(path), "--check"]) == 1
+
+
+@pytest.mark.parametrize("mode", profile.REPORT_MODES)
+def test_report_profile_requires_explicit_matching_launcher_before_configuration(
+    monkeypatch, tmp_path, mode
+):
+    path = tmp_path / "tool-profile.json"
+    monkeypatch.setattr(profile, "read_profile", Mock(return_value=document(mode)))
+    read_settings = Mock(side_effect=AssertionError("mismatch loaded settings"))
+    monkeypatch.setattr(configuration, "get_settings", read_settings)
+    monkeypatch.delenv(profile.ENVIRONMENT_NAME, raising=False)
+    other_mode = next(item for item in profile.REPORT_MODES if item != mode)
+    for expected in (None, other_mode):
+        with pytest.raises(tool.WindowsToolRefused):
+            launcher.configure_process(path, expected_mode=expected)
+    read_settings.assert_not_called()
+    assert profile.ENVIRONMENT_NAME not in os.environ
 
 
 def test_report63_preflight_rejects_token_from_retained_queue(monkeypatch, tmp_path):

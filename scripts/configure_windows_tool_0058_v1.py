@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-from app.config.windows_tool_profile_0058_v1 import REPORT63_MODE
+from app.config.windows_tool_profile_0058_v1 import REPORT_MODES
 from scripts import local_analysis_private_dir as acl
 from scripts import windows_tool_0058_v1 as package
 
@@ -127,20 +127,18 @@ def _link_existing_notion(values, root):
     print("既有設定已連結；同步程式與報告佇列仍關閉，沒有送出任何內容。")
 
 
-def _stopped_report_settings():
+def _stopped_report_settings(mode):
     from app.trade_evidence.native_private_root_v2 import (
         require_private_evidence_base_v2,
     )
 
+    head = mode.removeprefix("report-")
     values = {
-        name: _secret(label)
-        for name, label in (
-            ("database_url", "DB0063 限權 writer 角色連線"),
-            ("okx_demo_native_custody_database_url", "DB0063 限權 custody 角色連線"),
-            (
-                "okx_demo_native_frame_reader_database_url",
-                "DB0063 限權 frame-reader 角色連線",
-            ),
+        name: _secret(f"DB{head} 限權 {role} 角色連線")
+        for name, role in (
+            ("database_url", "writer"),
+            ("okx_demo_native_custody_database_url", "custody"),
+            ("okx_demo_native_frame_reader_database_url", "frame-reader"),
         )
     }
     ca_file = _path("已核對的 PostgreSQL CA 檔案")
@@ -225,7 +223,7 @@ def configure(package_root, identity, mode, port):
     package.need(package_root / "source" == package._SOURCE)
     package.verify_dependencies(package_root)
     package.need(
-        mode in ("analysis", "demo", "demo-recovery", "live", "paper", REPORT63_MODE)
+        mode in ("analysis", "demo", "demo-recovery", "live", "paper", *REPORT_MODES)
         and type(port) is int
         and 1024 <= port <= 65535
     )
@@ -239,8 +237,8 @@ def configure(package_root, identity, mode, port):
         mkdir_private_evidence_child_v2,
     )
 
-    if mode == REPORT63_MODE:
-        values = _stopped_report_settings()
+    if mode in REPORT_MODES:
+        values = _stopped_report_settings(mode)
         root = None
     else:
         root = create_private_root()
@@ -311,7 +309,7 @@ def configure(package_root, identity, mode, port):
     # Validation only. This does not import a runtime, create a database engine,
     # open an account, initialize counters, recover, clear a stop or grant Arm.
     settings = Settings(_env_file=None, **_values(Settings, document))
-    if mode == REPORT63_MODE:
+    if mode in REPORT_MODES:
         from app.config.windows_tool_profile_0058_v1 import verify_report63_paths
 
         verify_report63_paths(settings)
@@ -340,7 +338,7 @@ def main(arguments=None):
     parser.add_argument(
         "--mode",
         required=True,
-        choices=("analysis", "demo", "demo-recovery", "live", "paper", REPORT63_MODE),
+        choices=("analysis", "demo", "demo-recovery", "live", "paper", *REPORT_MODES),
     )
     parser.add_argument("--port", required=True, type=int)
     args = parser.parse_args(arguments)

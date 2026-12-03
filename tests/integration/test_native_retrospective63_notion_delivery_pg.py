@@ -1,4 +1,4 @@
-"""Actual disposable DB0060→0063 report retention and stopped source issuance."""
+"""Actual disposable DB0060→0064 report retention and stopped source issuance."""
 
 import asyncio
 import json
@@ -9,6 +9,9 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
 
 from app.config.settings import Settings
@@ -21,9 +24,11 @@ from app.database.repositories import native_postsubmit_v1 as journal
 from app.database.repositories import native_retrospective_oco_v59 as closure
 from app.database.repositories import native_retrospective_reporting_v60 as reporting
 from app.domain import native_database_profile_v1 as profiles
+from app.domain import native_retained_report_schema_v64 as schema64
 from app.domain.source_primitives import canonical, sha
 from app.trade_evidence import outbox
 from app.trade_qualification.demo_control import ControlScope
+from scripts import current0064_migration_pin
 from scripts import native_owner_upgrade_0061_v1 as owner61
 from scripts import native_owner_upgrade_0063_v1 as owner63
 from tests.integration.test_native_original_oco_public_0058_pg import (
@@ -187,7 +192,12 @@ async def _stopped_owner_cli(
     return proc.returncode, json.loads(stdout)
 
 
-async def _source_child(selected, root, spool_id, report_id, *, invalid_stop):
+async def _source_child(selected, root, spool_id, report_id, *, head, refusal=""):
+    expected_status = {
+        ("0063", "lineage"): "EXPECTED_LINEAGE_REFUSAL",
+        ("0064", "stopped_control"): "EXPECTED_STOP_REFUSAL",
+        ("0064", ""): "PASS",
+    }[(head, refusal)]
     urls = tuple(
         factory.kw["bind"].url
         for factory in (
@@ -233,7 +243,8 @@ async def _source_child(selected, root, spool_id, report_id, *, invalid_stop):
         "NOTION_OUTBOX_DESTINATION_FILE": str(target),
         "NOTION_OUTBOX_DESTINATION_SHA256": sha(destination_bytes),
         "CTCC_RETROSPECTIVE63_HERMETIC_CHILD": "1",
-        "CTCC_RETROSPECTIVE63_EXPECT_STOP_REFUSAL": "1" if invalid_stop else "0",
+        "CTCC_RETROSPECTIVE63_EXPECT_HEAD": head,
+        "CTCC_RETROSPECTIVE63_EXPECT_SOURCE_REFUSAL": refusal,
         "CTCC_EXPECTED_REPORTING_MANIFEST_SHA256": expected,
         "CTCC_RETROSPECTIVE63_SPOOL_SHA256": spool_id,
         "CTCC_RETROSPECTIVE63_REPORT_ID": report_id,
@@ -258,27 +269,65 @@ async def _source_child(selected, root, spool_id, report_id, *, invalid_stop):
     assert stderr == b"" and 0 < len(stdout) <= 8192
     result = json.loads(stdout)
     assert proc.returncode == 0, result
-    assert result["status"] == ("EXPECTED_STOP_REFUSAL" if invalid_stop else "PASS"), (
-        result
-    )
-    assert result["database_head"] == "0063"
+    assert result["status"] == expected_status, result
+    assert result["database_head"] == head
     assert result["queued_journal_unchanged"] is True
     assert result["notion_writes"] == result["order_writes"] == 0
     assert result["execution_authority"] is False
-    if not invalid_stop:
+    if not refusal:
         assert result["source_manifest_sha256"] == expected
+        assert result["proof_schema"] == "ctcc.native_historical_notion_projection.v3"
         assert result["report_spool_sha256"] == spool_id
         assert result["notion_source_distinct_committed_readbacks"] == 2
         assert result["postgres_socket_routes_only"] is True
         assert re.fullmatch(r"[a-f0-9]{64}", result["stopped_control_sha256"])
     else:
-        assert result["failed_source_phase"] == "stopped_control"
+        assert result["failed_source_phase"] == refusal
     return result
+
+
+async def _assert_report64_catalog(owner, selected, pins, *, head):
+    async with owner.begin() as connection:
+        assert await connection.scalar(
+            text("SELECT array_agg(version_num::text) FROM public.alembic_version")
+        ) == [head]
+        rows = await connection.scalar(text(schema64.CATALOG_SQL))
+        if head == "0063":
+            assert rows == []
+            return
+        assert head == "0064"
+        schema64.observe_catalog(
+            rows, owner=pins.route.owner_oid, writer=pins.role_oids[0]
+        )
+    sql = text("""
+        SELECT pg_catalog.has_function_privilege(CAST(:report AS text), 'EXECUTE'),
+               pg_catalog.has_function_privilege(CAST(:legacy AS text), 'EXECUTE')
+    """)
+    for index, factory in enumerate(
+        (
+            selected.writer_factory,
+            selected.custody_factory,
+            selected.frame_reader_factory,
+        )
+    ):
+        async with factory() as session, session.begin():
+            actual = (
+                await session.execute(
+                    sql,
+                    {
+                        "report": schema64.REPORT_SIGNATURE,
+                        "legacy": schema64.LEGACY_SIGNATURE,
+                    },
+                )
+            ).one()
+        expected = index == 0
+        assert tuple(actual) == (expected, expected)
 
 
 async def test_retained_v60_report_delivers_only_from_stopped_actual_db0063(
     monkeypatch, _actual59_demo_lab, _template, tmp_path
 ):
+    """Keep the DB0063 roster node and exercise retained delivery only at DB0064."""
     owner, selected, names = _actual59_demo_lab
     private_owner = tmp_path / "owner-cli-fixture"
     private_owner.mkdir(mode=0o700)
@@ -333,6 +382,15 @@ async def test_retained_v60_report_delivers_only_from_stopped_actual_db0063(
     )
     before_outbox = _outbox_digests(root, report_id)
 
+    async def assert_retained():
+        assert (
+            _retained_row_digests(
+                *await _evidence_snapshot(selected, settled.reservation_id)
+            )
+            == before_rows
+        )
+        assert _outbox_digests(root, report_id) == before_outbox
+
     pins61 = owner61.OwnerProfileUpgrade0061PinsV1(
         pins.source_commit,
         pins.source_tree,
@@ -353,13 +411,7 @@ async def test_retained_v60_report_delivers_only_from_stopped_actual_db0063(
     )
     assert status61 == 0 and upgraded61["status"] == "PASS", upgraded61
     assert upgraded61["database_head_after"] == "0061"
-    assert (
-        _retained_row_digests(
-            *await _evidence_snapshot(selected, settled.reservation_id)
-        )
-        == before_rows
-    )
-    assert _outbox_digests(root, report_id) == before_outbox
+    await assert_retained()
 
     pins63 = owner63.OwnerProfileUpgrade0063PinsV1(
         pins.source_commit,
@@ -417,32 +469,50 @@ async def test_retained_v60_report_delivers_only_from_stopped_actual_db0063(
         selected, source=ROOT, profile=profiles.DB0063
     )
     assert roles63.execution_authority is roles63.startup_admission is False
-    assert (
-        _retained_row_digests(
-            *await _evidence_snapshot(selected, settled.reservation_id)
-        )
-        == before_rows
+    await assert_retained()
+    await _source_child(
+        selected, root, spool.spool_id, report_id, head="0063", refusal="lineage"
     )
-    assert _outbox_digests(root, report_id) == before_outbox
+    await assert_retained()
 
-    first = await _source_child(
-        selected, root, spool.spool_id, report_id, invalid_stop=False
+    graph = ScriptDirectory.from_config(
+        current0064_migration_pin.successor_migration_config_v1(ROOT)
     )
-    second = await _source_child(
-        selected, root, spool.spool_id, report_id, invalid_stop=False
+
+    def downgrade_retained_report(connection):
+        migration = MigrationContext.configure(
+            connection,
+            opts={"fn": lambda heads, _: graph._downgrade_revs("0063", heads)},
+        )
+        assert migration.get_current_heads() == ("0064",)
+        with Operations.context(migration), migration.begin_transaction():
+            migration.run_migrations()
+        assert migration.get_current_heads() == ("0063",)
+
+    async with owner.begin() as connection:
+        await connection.run_sync(owner61._migrate_to, graph, "0063", "0064")
+    await _assert_report64_catalog(owner, selected, pins63, head="0064")
+    await assert_retained()
+    async with owner.begin() as connection:
+        await connection.run_sync(downgrade_retained_report)
+    await _assert_report64_catalog(owner, selected, pins63, head="0063")
+    await _source_child(
+        selected, root, spool.spool_id, report_id, head="0063", refusal="lineage"
     )
+    await assert_retained()
+    async with owner.begin() as connection:
+        await connection.run_sync(owner61._migrate_to, graph, "0063", "0064")
+    await _assert_report64_catalog(owner, selected, pins63, head="0064")
+    await assert_retained()
+
+    first = await _source_child(selected, root, spool.spool_id, report_id, head="0064")
+    second = await _source_child(selected, root, spool.spool_id, report_id, head="0064")
     assert first["stopped_control_sha256"] == second["stopped_control_sha256"]
     assert (
         first["notion_projection_proof_sha256"]
         == second["notion_projection_proof_sha256"]
     )
-    assert (
-        _retained_row_digests(
-            *await _evidence_snapshot(selected, settled.reservation_id)
-        )
-        == before_rows
-    )
-    assert _outbox_digests(root, report_id) == before_outbox
+    await assert_retained()
 
     # Fault injection only in this disposable lab. The real stored shared
     # latch is changed; the issuer must refuse without changing report rows.
@@ -460,11 +530,12 @@ async def test_retained_v60_report_delivers_only_from_stopped_actual_db0063(
             )
         ).one()
         assert row.id == 1
-    await _source_child(selected, root, spool.spool_id, report_id, invalid_stop=True)
-    assert (
-        _retained_row_digests(
-            *await _evidence_snapshot(selected, settled.reservation_id)
-        )
-        == before_rows
+    await _source_child(
+        selected,
+        root,
+        spool.spool_id,
+        report_id,
+        head="0064",
+        refusal="stopped_control",
     )
-    assert _outbox_digests(root, report_id) == before_outbox
+    await assert_retained()

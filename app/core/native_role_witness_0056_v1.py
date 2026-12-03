@@ -152,6 +152,8 @@ async def observe_restricted_native_roles_0056_witness_v1(
                         if profile is profiles.DB0062
                         else {"post_configuration_0063": True}
                         if profile is profiles.DB0063
+                        else {"post_retained_report_0064": True}
+                        if profile is profiles.DB0064
                         else {}
                     ),
                 )

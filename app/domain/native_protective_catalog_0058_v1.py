@@ -56,6 +56,7 @@ def catalog_sql(profile):
         profiles.DB0061,
         profiles.DB0062,
         profiles.DB0063,
+        profiles.DB0064,
     ):
         _deny()
     from app.domain import native_retrospective_oco_schema_v59 as successor
@@ -112,6 +113,7 @@ def observe_closure58(value, *, owner, configuration, profile=profiles.DB0058):
         profiles.DB0061,
         profiles.DB0062,
         profiles.DB0063,
+        profiles.DB0064,
     ):
         from app.domain import native_retrospective_oco_schema_v59 as installed
     elif profile is profiles.DB0058:
@@ -366,6 +368,7 @@ def observe_catalog(
             profiles.DB0061,
             profiles.DB0062,
             profiles.DB0063,
+            profiles.DB0064,
         )
         or type(value) is not dict
         or set(value) != {"head", "functions", "indexes"}
@@ -385,6 +388,7 @@ def observe_catalog(
         profiles.DB0061,
         profiles.DB0062,
         profiles.DB0063,
+        profiles.DB0064,
     ):
         from app.domain import native_retrospective_oco_schema_v59 as successor
 
@@ -456,6 +460,7 @@ def observe_catalog(
         profiles.DB0061,
         profiles.DB0062,
         profiles.DB0063,
+        profiles.DB0064,
     ):
         facts["retrospective_predicate"] = found[successor.FUNCTION]
     return {

@@ -40,7 +40,7 @@ def _deny(code):
     raise ledger.QualificationLedgerError(code) from None
 
 
-def _profile_for_original_roles_v1(roles):
+def _profile_for_original_roles_v1(roles, *, permit_report64=False):
     """Select only a closed DATA contract; actual locked role replay follows."""
     if (
         type(roles) is not RestrictedNativeRoles0056WitnessV1
@@ -56,6 +56,8 @@ def _profile_for_original_roles_v1(roles):
     try:
         profile = profiles.from_head(observed.database_head)
     except ValueError:
+        _deny("ledger56_checkpoint_original_roles_required")
+    if profile is profiles.DB0064 and permit_report64 is not True:
         _deny("ledger56_checkpoint_original_roles_required")
     if (
         roles.schema

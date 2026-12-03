@@ -14,9 +14,11 @@ LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME = "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_FILE"
 LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME = "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_SHA256"
 SCHEMA = "ctcc.windows_tool.physical0058.private_profile.v1"
 REPORT63_MODE = "report-0063"
-_REPORT63_SCOPE = ContextVar("ctcc_windows_report63_scope", default=False)
+REPORT64_MODE = "report-0064"
+REPORT_MODES = (REPORT63_MODE, REPORT64_MODE)
+_REPORT_SCOPE = ContextVar("ctcc_windows_report_scope", default=None)
 _COMMON = frozenset({"api_token"})
-_REPORT63 = frozenset(
+_REPORT_SETTINGS = frozenset(
     {
         "database_url",
         "ctcc_native_pg_tls_ca_file",
@@ -104,7 +106,7 @@ def read_profile(path):
         }
         and document["schema"] == SCHEMA
         and document["mode"]
-        in ("analysis", "demo", "demo-recovery", "live", REPORT63_MODE)
+        in ("analysis", "demo", "demo-recovery", "live", *REPORT_MODES)
         and type(document["port"]) is int
         and 1024 <= document["port"] <= 65535
         and type(document["settings"]) is dict
@@ -115,8 +117,8 @@ def read_profile(path):
     )
     package.verify(root, document["package_identity_sha256"])
     settings = document["settings"]
-    if document["mode"] == REPORT63_MODE:
-        package.need(set(settings) == _REPORT63)
+    if document["mode"] in REPORT_MODES:
+        package.need(set(settings) == _REPORT_SETTINGS)
         package.need(
             all(type(value) is str and bool(value) for value in settings.values())
         )
@@ -188,7 +190,7 @@ def _values(settings_type, document):
         )
     if document["mode"] == "live" and document["live_runtime"] is not None:
         values.update(trading_mode="live", okx_live_enabled=True)
-    if document["mode"] == REPORT63_MODE:
+    if document["mode"] in REPORT_MODES:
         values.update(
             submission_outbox_enabled=True,
             notion_outbox_enabled=True,
@@ -200,7 +202,7 @@ def _values(settings_type, document):
 
 
 def verify_report63_paths(settings):
-    """Validate local custody and the declared TLS routes without network I/O."""
+    """Validate local custody and TLS routes for either stopped reporting mode."""
     from app.database import native_pg_tls_v1 as tls
     from app.demo_automation.native_server_selectors_v2 import _database_route
     from app.trade_evidence import notion_binding, storage
@@ -239,23 +241,34 @@ def verify_report63_paths(settings):
 
 
 @contextmanager
-def report63_profile_scope():
-    """A standalone launcher scope. The general API cannot load this profile."""
+def _report_profile_scope(mode):
+    """Admit only the exact mode selected by the standalone report launcher."""
     from app.config.settings import get_settings
 
-    package.need(get_settings.cache_info().currsize == 0)
-    scope = _REPORT63_SCOPE.set(True)
+    package.need(
+        _REPORT_SCOPE.get() is None and get_settings.cache_info().currsize == 0
+    )
+    scope = _REPORT_SCOPE.set(mode)
     try:
         yield
     finally:
         get_settings.cache_clear()
-        _REPORT63_SCOPE.reset(scope)
+        _REPORT_SCOPE.reset(scope)
+
+
+def report63_profile_scope():
+    return _report_profile_scope(REPORT63_MODE)
+
+
+def report64_profile_scope():
+    return _report_profile_scope(REPORT64_MODE)
 
 
 def load_settings(settings_type, filename):
     try:
         document = read_profile(Path(filename))
-        package.need((document["mode"] == REPORT63_MODE) is _REPORT63_SCOPE.get())
+        mode = document["mode"]
+        package.need(_REPORT_SCOPE.get() == (mode if mode in REPORT_MODES else None))
         result = settings_type(_env_file=None, **_values(settings_type, document))
         if document["mode"] in ("demo", "demo-recovery"):
             from app.core.native_manual_demo_lifespan_0056_v1 import (

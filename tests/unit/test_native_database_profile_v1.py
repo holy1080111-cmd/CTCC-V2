@@ -254,3 +254,38 @@ def test_stopped_legacy_profile_adds_only_exact_writer_function_grant():
     assert "'native_stopped_legacy63'" not in inherited.actor_catalog_sql(
         profiles.DB0062
     )
+
+
+def test_retained_report_profile_adds_only_two_readback_verified_writer_grants():
+    from app.domain import native_retained_report_schema_v64 as retained
+
+    names = ("demo_writer", "demo_custody", "demo_frame")
+    prior = profiles.grant_plan(profiles.DB0063, names)
+    current = profiles.grant_plan(profiles.DB0064, names)
+    assert profiles.from_head("0064") is profiles.DB0064
+    assert current[:-2] == prior and len(current) == 49
+    assert tuple(
+        (item.kind, item.target, item.rights, item.login) for item in current[-2:]
+    ) == (
+        (
+            "FUNCTION",
+            retained.REPORT_SIGNATURE.removeprefix("public."),
+            ("EXECUTE",),
+            names[0],
+        ),
+        (
+            "FUNCTION",
+            retained.LEGACY_SIGNATURE.removeprefix("public."),
+            ("EXECUTE",),
+            names[0],
+        ),
+    )
+    query = inherited.actor_catalog_sql(profiles.DB0064)
+    assert "'schema','ctcc.collector_current0064.actual_inherited_catalog.v1'" in query
+    assert "'native_stopped_legacy63'" in query
+    assert "'native_retained_report64'" in query
+    assert retained.CATALOG_SQL in query
+    assert "FROM public.alembic_version" in query
+    assert "'native_retained_report64'" not in inherited.actor_catalog_sql(
+        profiles.DB0063
+    )

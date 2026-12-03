@@ -34,6 +34,7 @@ def catalog_sql(profile):
         profiles.DB0061,
         profiles.DB0062,
         profiles.DB0063,
+        profiles.DB0064,
     ):
         _deny()
     old = ancestor._NEW_FUNCTIONS
@@ -54,9 +55,16 @@ def observe_catalog(
         profiles.DB0061,
         profiles.DB0062,
         profiles.DB0063,
+        profiles.DB0064,
     ):
         _deny()
-    if profile in (profiles.DB0060, profiles.DB0061, profiles.DB0062, profiles.DB0063):
+    if profile in (
+        profiles.DB0060,
+        profiles.DB0061,
+        profiles.DB0062,
+        profiles.DB0063,
+        profiles.DB0064,
+    ):
         retrospective60.statements()
         if type(writer) is not int or not 0 < writer < 2**32 or writer == owner:
             _deny()
@@ -85,7 +93,13 @@ def observe_catalog(
             returns,
             retrospective60.ELIGIBLE_SQL
             if profile
-            in (profiles.DB0060, profiles.DB0061, profiles.DB0062, profiles.DB0063)
+            in (
+                profiles.DB0060,
+                profiles.DB0061,
+                profiles.DB0062,
+                profiles.DB0063,
+                profiles.DB0064,
+            )
             and name == "qualification_native_report_eligible_v55"
             else current.ELIGIBLE_SQL
             if name == "qualification_native_report_eligible_v55"
@@ -95,7 +109,13 @@ def observe_catalog(
         )
         for name, args, returns, sql, delimiter, public in schema.FUNCTIONS
     )
-    if profile in (profiles.DB0060, profiles.DB0061, profiles.DB0062, profiles.DB0063):
+    if profile in (
+        profiles.DB0060,
+        profiles.DB0061,
+        profiles.DB0062,
+        profiles.DB0063,
+        profiles.DB0064,
+    ):
         specs += (
             (
                 retrospective60.FUNCTION,
@@ -129,7 +149,13 @@ def observe_catalog(
             acl.insert(0, [0, owner, "EXECUTE", False])
         if (
             profile
-            in (profiles.DB0060, profiles.DB0061, profiles.DB0062, profiles.DB0063)
+            in (
+                profiles.DB0060,
+                profiles.DB0061,
+                profiles.DB0062,
+                profiles.DB0063,
+                profiles.DB0064,
+            )
             and row["name"] == retrospective60.FUNCTION
         ):
             acl.append([writer, owner, "EXECUTE", False])

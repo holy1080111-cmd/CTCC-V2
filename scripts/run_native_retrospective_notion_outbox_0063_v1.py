@@ -1,7 +1,7 @@
-"""Explicit stopped DB0063 delivery of already projected v60 reports.
+"""Deliver retained reports from stopped DB0063 or explicitly selected DB0064.
 
-The worker never prepares a report, changes an order, or starts with trading
-credentials. Existing durable outbox uncertainty rules still own retries.
+The worker never generates a report, changes an order, or starts with trading
+credentials. The durable outbox continues to own retry and uncertainty rules.
 """
 
 from __future__ import annotations
@@ -17,9 +17,9 @@ from pathlib import Path
 from scripts import windows_tool_0058_v1 as package
 
 
-async def _check_database_roles(reporting):
-    cap = await reporting.acquire_retrospective63_reporting_v1()
-    await reporting.close_retrospective63_reporting_v1(cap)
+async def _check_database_roles(acquire, close):
+    cap = await acquire()
+    await close(cap)
 
 
 def _run_worker(runtime, *, once):
@@ -43,11 +43,13 @@ def _run_worker(runtime, *, once):
 def main(argv=None) -> int:
     parser = package.PrivateParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", type=Path)
+    parser.add_argument("--database-head", choices=("0063", "0064"), default="0063")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", action="store_true")
     action.add_argument("--once", action="store_true")
-    action.add_argument("--serve", action="store_true")
+    action.add_argument("--serve", "--loop", action="store_true")
     args = parser.parse_args(argv)
+    database64 = args.database_head == "0064"
     try:
         from app.config.settings import get_settings
         from app.config.windows_tool_profile_0058_v1 import (
@@ -60,9 +62,19 @@ def main(argv=None) -> int:
 
         with ExitStack() as scope:
             if args.profile is not None:
-                scope.enter_context(report63_profile_scope())
+                if database64:
+                    from app.config.windows_tool_profile_0058_v1 import (
+                        REPORT64_MODE,
+                        report64_profile_scope,
+                    )
+
+                    scope.enter_context(report64_profile_scope())
+                    expected_mode = REPORT64_MODE
+                else:
+                    scope.enter_context(report63_profile_scope())
+                    expected_mode = REPORT63_MODE
                 document = configure_process(
-                    args.profile.absolute(), expected_mode=REPORT63_MODE
+                    args.profile.absolute(), expected_mode=expected_mode
                 )
                 root = Path(document["package_root"])
                 package.need(
@@ -80,22 +92,41 @@ def main(argv=None) -> int:
             from app.trade_evidence import native_current58_reporting_v1 as reporting
 
             settings = get_settings()
-            reporting.require_retrospective63_reporting_settings_v1(
-                settings, delivery=True
-            )
+            if database64:
+                require_settings = (
+                    reporting.require_retrospective64_reporting_settings_v1
+                )
+                acquire = reporting.acquire_retrospective64_reporting_v1
+                close = reporting.close_retrospective64_reporting_v1
+            else:
+                require_settings = (
+                    reporting.require_retrospective63_reporting_settings_v1
+                )
+                acquire = reporting.acquire_retrospective63_reporting_v1
+                close = reporting.close_retrospective63_reporting_v1
+            require_settings(settings, delivery=True)
             reporting._source_manifest()
-            if args.check:
+            if args.check or database64:
                 verify_report63_paths(settings)
-                asyncio.run(_check_database_roles(reporting))
+                asyncio.run(_check_database_roles(acquire, close))
+            if args.check:
                 print(
-                    '{"status":"REPORTING_DB0063_ROLES_VERIFIED","execution_authority":false}'
+                    f'{{"status":"REPORTING_DB{args.database_head}_ROLES_VERIFIED",'
+                    '"execution_authority":false}'
                 )
                 return 0
-            from app.trade_evidence.runtime import Retrospective63NotionOutboxRuntime
 
-            return _run_worker(
-                Retrospective63NotionOutboxRuntime(settings), once=args.once
+            from app.trade_evidence.runtime import (
+                Retrospective63NotionOutboxRuntime,
+                Retrospective64NotionOutboxRuntime,
             )
+
+            worker = (
+                Retrospective64NotionOutboxRuntime
+                if database64
+                else Retrospective63NotionOutboxRuntime
+            )
+            return _run_worker(worker(settings), once=args.once)
     except KeyboardInterrupt:
         return 130
     except Exception:  # noqa: BLE001 -- no private SQL, token or path in output.

@@ -50,15 +50,18 @@ def test_retrospective_reporting_readback_requires_the_exact_registered_context(
         )
 
 
-def test_stopped63_reporting_readback_requires_its_own_registered_context():
-    with pytest.raises(source.NativeNotionSourceUnavailable):
-        source._replay_retrospective63_reporting_lease_v1(
-            object(), key=source._RETROSPECTIVE63_KEY_V1
-        )
-    with pytest.raises(source.NativeNotionSourceUnavailable):
-        source._replay_retrospective63_reporting_lease_v1(
-            object(), key=source._RETROSPECTIVE60_KEY_V1
-        )
+@pytest.mark.parametrize("head", ("63", "64"))
+def test_stopped_reporting_readback_requires_its_own_registered_context(head):
+    replay = getattr(source, f"_replay_retrospective{head}_reporting_lease_v1")
+    own_key = getattr(source, f"_RETROSPECTIVE{head}_KEY_V1")
+    other_key = (
+        source._RETROSPECTIVE64_KEY_V1
+        if head == "63"
+        else source._RETROSPECTIVE63_KEY_V1
+    )
+    for key in (own_key, other_key, source._RETROSPECTIVE60_KEY_V1):
+        with pytest.raises(source.NativeNotionSourceUnavailable):
+            replay(object(), key=key)
 
 
 def test_callback_object_is_rejected_before_any_attribute_is_called():
@@ -113,13 +116,15 @@ async def test_current58_reader_refuses_foreign_binding_with_safe_phase_before_s
 
 
 @pytest.mark.asyncio
-async def test_stopped63_reader_refuses_foreign_binding_before_sql():
+@pytest.mark.parametrize("head", ("63", "64"))
+async def test_stopped_reader_refuses_foreign_binding_before_sql(head):
     from app.database.repositories import (
         native_current58_notion_projection_v1 as current,
     )
 
     with pytest.raises(current.Current58NotionProjectionRefused) as failure:
-        await current.read_retrospective63_notion_projection_v1(object(), key=object())
+        reader = getattr(current, f"read_retrospective{head}_notion_projection_v1")
+        await reader(object(), key=object())
     assert failure.value.stage == "lease"
 
 

@@ -36,6 +36,7 @@ def verify_0056_pair(
                     profiles.DB0061,
                     profiles.DB0062,
                     profiles.DB0063,
+                    profiles.DB0064,
                 )
                 else set()
             )
@@ -49,10 +50,16 @@ def verify_0056_pair(
                     profiles.DB0061,
                     profiles.DB0062,
                     profiles.DB0063,
+                    profiles.DB0064,
                 )
                 else set()
             )
-            | ({"native_stopped_legacy63"} if profile is profiles.DB0063 else set())
+            | (
+                {"native_stopped_legacy63"}
+                if profile in (profiles.DB0063, profiles.DB0064)
+                else set()
+            )
+            | ({"native_retained_report64"} if profile is profiles.DB0064 else set())
             or value["schema"] != profiles.schema(profile, actual56.SCHEMA)
         ):
             current55._deny()
@@ -78,6 +85,7 @@ def verify_0056_pair(
             profiles.DB0061,
             profiles.DB0062,
             profiles.DB0063,
+            profiles.DB0064,
         )
         and raw["g12_0057"] != writer["g12_0057"]
     ):
@@ -91,12 +99,17 @@ def verify_0056_pair(
             profiles.DB0061,
             profiles.DB0062,
             profiles.DB0063,
+            profiles.DB0064,
         )
         and raw["native_protective58"] != writer["native_protective58"]
     ):
         current55._deny()
-    if profile is profiles.DB0063 and (
+    if profile in (profiles.DB0063, profiles.DB0064) and (
         raw["native_stopped_legacy63"] != writer["native_stopped_legacy63"]
+    ):
+        current55._deny()
+    if profile is profiles.DB0064 and (
+        raw["native_retained_report64"] != writer["native_retained_report64"]
     ):
         current55._deny()
     for component, parents, schema_name in (

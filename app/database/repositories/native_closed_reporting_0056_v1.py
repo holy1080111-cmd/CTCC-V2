@@ -120,7 +120,10 @@ def _holds_observed_roles(
 ) -> None:
     _need(
         type(roles) is witness56.RestrictedNativeRoles0056WitnessV1
-        and _profile_for_original_roles_v1(roles) is profiles.checked(profile)
+        and _profile_for_original_roles_v1(
+            roles, permit_report64=profile is profiles.DB0064
+        )
+        is profiles.checked(profile)
         and type(catalog) is writer56.NativeWriter0056ObservationV1
         and catalog.database_head == profiles.head(profile)
         and catalog.schema
@@ -162,7 +165,12 @@ def _read_projection_digest(receipt, spool) -> str | None:
 async def _verified_terminal_writer(
     session, engine, roles, names, route, *, profile=profiles.DB0056
 ):
-    _need(_profile_for_original_roles_v1(roles) is profiles.checked(profile))
+    _need(
+        _profile_for_original_roles_v1(
+            roles, permit_report64=profile is profiles.DB0064
+        )
+        is profiles.checked(profile)
+    )
     _need(type(session) is AsyncSession and not session.identity_map)
     transaction = session.sync_session.get_transaction()
     _held(session, engine, transaction)
@@ -317,7 +325,9 @@ def _configured_projection_queue(settings):
     return root, queue(settings.submission_outbox_queue_namespace)
 
 
-def _profile_from_expected_identity(expected, *, permit_stopped_report63=False):
+def _profile_from_expected_identity(
+    expected, *, permit_stopped_report63=False, permit_stopped_report64=False
+):
     _need(type(expected) is NativeRoleIdentity0056V2)
     _need(
         type(expected.schema) is str
@@ -350,6 +360,11 @@ def _profile_from_expected_identity(expected, *, permit_stopped_report63=False):
         if (
             permit_stopped_report63 is True
             and expected.schema == "ctcc.native_only.restricted_role_identity0063.v2"
+        )
+        else profiles.DB0064
+        if (
+            permit_stopped_report64 is True
+            and expected.schema == "ctcc.native_only.restricted_role_identity0064.v2"
         )
         else None
     )
@@ -391,17 +406,24 @@ async def _profile_from_selected_head(selected):
     return profiles.from_head(rows[0][0])
 
 
-async def _require_matching_roles(selected, expected, *, permit_stopped_report63=False):
+async def _require_matching_roles(
+    selected, expected, *, permit_stopped_report63=False, permit_stopped_report64=False
+):
     try:
         profile = _profile_from_expected_identity(
-            expected, permit_stopped_report63=permit_stopped_report63
+            expected,
+            permit_stopped_report63=permit_stopped_report63,
+            permit_stopped_report64=permit_stopped_report64,
         )
         actual = await witness56.observe_restricted_native_roles_0056_witness_v1(
             selected, source=_SOURCE, **profiles.arguments(profile)
         )
         _need(
             type(expected) is NativeRoleIdentity0056V2
-            and _profile_for_original_roles_v1(actual) is profile
+            and _profile_for_original_roles_v1(
+                actual, permit_report64=profile is profiles.DB0064
+            )
+            is profile
             and actual.server_incarnation_sha256 == expected.server_incarnation_sha256
             and actual.role_route_sha256 == expected.role_route_sha256
             and actual.observation.inherited_native_definitions_sha256

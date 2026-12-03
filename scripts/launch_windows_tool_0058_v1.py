@@ -288,6 +288,7 @@ def configure_process(profile, *, expected_mode=None):
         ENVIRONMENT_NAME,
         LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME,
         LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME,
+        REPORT_MODES,
         read_profile,
     )
 
@@ -296,6 +297,7 @@ def configure_process(profile, *, expected_mode=None):
     os.environ.pop(LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME, None)
     document = read_profile(profile)
     package.need(expected_mode is None or document["mode"] == expected_mode)
+    package.need(expected_mode is not None or document["mode"] not in REPORT_MODES)
     os.environ[ENVIRONMENT_NAME] = str(profile)
     runtime = document["live_runtime"]
     if runtime is not None:
@@ -340,9 +342,9 @@ def main(arguments=None):
 
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])
         document = configure_process(profile, expected_mode=args.expected_mode)
-        from app.config.windows_tool_profile_0058_v1 import REPORT63_MODE
+        from app.config.windows_tool_profile_0058_v1 import REPORT_MODES
 
-        package.need(document["mode"] != REPORT63_MODE)
+        package.need(document["mode"] not in REPORT_MODES)
         package.need(intent_id is None or document["mode"] == "demo-recovery")
         if startup is not None:
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])

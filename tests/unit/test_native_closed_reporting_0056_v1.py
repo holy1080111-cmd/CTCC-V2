@@ -26,7 +26,13 @@ ENVELOPE = "d" * 64
 DEFINITIONS = "e" * 64
 
 
-def test_db0063_historical_role_requires_explicit_report_only_choice():
+@pytest.mark.parametrize("head", ("0063", "0064"))
+def test_stopped_historical_role_requires_explicit_report_only_choice(head):
+    profile = profiles.from_head(head)
+    option = f"permit_stopped_report{head[-2:]}"
+    other_option = (
+        "permit_stopped_report64" if head == "0063" else "permit_stopped_report63"
+    )
     roles = subject.NativeRoleIdentity0056V2(
         91,
         92,
@@ -38,17 +44,16 @@ def test_db0063_historical_role_requires_explicit_report_only_choice():
         DEFINITIONS,
         "5" * 64,
         schema=profiles.schema(
-            profiles.DB0063, "ctcc.native_only.restricted_role_identity0056.v2"
+            profile, "ctcc.native_only.restricted_role_identity0056.v2"
         ),
     )
     with pytest.raises(subject.NativeTerminalReport0056Error):
         subject._profile_from_expected_identity(roles)
-    assert (
-        subject._profile_from_expected_identity(roles, permit_stopped_report63=True)
-        is profiles.DB0063
-    )
+    assert subject._profile_from_expected_identity(roles, **{option: True}) is profile
     with pytest.raises(subject.NativeTerminalReport0056Error):
-        subject._profile_from_expected_identity(roles, permit_stopped_report63=1)
+        subject._profile_from_expected_identity(roles, **{option: 1})
+    with pytest.raises(subject.NativeTerminalReport0056Error):
+        subject._profile_from_expected_identity(roles, **{other_option: True})
 
 
 @pytest.mark.asyncio

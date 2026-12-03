@@ -95,6 +95,22 @@ class OwnedRetrospective63ReportingV1:
         _need(False)
 
 
+class OwnedRetrospective64ReportingV1:
+    __slots__ = ("__weakref__",)
+
+    def __new__(cls):
+        _need(False)
+
+    def __copy__(self):
+        _need(False)
+
+    def __deepcopy__(self, memo):
+        _need(False)
+
+    def __reduce_ex__(self, protocol):
+        _need(False)
+
+
 def _settings():
     value = configured.get_settings()
     _need(
@@ -144,12 +160,19 @@ def require_retrospective63_reporting_settings_v1(settings, *, delivery):
     require_retrospective60_reporting_settings_v1(settings, delivery=delivery)
 
 
+def require_retrospective64_reporting_settings_v1(settings, *, delivery):
+    """Require report-only settings before opening a DB0064 witness."""
+    require_retrospective60_reporting_settings_v1(settings, delivery=delivery)
+
+
 def _settings_for(profile):
     if profile is profiles.DB0058:
         return _settings()
-    _need(profile in (profiles.DB0060, profiles.DB0063))
+    _need(profile in (profiles.DB0060, profiles.DB0063, profiles.DB0064))
     value = configured.get_settings()
-    if profile is profiles.DB0063:
+    if profile is profiles.DB0064:
+        require_retrospective64_reporting_settings_v1(value, delivery=True)
+    elif profile is profiles.DB0063:
         require_retrospective63_reporting_settings_v1(value, delivery=True)
     else:
         require_retrospective60_reporting_settings_v1(value, delivery=True)
@@ -161,8 +184,10 @@ def _lease_type(profile):
         return OwnedCurrent58ReportingV1
     if profile is profiles.DB0060:
         return OwnedRetrospective60ReportingV1
-    _need(profile is profiles.DB0063)
-    return OwnedRetrospective63ReportingV1
+    if profile is profiles.DB0063:
+        return OwnedRetrospective63ReportingV1
+    _need(profile is profiles.DB0064)
+    return OwnedRetrospective64ReportingV1
 
 
 def _record(cap, *, profile=profiles.DB0058):
@@ -199,6 +224,11 @@ async def acquire_retrospective63_reporting_v1():
     return await _acquire_reporting(profiles.DB0063)
 
 
+async def acquire_retrospective64_reporting_v1():
+    """Acquire only the current stopped-report data path."""
+    return await _acquire_reporting(profiles.DB0064)
+
+
 def _source_manifest():
     expected = manifest.read_manifest(_ROOT / "MANIFEST.sha256")
     _need(manifest.build_manifest(_ROOT) == expected)
@@ -208,9 +238,7 @@ def _source_manifest():
 async def _acquire_reporting(profile):
     settings = _settings_for(profile)
     _need(len(_LEASES) + len(_UNKNOWN) < 16)
-    source_manifest = (
-        _source_manifest() if profile in (profiles.DB0060, profiles.DB0063) else None
-    )
+    source_manifest = _source_manifest() if profile is not profiles.DB0058 else None
     context = tls.configured_native_pg_tls_context_v1(
         ca_file=settings.ctcc_native_pg_tls_ca_file,
         ca_sha256=settings.ctcc_native_pg_tls_ca_sha256,
@@ -319,6 +347,12 @@ def retrospective63_reporting_context_v1(cap, *, key):
     return value["selected"], value["identity"]
 
 
+def retrospective64_reporting_context_v1(cap, *, key):
+    _need(key is _CONTEXT_KEY_V1)
+    value = _record(cap, profile=profiles.DB0064)
+    return value["selected"], value["identity"]
+
+
 @asynccontextmanager
 async def current58_reporting_transaction_v1(cap, *, key):
     _need(key is _CONTEXT_KEY_V1)
@@ -341,6 +375,13 @@ async def retrospective63_reporting_transaction_v1(cap, *, key):
 
 
 @asynccontextmanager
+async def retrospective64_reporting_transaction_v1(cap, *, key):
+    _need(key is _CONTEXT_KEY_V1)
+    async with _reporting_transaction(cap, profiles.DB0064) as session:
+        yield session
+
+
+@asynccontextmanager
 async def _reporting_transaction(cap, profile):
     value = _record(cap, profile=profile)
     selected, expected = value["selected"], value["identity"]
@@ -348,6 +389,7 @@ async def _reporting_transaction(cap, profile):
         selected,
         expected,
         permit_stopped_report63=profile is profiles.DB0063,
+        permit_stopped_report64=profile is profiles.DB0064,
     )
     _record(cap, profile=profile)
     factory, engine, names, _ = value["pins"]
@@ -379,6 +421,15 @@ async def close_retrospective60_reporting_v1(cap):
 
 async def close_retrospective63_reporting_v1(cap):
     profile = profiles.DB0063
+    value = _record(cap, profile=profile)
+    await _dispose_reporting_engines(value, cap, _UNKNOWN)
+    del _LEASES[cap]
+    _need(value["settings"] is _settings_for(profile))
+    _need(value["source_manifest"] == _source_manifest())
+
+
+async def close_retrospective64_reporting_v1(cap):
+    profile = profiles.DB0064
     value = _record(cap, profile=profile)
     await _dispose_reporting_engines(value, cap, _UNKNOWN)
     del _LEASES[cap]
@@ -495,6 +546,11 @@ _NATIVE_GUARD = guard.install_native_guards_v1(
         "retrospective63_reporting_transaction_v1",
         "close_retrospective63_reporting_v1",
         "require_retrospective63_reporting_settings_v1",
+        "acquire_retrospective64_reporting_v1",
+        "retrospective64_reporting_context_v1",
+        "retrospective64_reporting_transaction_v1",
+        "close_retrospective64_reporting_v1",
+        "require_retrospective64_reporting_settings_v1",
     ),
     dependencies=(
         configured,

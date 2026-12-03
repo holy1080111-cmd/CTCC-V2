@@ -83,7 +83,7 @@ async def observe_current0057_g12_writer_profile_v1(
     """
     try:
         head = profiles.head(profile)
-        _need(head in {"0057", "0058", "0059", "0060", "0061", "0062", "0063"})
+        _need(head in {"0057", "0058", "0059", "0060", "0061", "0062", "0063", "0064"})
         previous, delta = _plans(writer, custody, frame_reader)
         names = (writer, custody, frame_reader)
         _need(type(connection) is AsyncConnection and connection.in_transaction())
@@ -130,6 +130,7 @@ async def observe_current0057_g12_writer_profile_v1(
                 profiles.DB0061,
                 profiles.DB0062,
                 profiles.DB0063,
+                profiles.DB0064,
             )
             else previous + delta
         )

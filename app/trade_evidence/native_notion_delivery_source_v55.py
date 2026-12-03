@@ -19,6 +19,9 @@ from app.database.repositories import native_closed_reporting_v55 as reports
 from app.database.repositories import (
     native_current58_notion_projection_v1 as current_projection,
 )
+from app.database.repositories import (
+    native_retrospective_reporting_v60 as retained_report_rows,
+)
 from app.domain import native_clock
 from app.domain.source_primitives import decode, sha, utc_from_ns, validate_stamps
 from app.trade_evidence import (
@@ -40,6 +43,7 @@ _INVOKE_KEY_V55 = object()
 _CURRENT58_KEY_V1 = object()
 _RETROSPECTIVE60_KEY_V1 = object()
 _RETROSPECTIVE63_KEY_V1 = object()
+_RETROSPECTIVE64_KEY_V1 = object()
 _ISSUING = {}
 _CAPS = WeakKeyDictionary()
 _UNKNOWN = {}
@@ -263,6 +267,25 @@ def _replay_retrospective63_reporting_lease_v1(binding, *, key):
     return cap
 
 
+def _replay_retrospective64_reporting_lease_v1(binding, *, key):
+    if key is not _RETROSPECTIVE64_KEY_V1 or type(binding) is not object:
+        _deny()
+    state = _ISSUING.get(binding)
+    if type(state) is not dict or state["phase"] != "READING":
+        _deny()
+    _check(state)
+    cap = state.get("retrospective64_lease")
+    selected, identity = current58.retrospective64_reporting_context_v1(
+        cap, key=current58._CONTEXT_KEY_V1
+    )
+    if (
+        selected.writer_factory is not state["factory"]
+        or identity.schema != "ctcc.native_only.restricted_role_identity0064.v2"
+    ):
+        _deny()
+    return cap
+
+
 async def acquire_native_notion_delivery_source_v55(
     *, root, report_id, expected_envelope_sha256
 ):
@@ -271,7 +294,6 @@ async def acquire_native_notion_delivery_source_v55(
         root=root,
         report_id=report_id,
         expected_envelope_sha256=expected_envelope_sha256,
-        retrospective_only=False,
     )
 
 
@@ -283,7 +305,7 @@ async def acquire_retrospective60_notion_delivery_source_v1(
         root=root,
         report_id=report_id,
         expected_envelope_sha256=expected_envelope_sha256,
-        retrospective_only=True,
+        retrospective_head="0060",
     )
 
 
@@ -295,22 +317,29 @@ async def acquire_retrospective63_notion_delivery_source_v1(
         root=root,
         report_id=report_id,
         expected_envelope_sha256=expected_envelope_sha256,
-        retrospective_only=True,
-        retrospective63_only=True,
+        retrospective_head="0063",
+    )
+
+
+async def acquire_retrospective64_notion_delivery_source_v1(
+    *, root, report_id, expected_envelope_sha256
+):
+    """Issue a one-use capability from the stopped DB0064 report profile."""
+    return await _acquire_native_notion_delivery_source_v55(
+        root=root,
+        report_id=report_id,
+        expected_envelope_sha256=expected_envelope_sha256,
+        retrospective_head="0064",
     )
 
 
 async def _acquire_native_notion_delivery_source_v55(
-    *,
-    root,
-    report_id,
-    expected_envelope_sha256,
-    retrospective_only,
-    retrospective63_only=False,
+    *, root, report_id, expected_envelope_sha256, retrospective_head=None
 ):
-    if type(retrospective_only) is not bool or type(retrospective63_only) is not bool:
-        _deny()
-    if retrospective63_only and not retrospective_only:
+    if retrospective_head is not None and (
+        type(retrospective_head) is not str
+        or retrospective_head not in ("0060", "0063", "0064")
+    ):
         _deny()
     if len(_CAPS) + len(_ISSUING) + len(_UNKNOWN) >= _MAX_CAPS:
         _deny()
@@ -323,13 +352,13 @@ async def _acquire_native_notion_delivery_source_v55(
         or not settings.submission_outbox_root
     ):
         _deny()
-    if retrospective_only:
+    if retrospective_head is not None:
         try:
-            settings_check = (
-                current58.require_retrospective63_reporting_settings_v1
-                if retrospective63_only
-                else current58.require_retrospective60_reporting_settings_v1
-            )
+            settings_check = {
+                "0060": current58.require_retrospective60_reporting_settings_v1,
+                "0063": current58.require_retrospective63_reporting_settings_v1,
+                "0064": current58.require_retrospective64_reporting_settings_v1,
+            }[retrospective_head]
             settings_check(settings, delivery=True)
         except ValueError:
             _deny()
@@ -385,13 +414,19 @@ async def _acquire_native_notion_delivery_source_v55(
         reader = reports.read_native_notion_projection_v55
         head = None
         stage = "lease"
-        if retrospective63_only:
+        if retrospective_head == "0064":
+            head, state_slot = "0064", "retrospective64_lease"
+            context = current58.retrospective64_reporting_context_v1
+            close_reporting = current58.close_retrospective64_reporting_v1
+            reader = current_projection.read_retrospective64_notion_projection_v1
+            current_cap = await current58.acquire_retrospective64_reporting_v1()
+        elif retrospective_head == "0063":
             head, state_slot = "0063", "retrospective63_lease"
             context = current58.retrospective63_reporting_context_v1
             close_reporting = current58.close_retrospective63_reporting_v1
             reader = current_projection.read_retrospective63_notion_projection_v1
             current_cap = await current58.acquire_retrospective63_reporting_v1()
-        elif retrospective_only:
+        elif retrospective_head == "0060":
             head, state_slot = "0060", "retrospective60_lease"
             context = current58.retrospective60_reporting_context_v1
             close_reporting = current58.close_retrospective60_reporting_v1
@@ -456,18 +491,17 @@ async def _acquire_native_notion_delivery_source_v55(
             if a[:7] != b[:7] or a[8] == b[8] or a[9] > b[9]:
                 _deny()
             document = decode(second.proof_json, 65536)
+            proof_schema = {
+                "0063": "ctcc.native_historical_notion_projection.v2",
+                "0064": "ctcc.native_historical_notion_projection.v3",
+            }.get(head, "ctcc.native_historical_notion_projection.v1")
             if (
-                document["schema_version"]
-                != (
-                    "ctcc.native_historical_notion_projection.v2"
-                    if retrospective63_only
-                    else "ctcc.native_historical_notion_projection.v1"
-                )
+                document["schema_version"] != proof_schema
                 or document["envelope_sha256"] != expected
                 or document["report_id"] != report_id
                 or head is not None
                 and document.get("database_head") != head
-                or retrospective63_only
+                or head in ("0063", "0064")
                 and (
                     type(document.get("stopped_control_sha256")) is not str
                     or len(document["stopped_control_sha256"]) != 64
@@ -716,6 +750,7 @@ _NATIVE_GUARD = guard.install_native_guards_v1(
         "acquire_native_notion_delivery_source_v55",
         "acquire_retrospective60_notion_delivery_source_v1",
         "acquire_retrospective63_notion_delivery_source_v1",
+        "acquire_retrospective64_notion_delivery_source_v1",
         "verify_native_notion_binding_v55",
         "_invoke_native_notion_adapter_v55",
         "make_native_notion_adapter_v55",
@@ -727,6 +762,8 @@ _NATIVE_GUARD = guard.install_native_guards_v1(
         current_projection,
         current_projection.stopped,
         current_projection.stopped.legacy63,
+        current_projection.stopped.retained64,
+        retained_report_rows,
         current_projection.locked,
         current_projection.control,
         root_pin,

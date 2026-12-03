@@ -8,7 +8,7 @@ param(
     [string] $ProfileFile,
     [string] $ConfigurationIntentId,
     [switch] $ResolveConfiguration,
-    [ValidateSet('analysis', 'demo', 'demo-recovery', 'live', 'paper', 'report-0063')] [string] $Tool = 'analysis',
+    [ValidateSet('analysis', 'demo', 'demo-recovery', 'live', 'paper', 'report-0063', 'report-0064')] [string] $Tool = 'analysis',
     [ValidateRange(1024, 65535)] [int] $Port = 8128,
     [string] $Python = 'python.exe',
     [switch] $DryRun
@@ -72,13 +72,16 @@ try {
         exit $RecoveryExitCode
     }
     $Operation = if ($Mode -eq 'Check') { '--check' } else { '--serve' }
+    $ReportTools = @('report-0063', 'report-0064')
     $Launcher = switch ($Tool) {
         'paper' { 'scripts.run_paper58_owned_v1' }
-        'report-0063' { 'scripts.run_native_retrospective_notion_outbox_0063_v1' }
+        { $_ -in $ReportTools } { 'scripts.run_native_retrospective_notion_outbox_0063_v1' }
         default { 'scripts.launch_windows_tool_0058_v1' }
     }
     $LaunchArguments = @('--profile', ([IO.Path]::GetFullPath($ProfileFile)), $Operation)
-    if ($PSBoundParameters.ContainsKey('Tool') -and $Tool -notin @('paper', 'report-0063')) {
+    if ($Tool -eq 'report-0064') {
+        $LaunchArguments += @('--database-head', '0064')
+    } elseif ($PSBoundParameters.ContainsKey('Tool') -and $Tool -ne 'paper' -and $Tool -notin $ReportTools) {
         $LaunchArguments += @('--expected-mode', $Tool.ToLowerInvariant())
     }
     Invoke-CTCCPython $RuntimePython $RuntimeSource $Launcher $LaunchArguments

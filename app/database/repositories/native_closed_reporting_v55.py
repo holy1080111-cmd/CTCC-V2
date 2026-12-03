@@ -85,7 +85,7 @@ async def verify_native_terminal_spool_v55(repository, session, spool):
         ) from None
 
 
-async def _replay_native_terminal_spool(session, spool):
+async def _replay_native_terminal_spool(session, spool, *, physical_head=None):
     """Replay the inherited row policy after the owning path verifies its catalog."""
     from app.database.repositories import native_postsubmit_v1 as native
     from app.database.repositories.submission_reporting import spool_identity
@@ -106,11 +106,19 @@ async def _replay_native_terminal_spool(session, spool):
             and reservation.state_revision == 4
         )
         version = decode(outcome.capture_json.encode(), 140000).get("version")
+        if physical_head is not None:
+            _need(
+                type(physical_head) is str
+                and physical_head == "0064"
+                and version == "ctcc.native_retrospective_oco_report_ready.v60"
+            )
         if version == "ctcc.native_retrospective_oco_report_ready.v60":
             from app.database.repositories import native_retrospective_reporting_v60
 
             return await native_retrospective_reporting_v60.replay_retrospective_terminal_spool_data_v60(
-                session, spool
+                session,
+                spool,
+                physical_head="0060" if physical_head is None else physical_head,
             )
         if version == "ctcc.native_original_oco_report_ready.v1":
             from app.database.repositories import (
