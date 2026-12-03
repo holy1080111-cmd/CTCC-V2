@@ -7,7 +7,7 @@ import getpass
 import re
 import secrets
 import sys
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 from uuid import uuid4
 
 from app.config.windows_tool_profile_0058_v1 import REPORT_MODES
@@ -71,15 +71,23 @@ def _path(label):
     return path
 
 
-def _new_notion_outbox(root):
+def _new_private_evidence_directory(root, name):
+    from app.trade_evidence import storage
     from app.trade_evidence.native_private_root_v2 import (
         mkdir_private_evidence_child_v2,
     )
-    from app.trade_qualification.account_native_proof_storage import _root_context
 
-    with _root_context(root) as directory:
-        mkdir_private_evidence_child_v2(directory, "notion-outbox")
-    return root / "notion-outbox"
+    package.need(type(root) in (PosixPath, WindowsPath))
+    hold_root = (
+        storage._windows_root if sys.platform == "win32" else storage._posix_root
+    )
+    with hold_root(storage._root_path(root)) as directory:
+        mkdir_private_evidence_child_v2(directory, name)
+    return root / name
+
+
+def _new_notion_outbox(root):
+    return _new_private_evidence_directory(root, "notion-outbox")
 
 
 def _existing_notion_locators():
@@ -237,9 +245,6 @@ def configure(package_root, identity, mode, port):
         SCHEMA,
         build_profile_settings,
     )
-    from app.trade_evidence.native_private_root_v2 import (
-        mkdir_private_evidence_child_v2,
-    )
 
     if mode in REPORT_MODES:
         values = _stopped_report_settings(mode)
@@ -261,11 +266,7 @@ def configure(package_root, identity, mode, port):
         ca = _path("已核對的 PostgreSQL CA 檔案")
         values["ctcc_native_pg_tls_ca_file"] = str(ca)
         values["ctcc_native_pg_tls_ca_sha256"] = package.sha(package.regular(ca, 65536))
-        from app.trade_qualification.account_native_proof_storage import _root_context
-
-        with _root_context(root) as directory:
-            mkdir_private_evidence_child_v2(directory, "demo-evidence")
-        evidence = root / "demo-evidence"
+        evidence = _new_private_evidence_directory(root, "demo-evidence")
         values["okx_demo_native_evidence_root"] = str(evidence)
         # Native Control config/qualification owns risk, not legacy score or
         # continuous scheduler switches. Defaults stay conservative and OFF.

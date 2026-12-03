@@ -563,7 +563,7 @@ def test_native_demo_risk_preset_keeps_runtime_fences_and_freezes_scoped_math(
     assert actual.okx_demo_trade_cooldown_seconds == 1800
 
 
-def test_native_demo_risk_preset_loads_once_in_a_fresh_process():
+def test_native_demo_risk_preset_loads_once_in_a_fresh_process(tmp_path):
     doc = document("demo")
     doc["settings"].update(
         okx_demo_api_key="synthetic_key",
@@ -577,10 +577,30 @@ def test_native_demo_risk_preset_loads_once_in_a_fresh_process():
 import json
 import os
 import sys
+from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
 from app.config import settings as configuration
 from app.config import windows_tool_profile_0058_v1 as profile
+from scripts import configure_windows_tool_0058_v1 as wizard
+
+os.environ["LIVE_TRADING"] = "true"
+os.environ["OKX_DEMO_AUTO_EXECUTION"] = "true"
+if sys.platform == "win32":
+    root = wizard.create_private_root()
+else:
+    root = Path(sys.argv[2]) / "private-setup"
+    root.mkdir(mode=0o700)
+try:
+    child = wizard._new_private_evidence_directory(root, "demo-evidence")
+    assert child == root / "demo-evidence" and child.is_dir()
+    child.rmdir()
+    outbox = wizard._new_notion_outbox(root)
+    assert outbox == root / "notion-outbox" and outbox.is_dir()
+    outbox.rmdir()
+finally:
+    root.rmdir()
+assert "app.trade_qualification.account_native_proof_storage" not in sys.modules
 
 document = json.load(sys.stdin)
 profile.read_profile = lambda path: document
@@ -593,7 +613,7 @@ assert not actual.okx_demo_continuous_session_enabled
 assert "app.exchange.okx.public_rest" not in sys.modules
 """
     completed = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", program, str(ROOT)],
+        [sys.executable, "-I", "-B", "-c", program, str(ROOT), str(tmp_path)],
         input=json.dumps(doc),
         text=True,
         capture_output=True,
