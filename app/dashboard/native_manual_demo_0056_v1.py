@@ -339,6 +339,78 @@ _SCRIPT = r"""
 })();
 """
 
+_OBSERVATION_SCRIPT = r"""
+(() => {
+  'use strict';
+  const el = id => document.getElementById(id);
+  const statusFields = [
+    ['recoveredState', 'recovered', true, '已確認'],
+    ['armState', 'armed', false, '未 Arm'],
+    ['stopState', 'emergency_stop', true, '已停止'],
+    ['lockState', 'locked', true, '已鎖定']
+  ];
+  const token = () => el('token').value.trim();
+  const requests = {refresh: 0, history: 0};
+  function clearStatus() {
+    for (const [id] of statusFields) el(id).textContent = '未知';
+    el('statusMessage').textContent = '尚未讀取狀態。';
+    el('statusDetail').textContent = '';
+  }
+  function credentialsChanged() {
+    const disabled = token().length < 32;
+    for (const id of ['refresh', 'history']) {
+      requests[id]++;
+      el(id).disabled = disabled;
+    }
+    clearStatus();
+    el('result').textContent = '';
+    el('resultMessage').textContent = '尚未讀取紀錄。';
+  }
+  async function read(id, path, message, render) {
+    const auth = token();
+    if (auth.length < 32) return;
+    const revision = ++requests[id];
+    try {
+      const response = await fetch(path, {
+        method: 'GET', headers: {'X-CTCC-Token': auth, 'Accept': 'application/json'},
+        credentials: 'omit', redirect: 'error', mode: 'same-origin', cache: 'no-store', referrerPolicy: 'no-referrer'
+      });
+      if (!response.ok) throw Error();
+      const type = response.headers.get('content-type') || '';
+      const body = await response.text();
+      if (!type.toLowerCase().includes('application/json') || body.length > 131072) throw Error();
+      if (revision === requests[id]) render(JSON.parse(body), auth);
+    } catch (_) {
+      if (revision !== requests[id]) return;
+      if (id === 'refresh') clearStatus();
+      else el('result').textContent = '';
+      el(message).textContent = '無法確認本機讀取結果。請檢查服務與操作權杖。';
+    }
+  }
+  el('token').addEventListener('input', credentialsChanged);
+  el('forget').addEventListener('click', () => { el('token').value = ''; credentialsChanged(); });
+  el('refresh').addEventListener('click', () => read('refresh', '/api/demo-automation/status', 'statusMessage', value => {
+    if (!value || statusFields.some(([,key,expected]) => value[key] !== expected)) throw Error();
+    const state = {};
+    for (const [id, key, expected, label] of statusFields) {
+      el(id).textContent = label;
+      state[key] = expected;
+    }
+    el('statusDetail').textContent = JSON.stringify(state, null, 2);
+    el('statusMessage').textContent = '本機已停止並撤銷 Arm。';
+  }));
+  el('history').addEventListener('click', () => read('history', '/api/demo-automation/history?limit=20', 'resultMessage', (value, auth) => {
+    if (!Array.isArray(value) || value.length > 20) throw Error();
+    el('result').textContent = JSON.stringify(value, (key, item) => {
+      if (/token|secret|passphrase|password|api.?key|authorization/i.test(key)) return '[已隱藏]';
+      return typeof item === 'string' ? item.split(auth).join('[已隱藏]') : item;
+    }, 2);
+    el('resultMessage').textContent = '已讀取近期本機紀錄。';
+  }));
+  credentialsChanged();
+})();
+"""
+
 
 def _configuration(settings):
     symbols = settings.okx_demo_allowed_symbol_list
@@ -392,10 +464,20 @@ def _phrase(label, field, phrase):
     return f'<label>{html.escape(label)}<code>{html.escape(phrase)}</code><input id="{field}" class="phrase" autocomplete="off" spellcheck="false" aria-label="{html.escape(label)}確認文字" placeholder="請完整輸入上方文字"></label>'
 
 
-def render_manual_demo_dashboard_0056_v1(settings, *, recovery_only=False):
-    if type(recovery_only) is not bool:
+def render_manual_demo_dashboard_0056_v1(
+    settings, *, recovery_only=False, observation_only=False
+):
+    if (
+        type(recovery_only) is not bool
+        or type(observation_only) is not bool
+        or (recovery_only and observation_only)
+    ):
         raise ValueError("native_manual_dashboard_profile_invalid")
-    if recovery_only:
+    if observation_only:
+        config = {}
+        title = "Demo 停止狀態"
+        description = "只讀顯示本機停止狀態與近期紀錄。交易所曝險與保護狀態需另行核對。"
+    elif recovery_only:
         config = {
             "recovery_only": True,
             "phrases": {"emergency": EMERGENCY_STOP_PHRASE},
@@ -428,18 +510,27 @@ def render_manual_demo_dashboard_0056_v1(settings, *, recovery_only=False):
         initialization = f"""<section class="card"><h2><span class="step">02</span>恢復與初始化</h2><p class="note">首次使用先初始化風控計數器，再核對並清除停止；已初始化者請保留原紀錄，不需重做。清除停止不會自動 Arm。</p>{_phrase("初始化風控計數器", "counterPhrase", COUNTER_CONFIRMATION_V1)}<button id="initializeCounter" disabled>初始化一次</button><div class="separator"></div>{_phrase("清除停止", "clearPhrase", CLEAR_CONFIRMATION_V2)}<button id="clearStop" disabled>核對並清除停止</button></section>"""
         entry_controls = f"""<section class="card wide"><h2><span class="step">03</span>商品與風險設定</h2><p class="note">{mode_note} 本機設定的槓桿上限：{config["max_leverage"]}x，合約張數上限：{config["max_contracts"]}。</p><div class="fields"><label>永續合約<select id="instrument">{symbols}</select></label><label>進場策略<select id="strategy">{strategies}</select></label><label>合約張數<input id="contracts" inputmode="decimal" autocomplete="off" placeholder="依商品合約規格填入，例：1"></label><label>槓桿上限<select id="leverage">{leverage}</select></label></div>{_phrase("空倉時設定槓桿", "leveragePhrase", CONFIGURE_LEVERAGE_CONFIRMATION_V1)}<button id="configureLeverage" disabled>核對空倉並設定槓桿</button></section>
 <section class="card"><h2><span class="step">04</span>正常 Demo 開倉</h2><p class="note">通過完整驗證並成交後，保留原 TP／SL 的交易所保護，等待原保護出場。每次只授權一次進場，成交後撤銷進場權限；不會改價、加單或自動重送。</p>{_phrase("本次 Arm", "armPhrase", ARM_PHRASE)}{_phrase("本次執行", "executePhrase", EXECUTE_PHRASE)}{_phrase("保留原 TP／SL", "holdPhrase", PROTECTED_ENTRY_CONFIRMATION_V1)}<button id="entryHold" disabled>驗證開倉並保留原保護</button><details><summary>工程進出場驗收</summary><p class="note">此流程在成交並核對保護後，立即嘗試受控平倉，用於進出場驗收。</p><button id="armExecute" class="secondary" disabled>進出場驗收：成交後立即受控平倉</button></details><p id="progress" class="note" role="status">等待手動操作</p></section>"""
-    script = _SCRIPT.replace(
-        "__CONFIG__", json.dumps(config, ensure_ascii=True, separators=(",", ":"))
+    script = (
+        _OBSERVATION_SCRIPT
+        if observation_only
+        else _SCRIPT.replace(
+            "__CONFIG__", json.dumps(config, ensure_ascii=True, separators=(",", ":"))
+        )
     )
     body = f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CTCC · {title}</title><style>{_STYLE}</style></head><body><main>
 <header><div><div class="eyebrow">CTCC V2 · LOCAL CONTROL</div><h1>{title}</h1><p class="muted">{description}</p></div><span class="pill">OKX 模擬交易</span></header>
 <section class="card"><h2><span class="step">01</span>連線與目前狀態</h2><label>本機 CTCC 操作權杖<input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="輸入本機私人設定中的操作權杖"></label><div class="row"><button id="refresh" disabled>讀取狀態</button><button id="history" class="secondary" disabled>舊流程紀錄</button><button id="forget" class="secondary">清除權杖</button><small>只保留於本頁記憶體，關閉或重新載入後需重輸。</small></div><div class="status-grid"><div><span>啟動恢復</span><strong id="recoveredState">未知</strong></div><div><span>Arm</span><strong id="armState">未知</strong></div><div><span>緊急停止</span><strong id="stopState">未知</strong></div><div><span>鎖定狀態</span><strong id="lockState">未知</strong></div></div><p id="statusMessage" class="note" role="status">尚未讀取狀態。</p><details><summary>查看本機狀態回覆</summary><pre id="statusDetail"></pre></details></section>
-<div id="uncertain" class="warning" hidden role="alert">操作結果不確定：此頁已鎖定新增曝險。請保留紀錄，使用預留 ID 對帳；請勿重送。對帳回覆不會自動解除此鎖定。</div>
+"""
+    if observation_only:
+        body += '<section class="card"><h2>近期本機紀錄</h2><p id="resultMessage" role="status">尚未讀取紀錄。</p><pre id="result" aria-label="紀錄回覆"></pre></section>'
+    else:
+        body += f"""<div id="uncertain" class="warning" hidden role="alert">操作結果不確定：此頁已鎖定新增曝險。請保留紀錄，使用預留 ID 對帳；請勿重送。對帳回覆不會自動解除此鎖定。</div>
 <div class="grid">{initialization}
 <section class="card safety"><h2>安全控制</h2><p class="note">長時間執行中仍可操作。停止不會靜默平倉或取消既有保護。</p><button id="stop" class="secondary" disabled>停止並撤銷本機 Arm</button><div class="separator"></div>{_phrase("緊急停止", "emergencyPhrase", EMERGENCY_STOP_PHRASE)}<button id="emergencyStop" class="danger" disabled>緊急停止</button><p id="safetyMessage" class="note" role="status"></p><details><summary>查看停止回覆</summary><pre id="safetyResult"></pre></details></section>
 {entry_controls}
 <section class="card"><h2>未決結果對帳</h2><p class="note">送出後斷線或重新啟動，可先從本機找回交易，再讀取交易所核對。查詢與對帳不會重新送單。</p><button id="loadJournal" class="secondary" disabled>查找本機交易紀錄</button><p id="journalMessage" class="note" role="status">尚未讀取本機紀錄，待處理數量未知。</p><div id="configurationJournal" class="warning" hidden><strong>待復原的槓桿設定</strong><p id="configurationJournalState"></p><code id="configurationJournalId"></code><p>請保持停止並保留此設定意圖 ID。</p></div><label>選取交易<select id="journalSelection" disabled><option value="">請先查找本機交易紀錄</option></select></label><label>預留 ID<input id="reservation" class="phrase" autocomplete="off" spellcheck="false" maxlength="64" placeholder="請從原操作紀錄複製完整 64 字元 ID"></label><button id="reconcile" disabled>對帳此預留紀錄</button><p class="note">若查詢失敗，請保持停止；不可將無法讀取當成沒有持倉或未曾送出。</p></section>
-<section class="card wide"><h2>操作結果</h2><p id="resultMessage" role="status">尚未送出操作。</p><pre id="result" aria-label="操作回覆"></pre></section></div></main><script>{script}</script></body></html>"""
+<section class="card wide"><h2>操作結果</h2><p id="resultMessage" role="status">尚未送出操作。</p><pre id="result" aria-label="操作回覆"></pre></section></div>"""
+    body += f"</main><script>{script}</script></body></html>"
     digest = lambda text: base64.b64encode(
         hashlib.sha256(text.encode("utf-8")).digest()
     ).decode("ascii")
@@ -460,9 +551,11 @@ def render_manual_demo_dashboard_0056_v1(settings, *, recovery_only=False):
 
 async def manual_demo_dashboard_0056_v1(request: Request):
     try:
+        head = request.app.state.native_manual_demo_database_head
         return render_manual_demo_dashboard_0056_v1(
-            get_settings(),
-            recovery_only=request.app.state.native_manual_demo_database_head == "0059",
+            None if head == "0062" else get_settings(),
+            recovery_only=head == "0059",
+            observation_only=head == "0062",
         )
     except Exception:  # noqa: BLE001 -- no configured setting or secret may enter an error page.
         raise HTTPException(

@@ -13,6 +13,9 @@ from app.core import native_manual_demo_lifespan_0056_v1 as startup
 from scripts.verify_migration_identity import database_head
 from tests.unit.test_native_journal_api_v1 import response
 from tests.unit.test_native_manual_demo_http_0056_v1 import TOKEN, app
+from tests.unit.test_native_manual_demo_lifespan_0056_v1 import (
+    settings as manual_settings,
+)
 
 
 @pytest.mark.asyncio
@@ -81,6 +84,47 @@ async def test_unknown_head_never_exposes_manual_journal_or_ready(monkeypatch, h
     assert instance.state.native_manual_demo_recovery_confirmed is False
     assert instance.state.native_manual_demo_database_head is None
     stop.assert_not_awaited()
+    dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_enabled", [False, True])
+async def test_manual_0062_lifespan_serves_only_the_stopped_profile(
+    monkeypatch, worker_enabled
+):
+    instance = app(monkeypatch, ready=False)
+    vars(main.settings).update(
+        vars(manual_settings(submission_outbox_enabled=worker_enabled))
+    )
+    monkeypatch.setattr(
+        startup, "start_manual_demo_0056_v1", AsyncMock(return_value="0062")
+    )
+    stop, dispose, start_worker = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(main.safe_demo_automation, "stop", stop)
+    monkeypatch.setattr(main, "engine", SimpleNamespace(dispose=dispose))
+    monkeypatch.setattr(main.submission_outbox_runtime, "start", start_worker)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=instance), base_url="http://local"
+    ) as client:
+        assert (await client.get("/readiness")).status_code == 503
+        if worker_enabled:
+            with pytest.raises(startup.NativeManualDemoStartup0056Error):
+                async with main.lifespan(instance):
+                    pytest.fail("DB0062 admitted an outbox worker")
+            stop.assert_not_awaited()
+        else:
+            async with main.lifespan(instance):
+                ready = await client.get("/readiness")
+                assert ready.status_code == 200
+                body = ready.json()
+                assert body["status"] == "NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1"
+                assert body["database_head"] == "0062"
+                assert body["observation_only"] is True
+                assert body["execution_authority"] is False
+            stop.assert_awaited_once()
+        assert (await client.get("/readiness")).status_code == 503
+    start_worker.assert_not_awaited()
     dispose.assert_awaited_once()
 
 

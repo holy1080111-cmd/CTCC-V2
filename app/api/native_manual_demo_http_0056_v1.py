@@ -1,4 +1,4 @@
-"""Manual native Demo surface; every write retains original authentication."""
+"""Manual native Demo controls and stopped observation."""
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.routing import APIRoute
@@ -21,6 +21,16 @@ _RECOVERY_ROUTES = frozenset(
         ("POST", "/api/demo-automation/native/reconcile"),
     }
 )
+_OBSERVATION_ROUTES = frozenset(
+    {
+        ("GET", "/"),
+        ("GET", "/dashboard"),
+        ("GET", "/liveness"),
+        ("GET", "/readiness"),
+        ("GET", "/api/demo-automation/status"),
+        ("GET", "/api/demo-automation/history"),
+    }
+)
 
 
 async def _require_ready(request: Request):
@@ -29,19 +39,24 @@ async def _require_ready(request: Request):
         getattr(request.app.state, "native_manual_demo_recovery_confirmed", None)
         is not True
         or type(head) is not str
-        or head not in ("0056", "0057", "0058", "0059")
+        or head not in ("0056", "0057", "0058", "0059", "0062")
     ):
         raise HTTPException(
             status_code=503, detail="native_manual_demo_recovery_unconfirmed"
         )
-    if head == "0059":
+    if head in ("0059", "0062"):
+        observation_only = head == "0062"
+        allowed = _OBSERVATION_ROUTES if observation_only else _RECOVERY_ROUTES
         route = request.scope.get("route")
         if (
             not isinstance(route, APIRoute)
-            or (request.method, route.path) not in _RECOVERY_ROUTES
+            or (request.method, route.path) not in allowed
         ):
             raise HTTPException(
-                status_code=409, detail="native_manual_demo_recovery_only"
+                status_code=409,
+                detail="native_manual_demo_observation_only"
+                if observation_only
+                else "native_manual_demo_recovery_only",
             )
 
 
@@ -61,6 +76,14 @@ router.add_api_route(
 @router.get("/readiness")
 async def readiness(request: Request):
     head = request.app.state.native_manual_demo_database_head
+    if head == "0062":
+        return {
+            "status": "NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1",
+            "database_head": head,
+            "startup_recovery_confirmed": True,
+            "execution_authority": False,
+            "observation_only": True,
+        }
     return {
         "status": "MANUAL_DEMO_RECOVERY_READY"
         if head == "0059"

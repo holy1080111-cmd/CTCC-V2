@@ -73,9 +73,15 @@ async def lifespan(instance: FastAPI):
             head = await start_manual_demo_0056_v1(
                 settings, AsyncSessionFactory, safe_demo_automation
             )
-            if type(head) is not str or head not in ("0056", "0057", "0058", "0059"):
+            if type(head) is not str or head not in (
+                "0056",
+                "0057",
+                "0058",
+                "0059",
+                "0062",
+            ):
                 raise RuntimeError("native_manual_demo_database_head_unconfirmed")
-            if head == "0059":
+            if head in ("0059", "0062"):
                 require_manual_demo_recovery_only_settings_0059_v1(settings)
             instance.state.native_manual_demo_database_head = head
         except BaseException:

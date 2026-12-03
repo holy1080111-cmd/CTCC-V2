@@ -78,9 +78,14 @@ protection and reporting definitions. The only data change is the Alembic
 revision. Returning to DB0061 has the same stopped-state requirements and
 preserves the cold result.
 
-DB0062 identifies a locally reconciled database at the time of migration. Live
-account reconciliation and normal service admission still require separate
-checks. The standard installer and default Alembic graph remain on DB0058.
+DB0062 identifies a locally reconciled database at the time of migration.
+The Windows `demo-recovery` profile can open a stopped observation session on
+DB0062. Startup verifies the actual restricted role and signed Demo account,
+reads back the account Stop, and checks the independent shared restart latch.
+The readiness status is `NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1`.
+Authenticated status and history are available. Fresh exchange exposure
+reconciliation and normal service admission still require separate checks.
+The `demo` profile and default Alembic graph use DB0058.
 
 Validation is scoped: 37 local DATA/HTTP/UI contract tests and nine executable
 synthetic DOM scenarios passed without database or exchange requests. The local

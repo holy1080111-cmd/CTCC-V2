@@ -152,6 +152,34 @@ async def _run_child(child_env, **changes):
     return process.returncode, json.loads(stdout.strip())
 
 
+async def _assert_actual_0062_stopped_startup(selected, stopped, shared_revision):
+    manifest_sha256 = hashlib.sha256(
+        (_SOURCE_ROOT / "MANIFEST.sha256").read_bytes()
+    ).hexdigest()
+    _, child_env = _child_settings(selected, manifest_sha256)
+    code, result = await _run_child(
+        child_env,
+        CTCC_MANUAL_STARTUP_CHILD_MODE="post_recovery62",
+        CTCC_MANUAL_STARTUP_0062_FIXTURE_UID=stopped.state.scope.account_id,
+    )
+    assert code == 0, result
+    assert result == {
+        "schema": "ctcc.native_manual_demo.actual_pg_child.0062.v1",
+        "status": "PASS",
+        "database_head": "0062",
+        "source_manifest_sha256": manifest_sha256,
+        "shared_control_cas_revisions": [shared_revision, shared_revision + 1],
+        "independent_readback_transactions": 2,
+        "account_stop_event_sha256": stopped.event_sha256,
+        "observation_only_http_verified": True,
+        "signed_account_handoff": "synthetic_fixture_scope_no_exchange",
+        "postgres_socket_routes_only": True,
+        "exchange_requests": 0,
+        "order_writes": 0,
+        "execution_authority": False,
+    }
+
+
 async def test_actual0056_manual_startup_uses_configured_roles_and_durable_restart_cas(
     _actual_0056_role_observation_lab,  # noqa: F811
 ):

@@ -207,26 +207,28 @@ def runtime_lock(root):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-async def _require_actual_demo_profile(profile):
+async def _require_actual_demo_profile(permitted):
     from app.core.native_role_witness_0056_v1 import (
         observe_restricted_native_roles_0056_witness_v1,
     )
     from app.demo_automation import native_server_selectors_v2 as selectors
-    from app.domain.native_database_profile_v1 import head
+    from app.domain.native_database_profile_v1 import from_head
 
-    expected = head(profile)
     selected = selectors.select_configured_native_demo_factories_v2()
     try:
-        package.need(
-            await selectors._observe_runtime_database_head_v2(selected) == expected
+        actual = await selectors._observe_runtime_database_head_v2(
+            selected, manual_startup=True
         )
+        profile = from_head(actual)
+        package.need(profile in permitted)
         roles = await observe_restricted_native_roles_0056_witness_v1(
             selected, source=package._SOURCE, profile=profile
         )
         package.need(
-            roles.observation.database_head == expected
+            roles.observation.database_head == actual
             and roles.startup_admission is roles.execution_authority is False
         )
+        return actual
     finally:
         await selectors._dispose_failed_selection_factories_v2(selected)
 
@@ -257,7 +259,11 @@ def build_tool(document):
 
     mode = document["mode"]
     package.need(mode in ("demo", "demo-recovery"))
-    profile = profiles.DB0059 if mode == "demo-recovery" else profiles.DB0058
+    permitted = (
+        (profiles.DB0059, profiles.DB0062)
+        if mode == "demo-recovery"
+        else (profiles.DB0058,)
+    )
     original = app.router.lifespan_context
 
     @asynccontextmanager
@@ -265,11 +271,10 @@ def build_tool(document):
         # Genuine SQL head, full catalog and roles BEFORE signed recovery. A
         # label/descriptor is insufficient. Main independently repeats startup.
         async with asyncio.timeout(45):
-            await _require_actual_demo_profile(profile)
+            head = await _require_actual_demo_profile(permitted)
         async with original(instance):
             package.need(
-                instance.state.native_manual_demo_database_head
-                == profiles.head(profile)
+                instance.state.native_manual_demo_database_head == head
                 and instance.state.native_manual_demo_recovery_confirmed is True
             )
             yield

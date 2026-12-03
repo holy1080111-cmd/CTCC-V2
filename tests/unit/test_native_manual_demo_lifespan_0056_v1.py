@@ -142,7 +142,7 @@ def lab(monkeypatch, profile=profiles.DB0056):
         return witness
 
     async def account_stop(*_args, **kwargs):
-        assert kwargs == {"reconcile_only": False}
+        assert kwargs == {"reconcile_only": profile is profiles.DB0062}
         seen.append("account_stop")
         return stop.NativeAccountRestartRecovery0056V1(
             "STOP_OBSERVED", 9, "a" * 64, database_head=profiles.head(profile)
@@ -155,7 +155,8 @@ def lab(monkeypatch, profile=profiles.DB0056):
     async def inspect_control(_factory):
         return (
             manual.original.ExistingControl(8, False, True, True, True)
-            if profile is profiles.DB0059 and "genuine_recover" in seen
+            if profile in (profiles.DB0059, profiles.DB0062)
+            and "genuine_recover" in seen
             else before
         )
 
@@ -213,12 +214,25 @@ def lab(monkeypatch, profile=profiles.DB0056):
         AsyncMock(side_effect=account_stop),
         raising=False,
     )
+    monkeypatch.setattr(
+        stop,
+        "recover_configured_account_restart_0062_v1",
+        AsyncMock(side_effect=account_stop),
+        raising=False,
+    )
     return config, factory, chosen, automation, seen, dispose, roles, stop, source
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "profile", (profiles.DB0056, profiles.DB0057, profiles.DB0058, profiles.DB0059)
+    "profile",
+    (
+        profiles.DB0056,
+        profiles.DB0057,
+        profiles.DB0058,
+        profiles.DB0059,
+        profiles.DB0062,
+    ),
 )
 async def test_original_stop_then_genuine_recovery_and_independent_readback(
     monkeypatch,
@@ -229,6 +243,35 @@ async def test_original_stop_then_genuine_recovery_and_independent_readback(
         config, factory, automation
     ) == profiles.head(profile)
     assert seen == ["roles", "account_stop", "genuine_recover", "roles"]
+    automation.emergency_stop.assert_not_awaited()
+    dispose.assert_awaited_once_with(chosen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsafe", ["missing_restart_latch", "order_writes_enabled"])
+async def test_post_recovery_start_refuses_before_signed_read_or_shared_cas(
+    monkeypatch, unsafe
+):
+    config, factory, chosen, automation, seen, dispose, _, stop, _ = lab(
+        monkeypatch, profiles.DB0062
+    )
+    if unsafe == "missing_restart_latch":
+        monkeypatch.setattr(
+            manual.original,
+            "inspect_existing_control",
+            AsyncMock(
+                return_value=manual.original.ExistingControl(
+                    7, False, True, True, False
+                )
+            ),
+        )
+    else:
+        config.okx_demo_allow_order_writes = True
+    with pytest.raises(manual.NativeManualDemoStartup0056Error):
+        await manual.start_manual_demo_0056_v1(config, factory, automation)
+    assert seen == (["roles"] if unsafe == "missing_restart_latch" else [])
+    stop.recover_configured_account_restart_0062_v1.assert_not_awaited()
+    automation.recover.assert_not_awaited()
     automation.emergency_stop.assert_not_awaited()
     dispose.assert_awaited_once_with(chosen)
 

@@ -461,12 +461,15 @@ def test_demo_recovery_source_settings_keep_all_venue_writes_and_workers_disable
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("observed", ["0058", "0059"])
+@pytest.mark.parametrize(
+    ("pinned", "observed"),
+    [("0059", "0058"), ("0059", "0059"), ("0062", "0062"), ("0062", "0059")],
+)
 async def test_windows_demo_recovery_launcher_requires_physical_successor(
-    monkeypatch, observed
+    monkeypatch, pinned, observed
 ):
     from app import main
-    from app.domain.native_database_profile_v1 import DB0059
+    from app.domain.native_database_profile_v1 import DB0059, DB0062
 
     @asynccontextmanager
     async def startup(instance):
@@ -478,18 +481,18 @@ async def test_windows_demo_recovery_launcher_requires_physical_successor(
         state=SimpleNamespace(),
         router=SimpleNamespace(lifespan_context=startup),
     )
-    preflight = AsyncMock()
+    preflight = AsyncMock(return_value=pinned)
     monkeypatch.setattr(main, "app", application)
     monkeypatch.setattr(launcher, "_require_actual_demo_profile", preflight)
     assert launcher.build_tool(document("demo-recovery")) is application
-    if observed == "0059":
+    if observed == pinned:
         async with application.router.lifespan_context(application):
-            assert application.state.native_manual_demo_database_head == "0059"
+            assert application.state.native_manual_demo_database_head == pinned
     else:
         with pytest.raises(tool.WindowsToolRefused):
             async with application.router.lifespan_context(application):
-                pytest.fail("DB0058 was admitted through the DB0059 entry point")
-    preflight.assert_awaited_once_with(DB0059)
+                pytest.fail("Manual startup changed the physical database profile")
+    preflight.assert_awaited_once_with((DB0059, DB0062))
 
 
 def test_private_loader_failure_is_fixed_and_unset_get_settings_unchanged(monkeypatch):

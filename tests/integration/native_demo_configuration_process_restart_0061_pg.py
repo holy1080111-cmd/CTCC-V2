@@ -349,7 +349,9 @@ async def _refuse_pending_operational_migration(owner, prepared):
 async def _assert_operational_migration_roundtrip(
     owner, selected, graph, stopped, intent, result
 ):
-    async def verify_retained_after_transition(head):
+    from tests.integration import test_native_manual_startup_0056_pg as manual_startup
+
+    async def verify_retained_after_transition(head, *, shared_revision=2):
         async with owner.begin() as connection:
             assert (
                 await connection.scalar(
@@ -392,7 +394,7 @@ async def _assert_operational_migration_roundtrip(
                     """)
                 )
             ).one()
-            assert tuple(shared_control) == (2, False, True, True, True)
+            assert tuple(shared_control) == (shared_revision, False, True, True, True)
 
     def downgrade_operational(connection):
         migration = MigrationContext.configure(
@@ -417,6 +419,10 @@ async def _assert_operational_migration_roundtrip(
     )
     assert roles.observation.database_head == "0062"
     assert roles.startup_admission is roles.execution_authority is False
+    await manual_startup._assert_actual_0062_stopped_startup(
+        selected, stopped, shared_revision=2
+    )
+    await verify_retained_after_transition("0062", shared_revision=3)
 
 
 async def _restart_database(endpoint):

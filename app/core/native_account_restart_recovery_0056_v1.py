@@ -26,7 +26,9 @@ class NativeAccountRestartRecovery0056V1:
     status: Literal["STOP_PERSISTED", "STOP_OBSERVED"]
     revision: int
     control_event_sha256: str
-    database_head: Literal["0056", "0057", "0058", "0059"] = field(default="0056")
+    database_head: Literal["0056", "0057", "0058", "0059", "0062"] = field(
+        default="0056"
+    )
     emergency_stop: Literal[True] = field(default=True, init=False)
     armed: Literal[False] = field(default=False, init=False)
     positions_reconciled: Literal[False] = field(default=False, init=False)
@@ -137,6 +139,12 @@ async def _recover_selected(selection, *, reconcile_only: bool):
     if profile is profiles.DB0059:
         _need(selected["purpose_0056"] is selectors._RUNTIME_RESTART_STOP_0059)
         roles = selected["source_roles_0056"]
+    elif profile is profiles.DB0062:
+        _need(
+            reconcile_only is True
+            and selected["purpose_0056"] is selectors._RUNTIME_RESTART_OBSERVE_0062
+        )
+        roles = selected["source_roles_0056"]
     else:
         roles = selection.source_roles_0056
     scope = control.ControlScope("demo", selection.scope_config.expected_uid)
@@ -192,22 +200,49 @@ async def recover_configured_account_restart_0059_v1(
     )
 
 
-async def _recover_configured_restart(instrument_id, *, reconcile_only, recovery_only):
+async def recover_configured_account_restart_0062_v1(
+    instrument_id: str, *, reconcile_only: bool
+) -> NativeAccountRestartRecovery0056V1:
+    """Observe the actual DB0062 account Stop; never append a new Stop."""
+    _need(reconcile_only is True)
+    return await _recover_configured_restart(
+        instrument_id,
+        reconcile_only=True,
+        recovery_only=False,
+        post_configuration_0062=True,
+    )
+
+
+async def _recover_configured_restart(
+    instrument_id, *, reconcile_only, recovery_only, post_configuration_0062=False
+):
     from app.core.native_manual_demo_lifespan_0056_v1 import (
         require_manual_demo_recovery_only_settings_0059_v1,
     )
     from app.demo_automation.native_source_only_v1 import _dispose
 
     _need(type(reconcile_only) is bool)
+    _need(
+        type(recovery_only) is bool
+        and type(post_configuration_0062) is bool
+        and not (recovery_only and post_configuration_0062)
+        and (not post_configuration_0062 or reconcile_only is True)
+    )
     selection = factories = result = None
     failure = False
     try:
         settings = _configured_restart_settings_0056(instrument_id)
-        if recovery_only:
+        if recovery_only or post_configuration_0062:
             require_manual_demo_recovery_only_settings_0059_v1(settings)
         client = OkxDemoPrivateRestClient(settings=settings)
         with client.pinned_read_session() as lease:
-            if recovery_only:
+            if post_configuration_0062:
+                selection = await selectors._select_configured_demo_runtime_restart_identity_0062_v1(
+                    private_client=client,
+                    read_session=lease,
+                    instrument_ids=(instrument_id,),
+                )
+            elif recovery_only:
                 selection = await selectors._select_configured_demo_runtime_restart_identity_0059_v1(
                     private_client=client,
                     read_session=lease,

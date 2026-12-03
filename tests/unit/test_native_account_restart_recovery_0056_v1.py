@@ -156,3 +156,29 @@ async def test_commit_unknown_never_retries(operation, phase):
     operation.stage.assert_awaited_once()
     operation.tx.commit.assert_awaited_once()
     assert operation.observation.await_count == (phase == "readback")
+
+
+async def test_post_configuration_restart_only_observes_original_stop(
+    operation, monkeypatch
+):
+    monkeypatch.setattr(
+        subject.selectors,
+        "_selection_database_profile_0056",
+        lambda _: profiles.DB0062,
+    )
+    operation.selected["purpose_0056"] = subject.selectors._RUNTIME_RESTART_OBSERVE_0062
+    operation.selected["source_roles_0056"] = operation.selection.source_roles_0056
+    result = await subject._recover_selected(operation.selection, reconcile_only=True)
+    assert result.status == "STOP_OBSERVED" and result.database_head == "0062"
+    assert result.emergency_stop is True and result.admission == "DENY"
+    operation.stage.assert_not_awaited()
+    operation.tx.commit.assert_not_awaited()
+    operation.observation.assert_awaited_once_with(
+        operation.selected["factories"],
+        operation.selection.source_roles_0056,
+        operation.state.scope,
+        profile=profiles.DB0062,
+    )
+    with pytest.raises(subject.NativeAccountRestartRecovery0056Error):
+        await subject._recover_selected(operation.selection, reconcile_only=False)
+    operation.stage.assert_not_awaited()

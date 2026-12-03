@@ -115,6 +115,42 @@ def test_csp_hashes_exact_inline_source_and_forbids_external_resources():
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
+def test_actual62_dashboard_contains_only_stopped_observation_controls():
+    response = page.render_manual_demo_dashboard_0056_v1(
+        settings(), observation_only=True
+    )
+    body = response.body.decode("utf-8")
+    script = re.search(r"<script>(.*?)</script>", body, re.DOTALL)[1]
+    parsed = Controls()
+    parsed.feed(body)
+    assert "<h1>Demo 停止狀態</h1>" in body
+    assert set(parsed.ids) == {
+        "armState",
+        "forget",
+        "history",
+        "lockState",
+        "recoveredState",
+        "refresh",
+        "result",
+        "resultMessage",
+        "statusDetail",
+        "statusMessage",
+        "stopState",
+        "token",
+    }
+    assert set(parsed.inputs) == {"token"}
+    assert "never-render" not in body
+    assert set(re.findall(r"/api/demo-automation/[a-z?=0-9/-]+", script)) == {
+        "/api/demo-automation/status",
+        "/api/demo-automation/history?limit=20",
+    }
+    assert "'POST'" not in script
+    digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode()
+    assert (
+        f"script-src 'sha256-{digest}'" in response.headers["content-security-policy"]
+    )
+
+
 def test_browser_payload_constants_validate_with_original_request_models():
     _, _, _, _, config = rendered()
     order = {

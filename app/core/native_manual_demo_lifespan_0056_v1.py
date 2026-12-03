@@ -85,9 +85,12 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
         source_sha = source56._source_manifest_sha256(_SOURCE)
         selected = selectors.select_configured_native_demo_factories_v2()
         _need(selected.writer_factory is session_factory)
-        actual_head = await selectors._observe_runtime_database_head_v2(selected)
-        _need(actual_head in ("0056", "0057", "0058", "0059"))
-        recovery_only = actual_head == "0059"
+        actual_head = await selectors._observe_runtime_database_head_v2(
+            selected, manual_startup=True
+        )
+        _need(actual_head in ("0056", "0057", "0058", "0059", "0062"))
+        post_recovery = actual_head == "0062"
+        recovery_only = actual_head in ("0059", "0062")
         if recovery_only:
             require_manual_demo_recovery_only_settings_0059_v1(settings)
         profile = profiles.from_head(actual_head)
@@ -100,19 +103,32 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
             and selectors._profile_for_original_roles_0056(first) is profile
         )
         before = await original.inspect_existing_control(session_factory)
+        if post_recovery:
+            _need(
+                before
+                == original.ExistingControl(before.revision, False, True, True, True)
+            )
         symbols = settings.okx_demo_scan_symbol_list
         _need(type(symbols) is list and bool(symbols))
-        stop_account = (
-            account_stop.recover_configured_account_restart_0059_v1
-            if recovery_only
-            else account_stop.recover_configured_account_restart_0056_v1
-        )
-        stopped = await stop_account(symbols[0], reconcile_only=False)
+        if post_recovery:
+            stopped = await account_stop.recover_configured_account_restart_0062_v1(
+                symbols[0], reconcile_only=True
+            )
+        elif recovery_only:
+            stopped = await account_stop.recover_configured_account_restart_0059_v1(
+                symbols[0], reconcile_only=False
+            )
+        else:
+            stopped = await account_stop.recover_configured_account_restart_0056_v1(
+                symbols[0], reconcile_only=False
+            )
         _need(
             type(stopped) is account_stop.NativeAccountRestartRecovery0056V1
             and stopped.database_head == actual_head
             and stopped.emergency_stop is True
             and stopped.armed is False
+            and stopped.startup_admission is stopped.execution_authority is False
+            and (not post_recovery or stopped.status == "STOP_OBSERVED")
         )
         _need(await original.inspect_existing_control(session_factory) == before)
         _need(automation.repository is not None)
@@ -177,7 +193,7 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
 
 
 def require_manual_demo_recovery_only_settings_0059_v1(settings):
-    """Require the manual profile with every optional action and worker disabled."""
+    """Require a stopped manual profile with optional actions and workers disabled."""
     require_manual_demo_settings_0056_v1(settings)
     _need(
         all(getattr(settings, name, None) is False for name in original._MUST_BE_FALSE)

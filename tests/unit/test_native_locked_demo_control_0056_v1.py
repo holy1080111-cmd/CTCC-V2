@@ -394,6 +394,8 @@ async def test_reporting_only_database_refuses_held_control_before_observation(
         ("0058", subject.NativeWriterControlPurpose0056.COLD_CONFIGURATION),
         ("0061", subject.NativeWriterControlPurpose0056.RECOVERY_STOP),
         ("0061", subject.NativeWriterControlPurpose0056.PREPARE_OBSERVATION),
+        ("0062", subject.NativeWriterControlPurpose0056.RECOVERY_STOP),
+        ("0062", subject.NativeWriterControlPurpose0056.COLD_CONFIGURATION),
     ),
 )
 async def test_recovery_control_requires_its_own_head_and_purpose(

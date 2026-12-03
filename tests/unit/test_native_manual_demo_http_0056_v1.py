@@ -1,5 +1,6 @@
 """Actual ASGI surface with inert action handler; no DB or exchange."""
 
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -283,3 +284,82 @@ async def test_actual59_manual_http_is_authenticated_recovery_only(monkeypatch):
     assert recovery.await_args.kwargs == {"operator_token": TOKEN}
     assert recovery.await_args.args[0].reservation_id == "a" * 64
     action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_actual62_manual_http_only_allows_stopped_observation(monkeypatch):
+    instance = app(monkeypatch, head="0062")
+    stopped_status = AsyncMock(
+        return_value={
+            "capability_enabled": False,
+            "trading_mode": "okx_demo",
+            "demo_writes_enabled": False,
+            "armed": False,
+            "running": False,
+            "emergency_stop": True,
+            "locked": True,
+            "recovered": True,
+            "symbols": [],
+            "scan_interval_seconds": 60,
+            "max_trades_per_day": 1,
+            "daily_loss_limit_pct": "0.01",
+            "max_consecutive_losses": 1,
+            "session_date": date(2026, 1, 1),
+        }
+    )
+    history = AsyncMock(return_value=[])
+    forbidden = AsyncMock()
+    for name in (
+        "stop",
+        "disarm",
+        "emergency_stop",
+        "perform_native_action_v2",
+        "reconcile_native_owned_v1",
+        "native_journal_v1",
+    ):
+        monkeypatch.setattr(demo.safe_demo_automation, name, forbidden)
+    monkeypatch.setattr(demo.safe_demo_automation, "status", stopped_status)
+    monkeypatch.setattr(demo.safe_demo_automation, "history", history)
+    auth = {"X-CTCC-Token": TOKEN}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=instance), base_url="http://test"
+    ) as client:
+        instance.state.native_manual_demo_recovery_confirmed = False
+        assert (await client.get("/readiness")).status_code == 503
+        instance.state.native_manual_demo_recovery_confirmed = True
+        readiness = await client.get("/readiness")
+        assert readiness.status_code == 200
+        assert readiness.json() == {
+            "status": "NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1",
+            "database_head": "0062",
+            "startup_recovery_confirmed": True,
+            "execution_authority": False,
+            "observation_only": True,
+        }
+        assert (await client.get("/liveness")).status_code == 200
+        for path in ("/", "/dashboard"):
+            response = await client.get(path)
+            assert response.status_code == 200
+            assert "<h1>Demo 停止狀態</h1>" in response.text
+            assert response.headers["cache-control"] == "no-store"
+        for endpoint in ("status", "history"):
+            assert (
+                await client.get(f"/api/demo-automation/{endpoint}")
+            ).status_code == 401
+        status = await client.get("/api/demo-automation/status", headers=auth)
+        assert status.status_code == 200
+        assert status.json()["emergency_stop"] is True
+        assert status.json()["armed"] is False
+        assert (
+            await client.get("/api/demo-automation/history?limit=2", headers=auth)
+        ).json() == []
+        for path, method in manual._ROUTES.items():
+            if method == "POST" or path.endswith("/native/journal"):
+                denied = await client.request(method, path, headers=auth)
+                assert denied.status_code == 409, path
+                assert denied.json() == {
+                    "detail": "native_manual_demo_observation_only"
+                }
+    stopped_status.assert_awaited_once_with()
+    history.assert_awaited_once_with(2)
+    forbidden.assert_not_awaited()

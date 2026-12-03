@@ -23,7 +23,9 @@ _HOST = re.compile(r"ctcc-final-[0-9a-f]{12}-postgres\Z", re.ASCII)
 _DATABASE = re.compile(r"ctcc_native_obs56_[0-9a-f]{12}\Z", re.ASCII)
 _ROLE = re.compile(r"ctcc_obs56_(writer|custody|frame)_[0-9a-f]{12}\Z", re.ASCII)
 _DATABASE59 = re.compile(r"ctcc_demo59_([0-9a-f]{12})\Z", re.ASCII)
+_DATABASE62 = re.compile(r"ctcc_demo58_([0-9a-f]{12})\Z", re.ASCII)
 _RECOVERY59_REVISIONS = {"recovery59_cold": (7, 9), "recovery59_restart": (9, 10)}
+_RECOVERY62_MODE = "post_recovery62"
 _SCOPE = "730037"
 _STAGE = ["source"]
 
@@ -39,7 +41,10 @@ async def _check():
     raw = (_SOURCE / "MANIFEST.sha256").read_bytes()
     _need(
         os.environ.get("CTCC_MANUAL_STARTUP_HERMETIC_CHILD") == "1"
-        and (mode in ("positive", "deny_roles") or mode in _RECOVERY59_REVISIONS)
+        and (
+            mode in ("positive", "deny_roles", _RECOVERY62_MODE)
+            or mode in _RECOVERY59_REVISIONS
+        )
         and type(expected) is str
         and _SHA.fullmatch(expected) is not None
         and hashlib.sha256(raw).hexdigest() == expected
@@ -101,6 +106,7 @@ async def _check():
         selected.frame_reader_engine,
     )
     recovery59 = mode in _RECOVERY59_REVISIONS
+    recovery62 = mode == _RECOVERY62_MODE
     original_handoff = OkxDemoPrivateRestClient.account_config_selector_v2
     try:
         _need(
@@ -114,12 +120,14 @@ async def _check():
             and len({engine.url.username for engine in engines}) == 3
             and len({(e.url.host, e.url.port, e.url.database) for e in engines}) == 1
         )
-        if recovery59:
-            match = _DATABASE59.fullmatch(engines[0].url.database or "")
+        if recovery59 or recovery62:
+            pattern = _DATABASE62 if recovery62 else _DATABASE59
+            prefix = "ctcc_demo58" if recovery62 else "ctcc_demo59"
+            match = pattern.fullmatch(engines[0].url.database or "")
             _need(match is not None)
             _need(
                 tuple(engine.url.username for engine in engines)
-                == tuple(f"ctcc_demo59_{role}_{match[1]}" for role in ("w", "c", "f"))
+                == tuple(f"{prefix}_{role}_{match[1]}" for role in ("w", "c", "f"))
             )
         else:
             _need(
@@ -129,7 +137,18 @@ async def _check():
                     for engine in engines
                 )
             )
-        scope = demo_control.ControlScope("demo", _SCOPE)
+        uid = _SCOPE
+        if recovery62:
+            from tests.integration.native_current58_reporting_child_v1 import (
+                restrict_socket_routes,
+            )
+
+            uid = os.environ["CTCC_MANUAL_STARTUP_0062_FIXTURE_UID"]
+            _need(re.fullmatch(r"[1-9][0-9]{5,19}", uid, re.ASCII) is not None)
+            denied_socket = restrict_socket_routes(
+                engines[0].url.host, engines[0].url.port or 5432
+            )
+        scope = demo_control.ControlScope("demo", uid)
         events = []
         account_readbacks = []
 
@@ -143,8 +162,8 @@ async def _check():
             events.append("synthetic_signed_account_handoff")
             rows = (
                 {
-                    "uid": _SCOPE,
-                    "mainUid": _SCOPE,
+                    "uid": uid,
+                    "mainUid": uid,
                     "fixture": "synthetic_identity_no_exchange",
                 },
             )
@@ -157,12 +176,26 @@ async def _check():
             )
 
         _STAGE[0] = "runtime_head"
-        head = await selectors._observe_runtime_database_head_v2(selected)
-        _need(head == ("0059" if recovery59 else "0056") and not events)
+        if recovery62:
+            async with configured.AsyncSessionFactory() as reader, reader.begin():
+                await reader.execute(text("SET TRANSACTION READ ONLY"))
+                head = (
+                    await reader.execute(
+                        text("SELECT version_num FROM public.alembic_version")
+                    )
+                ).scalar_one()
+            _need(head == "0062" and not events)
+        else:
+            head = await selectors._observe_runtime_database_head_v2(selected)
+            _need(head == ("0059" if recovery59 else "0056") and not events)
         events.append("actual_runtime_head")
         OkxDemoPrivateRestClient.account_config_selector_v2 = (
             synthetic_signed_account_handoff
         )
+        if recovery62:
+            return await _check_stopped_0062(
+                configured, selected, scope, events, expected, denied_socket
+            )
         if recovery59:
             return await _check_recovery_only_0059(
                 configured, selected, scope, events, expected, mode
@@ -458,6 +491,197 @@ async def _check_recovery_only_0059(
         "emergency_stop": True,
         "restart_latch_required": True,
         "signed_account_handoff": "synthetic_fixture_scope_no_exchange",
+        "exchange_requests": 0,
+        "order_writes": 0,
+        "execution_authority": False,
+    }
+
+
+async def _check_stopped_0062(
+    configured, selected, scope, events, expected, denied_socket
+):
+    from unittest.mock import patch
+
+    import httpx
+    from sqlalchemy import text
+
+    from app.core import native_account_restart_recovery_0056_v1 as account_stop
+    from app.core import native_only_lifespan as original
+    from app.core import native_role_witness_0056_v1 as witness
+    from app.domain import native_database_profile_v1 as profiles
+
+    _STAGE[0] = "stopped62_before"
+    factory = configured.AsyncSessionFactory
+    before = await original.inspect_existing_control(factory)
+    _need(before == original.ExistingControl(before.revision, False, True, True, True))
+    roles = await witness.observe_restricted_native_roles_0056_witness_v1(
+        selected, source=_SOURCE, profile=profiles.DB0062
+    )
+    _need(
+        roles.observation.database_head == "0062"
+        and roles.startup_admission is roles.execution_authority is False
+    )
+    stopped = await account_stop._observe_stop(
+        selected, roles, scope, profile=profiles.DB0062
+    )
+    attempted = []
+
+    async def refuse_external_http(*_, **__):
+        attempted.append("external_http")
+        _need(False)
+
+    with patch.object(
+        httpx.AsyncHTTPTransport, "handle_async_request", refuse_external_http
+    ):
+        try:
+            await account_stop.recover_configured_account_restart_0062_v1(
+                "BTC-USDT-SWAP", reconcile_only=False
+            )
+        except account_stop.NativeAccountRestartRecovery0056Error:
+            pass
+        else:
+            _need(False)
+        _need(events == ["actual_runtime_head"])
+        from app import main
+
+        app = main.app
+        _need(
+            main.AsyncSessionFactory is factory
+            and main.engine is configured.engine
+            and main.safe_demo_automation._recovered is False
+        )
+        _STAGE[0] = "stopped62_lifespan"
+        async with app.router.lifespan_context(app):
+            _need(
+                app.state.native_manual_demo_recovery_confirmed is True
+                and app.state.native_manual_demo_database_head == "0062"
+                and main.notion_outbox_runtime._thread is None
+                and main.submission_outbox_runtime._thread is None
+            )
+            _STAGE[0] = "stopped62_http"
+            authorization = {"X-CTCC-Token": configured.settings.api_token_value}
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://ctcc-native-test.invalid",
+            ) as client:
+                ready = await client.get("/readiness")
+                _need(
+                    ready.status_code == 200
+                    and ready.json()
+                    == {
+                        "status": "NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1",
+                        "database_head": "0062",
+                        "startup_recovery_confirmed": True,
+                        "execution_authority": False,
+                        "observation_only": True,
+                    }
+                )
+                dashboard = await client.get("/dashboard")
+                _need(
+                    dashboard.status_code == 200
+                    and dashboard.headers["content-type"].startswith("text/html")
+                    and "<h1>Demo 停止狀態</h1>" in dashboard.text
+                    and not any(
+                        f'id="{control_id}"' in dashboard.text
+                        for control_id in (
+                            "stop",
+                            "emergencyStop",
+                            "loadJournal",
+                            "reconcile",
+                            "entryHold",
+                            "armExecute",
+                            "configureLeverage",
+                            "clearStop",
+                            "initializeCounter",
+                        )
+                    )
+                )
+                prefix = "/api/demo-automation"
+                _need((await client.get(f"{prefix}/status")).status_code == 401)
+                status = await client.get(f"{prefix}/status", headers=authorization)
+                _need(status.status_code == 200)
+                data = status.json()
+                _need(
+                    data["armed"] is data["running"] is data["run_in_progress"] is False
+                    and data["capability_enabled"]
+                    is data["demo_writes_enabled"]
+                    is False
+                    and data["emergency_stop"] is data["locked"] is True
+                )
+                history = await client.get(f"{prefix}/history", headers=authorization)
+                _need(history.status_code == 200 and history.json() == [])
+                for suffix in (
+                    "stop",
+                    "emergency-stop",
+                    "native/arm-execute",
+                    "native/entry-hold",
+                    "native/configure-leverage",
+                    "native/reconcile",
+                    "native/clear-stop",
+                    "native/initialize-policy-counter",
+                ):
+                    denied = await client.post(
+                        f"{prefix}/{suffix}", headers=authorization, json={}
+                    )
+                    _need(
+                        denied.status_code == 409
+                        and denied.json()
+                        == {"detail": "native_manual_demo_observation_only"}
+                    )
+                journal = await client.get(
+                    f"{prefix}/native/journal", headers=authorization
+                )
+                _need(
+                    journal.status_code == 409
+                    and journal.json()
+                    == {"detail": "native_manual_demo_observation_only"}
+                )
+    _need(
+        app.state.native_manual_demo_recovery_confirmed is False
+        and app.state.native_manual_demo_database_head is None
+        and not attempted
+        and not denied_socket[0]
+        and events == ["actual_runtime_head", "synthetic_signed_account_handoff"]
+    )
+    _STAGE[0] = "stopped62_independent_readback"
+    xids = set()
+    for _ in range(2):
+        account = await account_stop._observe_stop(
+            selected, roles, scope, profile=profiles.DB0062
+        )
+        _need(
+            account.state == stopped.state
+            and account.event_sha256 == stopped.event_sha256
+        )
+        async with factory() as reader, reader.begin():
+            row = (
+                await reader.execute(
+                    text("""
+                    SELECT control_revision, armed, emergency_stop, locked,
+                           restart_latch_required, pg_catalog.pg_current_xact_id()::text,
+                           (SELECT ssl FROM pg_catalog.pg_stat_ssl
+                            WHERE pid=pg_catalog.pg_backend_pid())
+                    FROM public.demo_automation_state WHERE id=1
+                    """)
+                )
+            ).one()
+        _need(
+            row[:5] == (before.revision + 1, False, True, True, True) and row[6] is True
+        )
+        _need(type(row[5]) is str and row[5].isascii() and row[5].isdigit())
+        xids.add(row[5])
+    _need(len(xids) == 2)
+    return {
+        "schema": "ctcc.native_manual_demo.actual_pg_child.0062.v1",
+        "status": "PASS",
+        "database_head": "0062",
+        "source_manifest_sha256": expected,
+        "shared_control_cas_revisions": [before.revision, before.revision + 1],
+        "independent_readback_transactions": len(xids),
+        "account_stop_event_sha256": stopped.event_sha256,
+        "observation_only_http_verified": True,
+        "signed_account_handoff": "synthetic_fixture_scope_no_exchange",
+        "postgres_socket_routes_only": True,
         "exchange_requests": 0,
         "order_writes": 0,
         "execution_authority": False,

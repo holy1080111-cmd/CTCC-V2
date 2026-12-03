@@ -118,6 +118,85 @@ async def test_runtime_head_requires_exactly_one_supported_sql_row(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_post_configuration_head_requires_explicit_nonoverlapping_purpose(
+    monkeypatch,
+):
+    statements = []
+
+    class Session:
+        def begin(self):
+            return nullcontext()
+
+        async def execute(self, statement):
+            statements.append(str(statement))
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: ["0062"])
+            )
+
+    writer = lambda: nullcontext(Session())
+    factories = selectors.ConfiguredNativeDemoFactoriesV2(
+        writer, object(), object(), object(), object()
+    )
+    monkeypatch.setattr(selectors.runtime, "_configured_factory", lambda _: True)
+    monkeypatch.setattr(selectors.history, "_factory_pin", lambda _: "pin")
+    assert (
+        await selectors._observe_runtime_database_head_v2(
+            factories, post_configuration_0062=True
+        )
+        == "0062"
+    )
+    assert (
+        await selectors._observe_runtime_database_head_v2(
+            factories, manual_startup=True
+        )
+        == "0062"
+    )
+    assert len(statements) == 4
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        await selectors._observe_runtime_database_head_v2(factories)
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        await selectors._observe_runtime_database_head_v2(
+            factories, configuration_recovery=True
+        )
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        await selectors._observe_runtime_database_head_v2(
+            factories, manual_startup=True, post_configuration_0062=True
+        )
+
+
+@pytest.mark.asyncio
+async def test_post_configuration_role_refusal_precedes_signed_get(monkeypatch):
+    settings = object()
+    policy = Mock()
+    client = SimpleNamespace(account_config_selector_v2=AsyncMock())
+    factories = SimpleNamespace(
+        frame_reader_engine=SimpleNamespace(dispose=AsyncMock()),
+        custody_engine=SimpleNamespace(dispose=AsyncMock()),
+    )
+    monkeypatch.setattr(selectors, "_configured_inputs", lambda *_: settings)
+    monkeypatch.setattr(selectors, "_server_settings_pin", lambda *_: "fixed")
+    monkeypatch.setattr(selectors, "_require_recovery_only_policy_0059", policy)
+    monkeypatch.setattr(selectors, "_route_artifact", lambda: b"route")
+    monkeypatch.setattr(
+        selectors, "select_configured_native_demo_factories_v2", lambda: factories
+    )
+    head = AsyncMock(return_value="0062")
+    roles = AsyncMock(side_effect=ValueError("role refused"))
+    monkeypatch.setattr(selectors, "_observe_runtime_database_head_v2", head)
+    monkeypatch.setattr(selectors, "_source_roles_before_get_0056", roles)
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        await selectors._select_configured_demo_runtime_restart_identity_0062_v1(
+            private_client=client,
+            read_session=object(),
+            instrument_ids=("BTC-USDT-SWAP",),
+        )
+    head.assert_awaited_once_with(factories, post_configuration_0062=True)
+    policy.assert_called_once_with(settings)
+    roles.assert_awaited_once_with(factories, profile=profiles.DB0062)
+    client.account_config_selector_v2.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_source_only_registration_cannot_dispatch_control_or_recovery(
     monkeypatch,
 ):
@@ -197,6 +276,30 @@ def test_actual59_restart_stop_selection_cannot_be_used_as_recovery_or_control(
     }
     monkeypatch.setattr(selectors, "_record", lambda _: entry)
     selection = object()
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._runtime_selection_database_head_v2(selection, history_only=True)
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._controlled_identity_0056(selection)
+    with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+        selectors._replay_configured_demo_recovery_identity_v2(
+            selection, key=controlled._SOURCE_KEY_V6
+        )
+
+
+def test_post_configuration_restart_selection_cannot_replay_control_or_source(
+    monkeypatch,
+):
+    roles = restricted_roles_fixture(profiles.DB0062)
+    entry = {
+        "source_roles_0056": roles,
+        "database_profile": profiles.DB0062,
+        "purpose_0056": selectors._RUNTIME_RESTART_OBSERVE_0062,
+        "record": object(),
+        "factories": object(),
+    }
+    monkeypatch.setattr(selectors, "_record", lambda _: entry)
+    selection = object()
+    assert selectors._selection_database_profile_0056(selection) is profiles.DB0062
     with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
         selectors._runtime_selection_database_head_v2(selection, history_only=True)
     with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
