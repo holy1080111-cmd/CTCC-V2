@@ -18,6 +18,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -395,6 +396,7 @@ async def _assert_operational_migration_roundtrip(
                 )
             ).one()
             assert tuple(shared_control) == (shared_revision, False, True, True, True)
+            return shared_control.control_revision
 
     def downgrade_operational(connection):
         migration = MigrationContext.configure(
@@ -419,10 +421,115 @@ async def _assert_operational_migration_roundtrip(
     )
     assert roles.observation.database_head == "0062"
     assert roles.startup_admission is roles.execution_authority is False
-    await manual_startup._assert_actual_0062_stopped_startup(
-        selected, stopped, shared_revision=2
-    )
+    await manual_startup._assert_actual_stopped_startup(selected, stopped, 2, "0062")
     await verify_retained_after_transition("0062", shared_revision=4)
+    await _assert_stopped_legacy_exposure_0063(owner, selected)
+    post_recovery_revision = await verify_retained_after_transition(
+        "0063", shared_revision=4
+    )
+    await manual_startup._assert_actual_stopped_startup(
+        selected, stopped, post_recovery_revision, "0063"
+    )
+    await verify_retained_after_transition(
+        "0063", shared_revision=post_recovery_revision + 2
+    )
+
+
+async def _assert_stopped_legacy_exposure_0063(owner, selected):
+    from scripts import current0063_migration_pin
+
+    graph = ScriptDirectory.from_config(
+        current0063_migration_pin.successor_migration_config_v1(ROOT)
+    )
+    async with owner.begin() as connection:
+        await connection.run_sync(owner61._migrate_to, graph, "0062", "0063")
+
+    relations = (
+        "orders",
+        "positions",
+        "protective_orders",
+        "trades",
+        "native_live_controls_v1",
+        "native_live_reservations_v1",
+    )
+    flat = dict.fromkeys(relations, False)
+    call = text("SELECT public.ctcc_stopped_legacy_exposure_v63()")
+    grants = text("""
+        SELECT pg_catalog.jsonb_object_agg(
+                   relation, pg_catalog.has_table_privilege('public.' || relation, 'SELECT')
+               ), pg_catalog.has_function_privilege(
+                   'public.ctcc_stopped_legacy_exposure_v63()', 'EXECUTE'
+               )
+        FROM pg_catalog.unnest(CAST(:relations AS text[])) AS item(relation)
+    """)
+    for name, factory in (
+        ("writer", selected.writer_factory),
+        ("custody", selected.custody_factory),
+        ("frame", selected.frame_reader_factory),
+    ):
+        async with factory() as session, session.begin():
+            direct_reads, can_execute = (
+                await session.execute(grants, {"relations": list(relations)})
+            ).one()
+            assert direct_reads == flat
+            assert can_execute is (name == "writer")
+        with pytest.raises(DBAPIError) as denied:
+            async with factory() as session, session.begin():
+                await session.execute(
+                    text("SELECT 1 FROM public.native_live_controls_v1 LIMIT 1")
+                    if name == "writer"
+                    else call
+                )
+        assert denied.value.orig.sqlstate == "42501"
+
+    async def observe(expected):
+        async with selected.writer_factory() as session, session.begin():
+            value = await session.scalar(call)
+        assert type(value) is dict and value == expected
+        assert all(type(flag) is bool for flag in value.values())
+
+    await observe(flat)
+    await observe(flat)
+
+    # Disposable Lab only. This unlatched control has no Arm and an expired lease.
+    live_uid = "8800063"
+    stored = text("""
+        SELECT pg_catalog.to_jsonb(control)::text FROM public.native_live_controls_v1 AS control
+        WHERE environment='live' AND account_uid=:uid
+    """)
+    async with owner.begin() as connection:
+        await connection.execute(
+            text("""
+                INSERT INTO public.native_live_controls_v1
+                  (environment, account_uid, main_uid, credential_session_sha256,
+                   live_writer_oid, revision, source_revision_sha256, policy_sha256,
+                   process_sha256, emergency_stop, armed, lease_until, per_trade_risk_cap,
+                   portfolio_risk_cap, margin_cap, micro_notional_cap)
+                VALUES ('live', :uid, :uid, pg_catalog.repeat('1', 64),
+                    (SELECT datdba FROM pg_catalog.pg_database
+                     WHERE datname=pg_catalog.current_database()),
+                    1, pg_catalog.repeat('2', 64), pg_catalog.repeat('3', 64),
+                    pg_catalog.repeat('4', 64), false, false,
+                    pg_catalog.clock_timestamp()-interval '1 minute', 0.5, 1, 5, 20)
+            """),
+            {"uid": live_uid},
+        )
+        original = await connection.scalar(stored, {"uid": live_uid})
+        assert type(original) is str
+    try:
+        await observe({**flat, "native_live_controls_v1": True})
+        async with owner.begin() as connection:
+            assert await connection.scalar(stored, {"uid": live_uid}) == original
+    finally:
+        async with owner.begin() as connection:
+            await connection.execute(
+                text("""
+                    DELETE FROM public.native_live_controls_v1
+                    WHERE environment='live' AND account_uid=:uid
+                """),
+                {"uid": live_uid},
+            )
+    await observe(flat)
 
 
 async def _restart_database(endpoint):

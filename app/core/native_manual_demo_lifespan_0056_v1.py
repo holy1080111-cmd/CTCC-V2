@@ -88,9 +88,9 @@ async def start_manual_demo_0056_v1(settings, session_factory, automation):
         actual_head = await selectors._observe_runtime_database_head_v2(
             selected, manual_startup=True
         )
-        _need(actual_head in ("0056", "0057", "0058", "0059", "0062"))
-        post_recovery = actual_head == "0062"
-        recovery_only = actual_head in ("0059", "0062")
+        _need(actual_head in ("0056", "0057", "0058", "0059", "0062", "0063"))
+        post_recovery = actual_head in ("0062", "0063")
+        recovery_only = actual_head == "0059" or post_recovery
         if recovery_only:
             require_manual_demo_recovery_only_settings_0059_v1(settings)
         profile = profiles.from_head(actual_head)

@@ -89,15 +89,16 @@ async def test_unknown_head_never_exposes_manual_journal_or_ready(monkeypatch, h
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_enabled", [False, True])
-async def test_manual_0062_lifespan_serves_only_the_stopped_profile(
-    monkeypatch, worker_enabled
+@pytest.mark.parametrize("head", ["0062", "0063"])
+async def test_manual_lifespan_serves_only_the_stopped_profile(
+    monkeypatch, worker_enabled, head
 ):
     instance = app(monkeypatch, ready=False)
     vars(main.settings).update(
         vars(manual_settings(submission_outbox_enabled=worker_enabled))
     )
     monkeypatch.setattr(
-        startup, "start_manual_demo_0056_v1", AsyncMock(return_value="0062")
+        startup, "start_manual_demo_0056_v1", AsyncMock(return_value=head)
     )
     stop, dispose, start_worker = AsyncMock(), AsyncMock(), AsyncMock()
     monkeypatch.setattr(main.safe_demo_automation, "stop", stop)
@@ -111,7 +112,7 @@ async def test_manual_0062_lifespan_serves_only_the_stopped_profile(
         if worker_enabled:
             with pytest.raises(startup.NativeManualDemoStartup0056Error):
                 async with main.lifespan(instance):
-                    pytest.fail("DB0062 admitted an outbox worker")
+                    pytest.fail(f"DB{head} admitted an outbox worker")
             stop.assert_not_awaited()
         else:
             async with main.lifespan(instance):
@@ -119,7 +120,7 @@ async def test_manual_0062_lifespan_serves_only_the_stopped_profile(
                 assert ready.status_code == 200
                 body = ready.json()
                 assert body["status"] == "NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1"
-                assert body["database_head"] == "0062"
+                assert body["database_head"] == head
                 assert body["observation_only"] is True
                 assert body["execution_authority"] is False
             stop.assert_awaited_once()
@@ -136,6 +137,7 @@ async def test_manual_0062_lifespan_serves_only_the_stopped_profile(
         ("0060", "ctcc_db0060_requires_report_only_profile"),
         ("0061", "ctcc_db0061_requires_configuration_recovery_profile"),
         ("0062", "ctcc_venue_database_profile_unsupported"),
+        ("0063", "ctcc_venue_database_profile_unsupported"),
         ("0057", "ctcc_venue_database_profile_unsupported"),
         ("0017", "ctcc_venue_database_profile_unsupported"),
     ),

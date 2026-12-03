@@ -433,7 +433,7 @@ def observe_catalog_0057(value, *, owner, writer, profile=profiles.DB0057):
     """Validate actual metadata; hashes and expected values never grant authority."""
     try:
         head = profiles.head(profile)
-        _need(head in {"0057", "0058", "0059", "0060", "0061", "0062"})
+        _need(head in {"0057", "0058", "0059", "0060", "0061", "0062", "0063"})
         _need(
             type(owner) is type(writer) is int
             and 0 < owner < 2**32

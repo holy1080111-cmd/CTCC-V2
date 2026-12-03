@@ -90,11 +90,10 @@ rejects a changed checkpoint or expired data. The verified packet and receipt
 are written and read back in the configured private evidence directory. The
 response distinguishes items observed empty from observed exposure.
 
-History, owner-only legacy tables, and full admission still require their
-own verification.
+DB0063 extends the stopped observation profile with a pinned PostgreSQL function.
+The restricted writer receives only execute permission. The function reports
+six exposure flags for the legacy tables in the same database snapshot as the
+current ledger. A missing flag or any unresolved exposure refuses the
+observation. The receipt records that the owner-only tables were checked.
+Account history and execution admission require separate verification.
 The `demo` profile and default Alembic graph use DB0058.
-
-Validation is scoped: 37 local DATA/HTTP/UI contract tests and nine executable
-synthetic DOM scenarios passed without database or exchange requests. The local
-SQL query still requires the final isolated PostgreSQL integration run; these
-tests do not substitute for provider acceptance or the deferred real examples.

@@ -260,7 +260,7 @@ def build_tool(document):
     mode = document["mode"]
     package.need(mode in ("demo", "demo-recovery"))
     permitted = (
-        (profiles.DB0059, profiles.DB0062)
+        (profiles.DB0059, profiles.DB0062, profiles.DB0063)
         if mode == "demo-recovery"
         else (profiles.DB0058,)
     )

@@ -153,23 +153,27 @@ async def _run_child(child_env, **changes):
     return process.returncode, json.loads(stdout.strip())
 
 
-async def _assert_actual_0062_stopped_startup(selected, stopped, shared_revision):
+async def _assert_actual_stopped_startup(
+    selected, stopped, shared_revision, database_head
+):
     manifest_sha256 = hashlib.sha256(
         (_SOURCE_ROOT / "MANIFEST.sha256").read_bytes()
     ).hexdigest()
     _, child_env = _child_settings(selected, manifest_sha256)
-    with TemporaryDirectory(prefix="ctcc-post-recovery62-") as evidence_root:
+    with TemporaryDirectory(
+        prefix=f"ctcc-post-recovery{database_head[-2:]}-"
+    ) as evidence_root:
         code, result = await _run_child(
             child_env,
-            CTCC_MANUAL_STARTUP_CHILD_MODE="post_recovery62",
+            CTCC_MANUAL_STARTUP_CHILD_MODE=f"post_recovery{database_head[-2:]}",
             CTCC_MANUAL_STARTUP_0062_FIXTURE_UID=stopped.state.scope.account_id,
             OKX_DEMO_NATIVE_EVIDENCE_ROOT=evidence_root,
         )
     assert code == 0, result
     assert result == {
-        "schema": "ctcc.native_manual_demo.actual_pg_child.0062.v1",
+        "schema": f"ctcc.native_manual_demo.actual_pg_child.{database_head}.v1",
         "status": "PASS",
-        "database_head": "0062",
+        "database_head": database_head,
         "source_manifest_sha256": manifest_sha256,
         "shared_control_cas_revisions": [shared_revision, shared_revision + 1],
         "independent_readback_transactions": 2,

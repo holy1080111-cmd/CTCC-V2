@@ -252,11 +252,11 @@ def _record(selection):
         "native_demo_configuration_recovery_profile_refused",
     )
     _need(
-        (profile is profiles.DB0062)
+        (profile in (profiles.DB0062, profiles.DB0063))
         == (state["purpose_0056"] is _RUNTIME_RESTART_OBSERVE_0062),
         "native_demo_restart_observation_profile_refused",
     )
-    if profile in (profiles.DB0059, profiles.DB0061, profiles.DB0062):
+    if profile in (profiles.DB0059, profiles.DB0061, profiles.DB0062, profiles.DB0063):
         _require_recovery_only_policy_0059(state["settings"])
     _need(
         _route_artifact() == state["evidence"].route_artifact_json,
@@ -386,8 +386,11 @@ async def select_configured_demo_identity_v2(
             head = await _observe_runtime_database_head_v2(
                 factories, post_configuration_0062=True
             )
-            _need(head == "0062", "native_demo_restart_observation_profile_refused")
-            database_profile = profiles.DB0062
+            _need(
+                head in ("0062", "0063"),
+                "native_demo_restart_observation_profile_refused",
+            )
+            database_profile = profiles.from_head(head)
         if any(
             _source_use is purpose
             for purpose in (
@@ -456,7 +459,12 @@ async def select_configured_demo_identity_v2(
             and _server_settings_pin(settings) == server_pin,
             "native_demo_selector_settings_changed_before_get",
         )
-        if database_profile in (profiles.DB0059, profiles.DB0061, profiles.DB0062):
+        if database_profile in (
+            profiles.DB0059,
+            profiles.DB0061,
+            profiles.DB0062,
+            profiles.DB0063,
+        ):
             _require_recovery_only_policy_0059(settings)
         prepare_demo_config_reader_v2()
         before = native_stamp()
@@ -526,7 +534,7 @@ async def select_configured_demo_identity_v2(
                         if _source_use is _RUNTIME_RESTART_STOP_0059
                         else "configured_demo_configuration_recovery_selector_0061"
                         if _source_use is _CONFIGURATION_RECOVERY_0061
-                        else "configured_demo_restart_observation_selector_0062"
+                        else f"configured_demo_restart_observation_selector_{profiles.head(database_profile)}"
                         if _source_use is _RUNTIME_RESTART_OBSERVE_0062
                         else "configured_demo_route_selector_v2"
                     ),
@@ -663,9 +671,9 @@ async def _observe_runtime_database_head_v2(
     permitted_heads = (
         ("0061",)
         if configuration_recovery
-        else ("0062",)
+        else ("0062", "0063")
         if post_configuration_0062
-        else ("0055", "0056", "0057", "0058", "0059", "0062")
+        else ("0055", "0056", "0057", "0058", "0059", "0062", "0063")
         if manual_startup
         else ("0055", "0056", "0057", "0058", "0059")
     )
@@ -736,7 +744,7 @@ async def _select_configured_demo_runtime_restart_identity_0059_v1(
 async def _select_configured_demo_runtime_restart_identity_0062_v1(
     *, private_client, read_session, instrument_ids
 ):
-    """Hold one signed account identity for the DB0062 stopped read only."""
+    """Hold one signed account identity for supported stopped successors."""
     return await select_configured_demo_identity_v2(
         private_client=private_client,
         read_session=read_session,
@@ -790,7 +798,7 @@ def _profile_for_original_roles_0056(roles):
         type(roles) is RestrictedNativeRoles0056WitnessV1
         and type(roles.observation) is old.RestrictedNativeRoles0056ObservationV1
         and roles.observation.database_head
-        in ("0056", "0057", "0058", "0059", "0061", "0062"),
+        in ("0056", "0057", "0058", "0059", "0061", "0062", "0063"),
         "native_demo_selector_database_profile_refused",
     )
     profile = profiles.from_head(roles.observation.database_head)

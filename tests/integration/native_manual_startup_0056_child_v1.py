@@ -25,7 +25,7 @@ _ROLE = re.compile(r"ctcc_obs56_(writer|custody|frame)_[0-9a-f]{12}\Z", re.ASCII
 _DATABASE59 = re.compile(r"ctcc_demo59_([0-9a-f]{12})\Z", re.ASCII)
 _DATABASE62 = re.compile(r"ctcc_demo58_([0-9a-f]{12})\Z", re.ASCII)
 _RECOVERY59_REVISIONS = {"recovery59_cold": (7, 9), "recovery59_restart": (9, 10)}
-_RECOVERY62_MODE = "post_recovery62"
+_POST_RECOVERY_HEADS = {"post_recovery62": "0062", "post_recovery63": "0063"}
 _SCOPE = "730037"
 _STAGE = ["source"]
 
@@ -42,7 +42,8 @@ async def _check():
     _need(
         os.environ.get("CTCC_MANUAL_STARTUP_HERMETIC_CHILD") == "1"
         and (
-            mode in ("positive", "deny_roles", _RECOVERY62_MODE)
+            mode in ("positive", "deny_roles")
+            or mode in _POST_RECOVERY_HEADS
             or mode in _RECOVERY59_REVISIONS
         )
         and type(expected) is str
@@ -106,7 +107,7 @@ async def _check():
         selected.frame_reader_engine,
     )
     recovery59 = mode in _RECOVERY59_REVISIONS
-    recovery62 = mode == _RECOVERY62_MODE
+    stopped_head = _POST_RECOVERY_HEADS.get(mode)
     original_handoff = OkxDemoPrivateRestClient.account_config_selector_v2
     try:
         _need(
@@ -120,9 +121,9 @@ async def _check():
             and len({engine.url.username for engine in engines}) == 3
             and len({(e.url.host, e.url.port, e.url.database) for e in engines}) == 1
         )
-        if recovery59 or recovery62:
-            pattern = _DATABASE62 if recovery62 else _DATABASE59
-            prefix = "ctcc_demo58" if recovery62 else "ctcc_demo59"
+        if recovery59 or stopped_head:
+            pattern = _DATABASE62 if stopped_head else _DATABASE59
+            prefix = "ctcc_demo58" if stopped_head else "ctcc_demo59"
             match = pattern.fullmatch(engines[0].url.database or "")
             _need(match is not None)
             _need(
@@ -138,7 +139,7 @@ async def _check():
                 )
             )
         uid = _SCOPE
-        if recovery62:
+        if stopped_head:
             from tests.integration.native_current58_reporting_child_v1 import (
                 restrict_socket_routes,
             )
@@ -156,6 +157,7 @@ async def _check():
             # Only the signed GET's identity observation is synthetic. The
             # configured recovery wrapper, settings validator, original selector,
             # registry, account stop SQL, commit/readback and disposal stay real.
+            parent_stage = _STAGE[0]
             _STAGE[0] = "synthetic_signed_get"
             _need(type(client) is OkxDemoPrivateRestClient and retain_network is False)
             client._active_read_session().verify_current()
@@ -167,16 +169,18 @@ async def _check():
                     "fixture": "synthetic_identity_no_exchange",
                 },
             )
-            return DemoConfigSelectorObservationV2(
+            observation = DemoConfigSelectorObservationV2(
                 data=rows,
                 raw_body=canonical({"code": "0", "data": list(rows)}),
                 request_signature=base64.b64encode(
                     hashlib.sha256(b"ctcc-hermetic-identity-fixture-only").digest()
                 ).decode("ascii"),
             )
+            _STAGE[0] = parent_stage
+            return observation
 
         _STAGE[0] = "runtime_head"
-        if recovery62:
+        if stopped_head:
             async with configured.AsyncSessionFactory() as reader, reader.begin():
                 await reader.execute(text("SET TRANSACTION READ ONLY"))
                 head = (
@@ -184,7 +188,7 @@ async def _check():
                         text("SELECT version_num FROM public.alembic_version")
                     )
                 ).scalar_one()
-            _need(head == "0062" and not events)
+            _need(head == stopped_head and not events)
         else:
             head = await selectors._observe_runtime_database_head_v2(selected)
             _need(head == ("0059" if recovery59 else "0056") and not events)
@@ -192,9 +196,15 @@ async def _check():
         OkxDemoPrivateRestClient.account_config_selector_v2 = (
             synthetic_signed_account_handoff
         )
-        if recovery62:
-            return await _check_stopped_0062(
-                configured, selected, scope, events, expected, denied_socket
+        if stopped_head:
+            return await _check_post_recovery_stopped(
+                configured,
+                selected,
+                scope,
+                events,
+                expected,
+                denied_socket,
+                stopped_head,
             )
         if recovery59:
             return await _check_recovery_only_0059(
@@ -497,8 +507,8 @@ async def _check_recovery_only_0059(
     }
 
 
-async def _check_stopped_0062(
-    configured, selected, scope, events, expected, denied_socket
+async def _check_post_recovery_stopped(
+    configured, selected, scope, events, expected, denied_socket, database_head
 ):
     from unittest.mock import patch
 
@@ -509,20 +519,20 @@ async def _check_stopped_0062(
     from app.core import native_role_witness_0056_v1 as witness
     from app.domain import native_database_profile_v1 as profiles
 
-    _STAGE[0] = "stopped62_before"
+    stage = f"stopped{database_head[-2:]}"
+    profile = profiles.from_head(database_head)
+    _STAGE[0] = f"{stage}_before"
     factory = configured.AsyncSessionFactory
     before = await original.inspect_existing_control(factory)
     _need(before == original.ExistingControl(before.revision, False, True, True, True))
     roles = await witness.observe_restricted_native_roles_0056_witness_v1(
-        selected, source=_SOURCE, profile=profiles.DB0062
+        selected, source=_SOURCE, profile=profile
     )
     _need(
-        roles.observation.database_head == "0062"
+        roles.observation.database_head == database_head
         and roles.startup_admission is roles.execution_authority is False
     )
-    stopped = await account_stop._observe_stop(
-        selected, roles, scope, profile=profiles.DB0062
-    )
+    stopped = await account_stop._observe_stop(selected, roles, scope, profile=profile)
     attempted = []
 
     async def refuse_external_http(*_, **__):
@@ -549,15 +559,15 @@ async def _check_stopped_0062(
             and main.engine is configured.engine
             and main.safe_demo_automation._recovered is False
         )
-        _STAGE[0] = "stopped62_lifespan"
+        _STAGE[0] = f"{stage}_lifespan"
         async with app.router.lifespan_context(app):
             _need(
                 app.state.native_manual_demo_recovery_confirmed is True
-                and app.state.native_manual_demo_database_head == "0062"
+                and app.state.native_manual_demo_database_head == database_head
                 and main.notion_outbox_runtime._thread is None
                 and main.submission_outbox_runtime._thread is None
             )
-            _STAGE[0] = "stopped62_http"
+            _STAGE[0] = f"{stage}_http"
             authorization = {"X-CTCC-Token": configured.settings.api_token_value}
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -569,7 +579,7 @@ async def _check_stopped_0062(
                     and ready.json()
                     == {
                         "status": "NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1",
-                        "database_head": "0062",
+                        "database_head": database_head,
                         "startup_recovery_confirmed": True,
                         "execution_authority": False,
                         "observation_only": True,
@@ -635,11 +645,17 @@ async def _check_stopped_0062(
                     and journal.json()
                     == {"detail": "native_manual_demo_observation_only"}
                 )
-                _STAGE[0] = "stopped62_independent_readback"
-                xids = await _read_stopped_0062_control(
-                    factory, selected, roles, scope, stopped, before.revision + 1
+                _STAGE[0] = f"{stage}_independent_readback"
+                xids = await _read_stopped_control(
+                    factory,
+                    selected,
+                    roles,
+                    scope,
+                    stopped,
+                    before.revision + 1,
+                    profile,
                 )
-                race_revision = await _check_stopped_0062_current_reconciliation(
+                race_revision = await _check_stopped_current_reconciliation(
                     configured,
                     selected,
                     roles,
@@ -648,6 +664,7 @@ async def _check_stopped_0062(
                     before.revision + 1,
                     client,
                     authorization,
+                    profile,
                 )
     _need(
         app.state.native_manual_demo_recovery_confirmed is False
@@ -658,9 +675,9 @@ async def _check_stopped_0062(
         == ["actual_runtime_head", *(["synthetic_signed_account_handoff"] * 3)]
     )
     return {
-        "schema": "ctcc.native_manual_demo.actual_pg_child.0062.v1",
+        "schema": f"ctcc.native_manual_demo.actual_pg_child.{database_head}.v1",
         "status": "PASS",
-        "database_head": "0062",
+        "database_head": database_head,
         "source_manifest_sha256": expected,
         "shared_control_cas_revisions": [before.revision, before.revision + 1],
         "independent_readback_transactions": len(xids),
@@ -677,18 +694,17 @@ async def _check_stopped_0062(
     }
 
 
-async def _read_stopped_0062_control(
-    factory, selected, roles, scope, stopped, revision
+async def _read_stopped_control(
+    factory, selected, roles, scope, stopped, revision, profile
 ):
     from sqlalchemy import text
 
     from app.core import native_account_restart_recovery_0056_v1 as account_stop
-    from app.domain import native_database_profile_v1 as profiles
 
     xids = set()
     for _ in range(2):
         account = await account_stop._observe_stop(
-            selected, roles, scope, profile=profiles.DB0062
+            selected, roles, scope, profile=profile
         )
         _need(
             account.state == stopped.state
@@ -713,8 +729,16 @@ async def _read_stopped_0062_control(
     return xids
 
 
-async def _check_stopped_0062_current_reconciliation(
-    configured, selected, roles, scope, stopped, revision, client, authorization
+async def _check_stopped_current_reconciliation(
+    configured,
+    selected,
+    roles,
+    scope,
+    stopped,
+    revision,
+    client,
+    authorization,
+    profile,
 ):
     from datetime import UTC, datetime, timedelta
     from unittest.mock import patch
@@ -722,14 +746,14 @@ async def _check_stopped_0062_current_reconciliation(
     from app.core import native_stopped_demo_reconciliation_0062_v1 as reconciliation
     from app.database.repositories.demo_automation import DemoAutomationRepository
     from app.demo_automation import native_server_selectors_v2 as selectors
-    from app.domain import native_database_profile_v1 as profiles
     from app.domain.source_primitives import canonical, sha
     from app.trade_qualification import account_capture
     from app.trade_qualification.account_current_source_verifier import (
         V7_INVENTORY_STREAMS,
     )
 
-    _STAGE[0] = "stopped62_current_reconciliation"
+    stage = f"stopped{profile.value[-2:]}"
+    _STAGE[0] = f"{stage}_current_reconciliation"
     path = "/api/demo-automation/native/current-reconciliation"
     factory = configured.AsyncSessionFactory
     root = Path(configured.settings.okx_demo_native_evidence_root)
@@ -741,14 +765,14 @@ async def _check_stopped_0062_current_reconciliation(
         data = selectors._record(selection)
         plan = data["evidence"].current_plan
         _need(
-            selectors._selection_database_profile_0056(selection) is profiles.DB0062
+            selectors._selection_database_profile_0056(selection) is profile
             and plan.expected_uid == scope.account_id
         )
         # This is the declared source-result seam. The selector, DB reads,
         # clock/barrier checks and publication are the production code paths.
         packet = canonical(
             {
-                "schema": "ctcc.stopped62.declared_current_fixture.v1",
+                "schema": f"ctcc.{stage}.declared_current_fixture.v1",
                 "sequence": len(requested),
             }
         )
@@ -791,17 +815,19 @@ async def _check_stopped_0062_current_reconciliation(
         evidence_id = payload["evidence_id"]
         _need(
             payload["status"] == "CURRENT_INVENTORY_EMPTY"
-            and payload["database_head"] == "0062"
+            and payload["database_head"] == profile.value
             and payload["account_complete"]
             is payload["history_complete"]
-            is payload["owner_only_local_tables_verified"]
             is payload["execution_authority"]
             is False
+            and payload["owner_only_local_tables_verified"] is (profile.value == "0063")
             and payload["current_inventory_row_counts"] == dict(counts)
             and "local_checkpoint" not in payload
             and "uid" not in payload
             and type(evidence_id) is str
-            and re.fullmatch(r"stopped-demo0062-[a-f0-9]{32}", evidence_id, re.ASCII)
+            and re.fullmatch(
+                rf"stopped-demo{profile.value}-[a-f0-9]{{32}}", evidence_id, re.ASCII
+            )
             is not None
             and len(requested) == 1
         )
@@ -820,11 +846,11 @@ async def _check_stopped_0062_current_reconciliation(
             )
             == requested[0]
         )
-        await _read_stopped_0062_control(
-            factory, selected, roles, scope, stopped, revision
+        await _read_stopped_control(
+            factory, selected, roles, scope, stopped, revision, profile
         )
 
-        _STAGE[0] = "stopped62_current_reconciliation_race"
+        _STAGE[0] = f"{stage}_current_reconciliation_race"
         response = asyncio.create_task(client.get(path, headers=authorization))
         waiting = asyncio.create_task(pending.wait())
         try:
@@ -855,8 +881,8 @@ async def _check_stopped_0062_current_reconciliation(
             and {file.name: file.read_bytes() for file in evidence.iterdir()}
             == accepted_files
         )
-        await _read_stopped_0062_control(
-            factory, selected, roles, scope, stopped, advanced
+        await _read_stopped_control(
+            factory, selected, roles, scope, stopped, advanced, profile
         )
     return advanced
 

@@ -26,7 +26,7 @@ class NativeAccountRestartRecovery0056V1:
     status: Literal["STOP_PERSISTED", "STOP_OBSERVED"]
     revision: int
     control_event_sha256: str
-    database_head: Literal["0056", "0057", "0058", "0059", "0062"] = field(
+    database_head: Literal["0056", "0057", "0058", "0059", "0062", "0063"] = field(
         default="0056"
     )
     emergency_stop: Literal[True] = field(default=True, init=False)
@@ -139,7 +139,7 @@ async def _recover_selected(selection, *, reconcile_only: bool):
     if profile is profiles.DB0059:
         _need(selected["purpose_0056"] is selectors._RUNTIME_RESTART_STOP_0059)
         roles = selected["source_roles_0056"]
-    elif profile is profiles.DB0062:
+    elif profile in (profiles.DB0062, profiles.DB0063):
         _need(
             reconcile_only is True
             and selected["purpose_0056"] is selectors._RUNTIME_RESTART_OBSERVE_0062
@@ -203,7 +203,7 @@ async def recover_configured_account_restart_0059_v1(
 async def recover_configured_account_restart_0062_v1(
     instrument_id: str, *, reconcile_only: bool
 ) -> NativeAccountRestartRecovery0056V1:
-    """Observe the actual DB0062 account Stop; never append a new Stop."""
+    """Read the persisted account Stop on a supported stopped successor."""
     _need(reconcile_only is True)
     return await _recover_configured_restart(
         instrument_id,

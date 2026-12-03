@@ -228,3 +228,29 @@ def test_forward_profile_is_distinct_data_with_inherited_cold_catalog_and_acl():
     assert "'native_protective58'" in query
     assert "qualification_native_retrospective_report_eligible_v60" in query
     assert "FROM public.alembic_version" in query
+
+
+def test_stopped_legacy_profile_adds_only_exact_writer_function_grant():
+    from app.domain import native_stopped_legacy_exposure_0063_v1 as stopped
+
+    names = ("demo_writer", "demo_custody", "demo_frame")
+    prior = profiles.grant_plan(profiles.DB0062, names)
+    current = profiles.grant_plan(profiles.DB0063, names)
+    assert profiles.from_head("0063") is profiles.DB0063
+    assert current[:-1] == prior and len(current) == 47
+    assert (
+        current[-1].kind,
+        current[-1].target,
+        current[-1].rights,
+        current[-1].login,
+    ) == ("FUNCTION", f"{stopped.FUNCTION}()", ("EXECUTE",), names[0])
+    assert profiles.reservation_update_body(
+        profiles.DB0063
+    ) == profiles.reservation_update_body(profiles.DB0062)
+    query = inherited.actor_catalog_sql(profiles.DB0063)
+    assert "'schema','ctcc.collector_current0063.actual_inherited_catalog.v1'" in query
+    assert "'native_stopped_legacy63'" in query
+    assert stopped.CATALOG_SQL in query
+    assert "'native_stopped_legacy63'" not in inherited.actor_catalog_sql(
+        profiles.DB0062
+    )

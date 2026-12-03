@@ -413,7 +413,8 @@ _OBSERVATION_SCRIPT = r"""
     el('exposureResult').textContent = '';
     el('exposureMessage').textContent = '正在核對本次交易所曝險。';
     read('exposure', '/api/demo-automation/native/current-reconciliation', 'exposureMessage', value => {
-      if (!value || value.database_head !== '0062'
+      if (!value || !['0062', '0063'].includes(value.database_head)
+          || value.owner_only_local_tables_verified !== (value.database_head === '0063')
           || value.execution_authority !== false || value.account_complete !== false
           || typeof value.expires_at !== 'string' || !(Date.parse(value.expires_at) > Date.now())
           || typeof value.receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.receipt_sha256)
@@ -425,6 +426,7 @@ _OBSERVATION_SCRIPT = r"""
         checked_at: value.checked_at,
         expires_at: value.expires_at,
         counts: value.current_inventory_row_counts,
+        owner_only_local_tables_verified: value.owner_only_local_tables_verified,
         receipt_sha256: value.receipt_sha256
       }, null, 2);
     });
@@ -544,7 +546,7 @@ def render_manual_demo_dashboard_0056_v1(
 <section class="card"><h2><span class="step">01</span>連線與目前狀態</h2><label>本機 CTCC 操作權杖<input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="輸入本機私人設定中的操作權杖"></label><div class="row"><button id="refresh" disabled>讀取狀態</button><button id="history" class="secondary" disabled>舊流程紀錄</button><button id="forget" class="secondary">清除權杖</button><small>只保留於本頁記憶體，關閉或重新載入後需重輸。</small></div><div class="status-grid"><div><span>啟動恢復</span><strong id="recoveredState">未知</strong></div><div><span>Arm</span><strong id="armState">未知</strong></div><div><span>緊急停止</span><strong id="stopState">未知</strong></div><div><span>鎖定狀態</span><strong id="lockState">未知</strong></div></div><p id="statusMessage" class="note" role="status">尚未讀取狀態。</p><details><summary>查看本機狀態回覆</summary><pre id="statusDetail"></pre></details></section>
 """
     if observation_only:
-        body += '<section class="card"><h2>交易所曝險核對</h2><p class="note">核對本次可讀取的持倉、普通單和策略單。完整歷史與需擁有者權限的帳本另行驗證。</p><button id="exposure" disabled>立即核對</button><p id="exposureMessage" role="status">尚未核對交易所曝險。</p><pre id="exposureResult" aria-label="曝險核對收據"></pre></section><section class="card"><h2>近期本機紀錄</h2><p id="resultMessage" role="status">尚未讀取紀錄。</p><pre id="result" aria-label="紀錄回覆"></pre></section>'
+        body += '<section class="card"><h2>交易所曝險核對</h2><p class="note">核對持倉、普通單和策略單，並在收據標示已驗證的本機帳本範圍。完整帳戶歷史另行核對。</p><button id="exposure" disabled>立即核對</button><p id="exposureMessage" role="status">尚未核對交易所曝險。</p><pre id="exposureResult" aria-label="曝險核對收據"></pre></section><section class="card"><h2>近期本機紀錄</h2><p id="resultMessage" role="status">尚未讀取紀錄。</p><pre id="result" aria-label="紀錄回覆"></pre></section>'
     else:
         body += f"""<div id="uncertain" class="warning" hidden role="alert">操作結果不確定：此頁已鎖定新增曝險。請保留紀錄，使用預留 ID 對帳；請勿重送。對帳回覆不會自動解除此鎖定。</div>
 <div class="grid">{initialization}
@@ -575,9 +577,9 @@ async def manual_demo_dashboard_0056_v1(request: Request):
     try:
         head = request.app.state.native_manual_demo_database_head
         return render_manual_demo_dashboard_0056_v1(
-            None if head == "0062" else get_settings(),
+            None if head in ("0062", "0063") else get_settings(),
             recovery_only=head == "0059",
-            observation_only=head == "0062",
+            observation_only=head in ("0062", "0063"),
         )
     except Exception:  # noqa: BLE001 -- no configured setting or secret may enter an error page.
         raise HTTPException(

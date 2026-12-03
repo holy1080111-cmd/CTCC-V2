@@ -174,6 +174,10 @@ def test_image_includes_core_blueprint_acceptance_inputs_explicitly() -> None:
         "COPY migrations_operational_successor ./migrations_operational_successor"
         in copy_lines
     )
+    assert (
+        "COPY migrations_stopped_legacy_successor ./migrations_stopped_legacy_successor"
+        in copy_lines
+    )
     # Keep build inputs allowlisted: no real configuration or workspace copy.
     assert "COPY . ." not in copy_lines
     assert "COPY .env " not in dockerfile

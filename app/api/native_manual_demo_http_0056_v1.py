@@ -10,6 +10,7 @@ from app.api.security import require_ctcc_token
 from app.dashboard.native_manual_demo_0056_v1 import manual_demo_dashboard_0056_v1
 
 _CURRENT_RECONCILIATION = "/api/demo-automation/native/current-reconciliation"
+_STOPPED_HEADS = ("0062", "0063")
 _RECOVERY_ROUTES = frozenset(
     {
         ("GET", "/"),
@@ -43,13 +44,13 @@ async def _require_ready(request: Request):
         getattr(request.app.state, "native_manual_demo_recovery_confirmed", None)
         is not True
         or type(head) is not str
-        or head not in ("0056", "0057", "0058", "0059", "0062")
+        or head not in ("0056", "0057", "0058", "0059", *_STOPPED_HEADS)
     ):
         raise HTTPException(
             status_code=503, detail="native_manual_demo_recovery_unconfirmed"
         )
-    if head in ("0059", "0062"):
-        observation_only = head == "0062"
+    if head in ("0059", *_STOPPED_HEADS):
+        observation_only = head in _STOPPED_HEADS
         allowed = _OBSERVATION_ROUTES if observation_only else _RECOVERY_ROUTES
         route = request.scope.get("route")
         if (
@@ -80,7 +81,7 @@ router.add_api_route(
 @router.get("/readiness")
 async def readiness(request: Request):
     head = request.app.state.native_manual_demo_database_head
-    if head == "0062":
+    if head in _STOPPED_HEADS:
         return {
             "status": "NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1",
             "database_head": head,
@@ -101,7 +102,8 @@ async def readiness(request: Request):
 
 @router.get(_CURRENT_RECONCILIATION, dependencies=[Depends(require_ctcc_token)])
 async def current_reconciliation(request: Request):
-    if request.app.state.native_manual_demo_database_head != "0062":
+    head = request.app.state.native_manual_demo_database_head
+    if head not in _STOPPED_HEADS:
         raise HTTPException(
             status_code=409,
             detail="stopped_demo_current_reconciliation_profile_required",
@@ -112,7 +114,9 @@ async def current_reconciliation(request: Request):
 
     try:
         result = (
-            await reconciliation.observe_stopped_demo_current_reconciliation_0062_v1()
+            await reconciliation.observe_stopped_demo_current_reconciliation_0062_v1(
+                database_head=head
+            )
         )
     except reconciliation.StoppedDemoReconciliation0062Error:
         raise HTTPException(

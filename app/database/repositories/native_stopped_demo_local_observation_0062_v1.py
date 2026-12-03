@@ -1,13 +1,16 @@
-"""Fresh stopped DB0062 ledger and restricted-writer mirror observation."""
+"""Fresh stopped Demo ledger and restricted-writer mirror observation."""
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import MappingProxyType
+from typing import Literal
 
 from sqlalchemy import text
 
 from app.core import native_locked_demo_control_0056_v1 as locked
 from app.demo_automation import native_server_selectors_v2 as selectors
 from app.domain import native_database_profile_v1 as profiles
+from app.domain import native_stopped_legacy_exposure_0063_v1 as legacy63
 from app.domain.source_primitives import canonical, sha
 from app.trade_qualification import demo_control as control
 from app.trade_qualification.reservations import LedgerScope
@@ -18,7 +21,7 @@ FROM public.qualification_account_scopes
 WHERE environment='demo' AND account_id=:uid
 ORDER BY settlement_currency LIMIT 129 FOR UPDATE
 """)
-_SNAPSHOT = text("""
+_SNAPSHOT_SQL = """
 WITH shared AS MATERIALIZED (
  SELECT s.id, s.control_revision, s.armed, s.emergency_stop, s.locked,
         s.restart_latch_required, s.lock_reasons, s.active_trades,
@@ -59,7 +62,10 @@ SELECT pg_catalog.clock_timestamp() AS observed_at,
           LIMIT 1) AS pending) AS mirror_algos,
        (SELECT count(*) FROM (SELECT FROM public.demo_soak_sessions
           WHERE state='running' LIMIT 1) AS pending) AS running_soak
-""")
+"""
+_SNAPSHOT = text(_SNAPSHOT_SQL)
+_SNAPSHOT_0063 = text(_SNAPSHOT_SQL + f", {legacy63.SIGNATURE} AS legacy_exposure\n")
+_SNAPSHOTS = MappingProxyType({"0062": _SNAPSHOT, "0063": _SNAPSHOT_0063})
 _INVENTORY = (
     "active_configurations",
     "active_reservations",
@@ -68,14 +74,7 @@ _INVENTORY = (
     "mirror_positions",
     "running_soak",
 )
-_OWNER_ONLY = (
-    "native_live_controls_v1",
-    "native_live_reservations_v1",
-    "orders",
-    "positions",
-    "protective_orders",
-    "trades",
-)
+_OWNER_ONLY = legacy63.TABLES
 
 
 class StoppedDemoLocalObservation0062Refused(ValueError):
@@ -93,7 +92,13 @@ class StoppedDemoLocalObservation0062V1:
     mirror_checkpoint_sha256: str | None
     inventory: tuple[tuple[str, int], ...]
     observed_at: datetime = field(compare=False)
+    database_head: Literal["0062", "0063"] = "0062"
+    legacy_exposure: tuple[tuple[str, bool], ...] | None = None
     owner_only_tables: tuple[str, ...] = field(default=_OWNER_ONLY, init=False)
+
+    @property
+    def owner_only_verified(self) -> bool:
+        return self.database_head == "0063" and self.legacy_exposure is not None
 
 
 def _need(value):
@@ -192,12 +197,27 @@ def _mirror_checkpoint(rows, now, uid):
     return control.sha(row["sha256"])
 
 
-def _observation(scopes, raw, proof, scope):
+def _legacy_exposure(raw, database_head):
+    if database_head == "0062":
+        _need("legacy_exposure" not in raw)
+        return None
+    value = raw.get("legacy_exposure")
+    _need(
+        database_head == "0063"
+        and type(value) is dict
+        and set(value) == set(_OWNER_ONLY)
+        and all(present is False for present in value.values())
+    )
+    return tuple((table, value[table]) for table in _OWNER_ONLY)
+
+
+def _observation(scopes, raw, proof, scope, *, database_head="0062"):
     observed_at = _timestamp(raw["observed_at"])
     stopped = proof.control
     state = control.checked(stopped.state, control.ControlState)
     _need(
-        proof.database_head == "0062"
+        database_head in _SNAPSHOTS
+        and proof.database_head == database_head
         and proof.issuance_authority is proof.execution_authority is False
         and state.scope == control.ControlScope(scope.environment, scope.account_id)
         and state.emergency_stop is True
@@ -225,6 +245,8 @@ def _observation(scopes, raw, proof, scope):
         ),
         inventory=inventory,
         observed_at=observed_at,
+        database_head=database_head,
+        legacy_exposure=_legacy_exposure(raw, database_head),
     )
 
 
@@ -234,10 +256,11 @@ async def observe_stopped_demo_local_0062_v1(
     """Sample current restricted-role DATA under exact held UID and Control locks."""
     try:
         selected = selectors._record(selection)
-        _need(
-            selected["purpose_0056"] is selectors._RUNTIME_RESTART_OBSERVE_0062
-            and selectors._selection_database_profile_0056(selection) is profiles.DB0062
-        )
+        _need(selected["purpose_0056"] is selectors._RUNTIME_RESTART_OBSERVE_0062)
+        profile = selectors._selection_database_profile_0056(selection)
+        database_head = profiles.head(profile)
+        snapshot_sql = _SNAPSHOTS.get(database_head)
+        _need(snapshot_sql is not None)
         factories = selected["factories"]
         roles = selected["source_roles_0056"]
         evidence = selected["evidence"]
@@ -265,25 +288,30 @@ async def observe_stopped_demo_local_0062_v1(
                 control.ControlScope(scope.environment, scope.account_id),
                 roles=roles,
                 purpose=purpose,
-                profile=profiles.DB0062,
+                profile=profile,
             ) as held:
                 _need(
                     held.purpose is purpose
                     and held.startup_admission is held.execution_authority is False
+                    and held.observation.database_head == database_head
                     and all(
                         session.get_bind(clause=sql) is session.bind.sync_engine
-                        for sql in (_SCOPES, _SNAPSHOT)
+                        for sql in (_SCOPES, snapshot_sql)
                     )
                 )
                 scopes = (await session.execute(_SCOPES, args)).all()
                 held.check_held()
                 control_revision = held.observation.control.state.revision
                 snapshot = await session.execute(
-                    _SNAPSHOT, {**args, "control_revision": control_revision}
+                    snapshot_sql, {**args, "control_revision": control_revision}
                 )
                 held.check_held()
                 result = _observation(
-                    scopes, snapshot.mappings().one(), held.observation, scope
+                    scopes,
+                    snapshot.mappings().one(),
+                    held.observation,
+                    scope,
+                    database_head=database_head,
                 )
             await transaction.rollback()
         _need(selectors._record(selection) is selected)

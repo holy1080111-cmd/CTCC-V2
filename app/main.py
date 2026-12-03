@@ -79,9 +79,10 @@ async def lifespan(instance: FastAPI):
                 "0058",
                 "0059",
                 "0062",
+                "0063",
             ):
                 raise RuntimeError("native_manual_demo_database_head_unconfirmed")
-            if head in ("0059", "0062"):
+            if head in ("0059", "0062", "0063"):
                 require_manual_demo_recovery_only_settings_0059_v1(settings)
             instance.state.native_manual_demo_database_head = head
         except BaseException:

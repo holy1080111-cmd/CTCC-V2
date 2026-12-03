@@ -142,7 +142,9 @@ def lab(monkeypatch, profile=profiles.DB0056):
         return witness
 
     async def account_stop(*_args, **kwargs):
-        assert kwargs == {"reconcile_only": profile is profiles.DB0062}
+        assert kwargs == {
+            "reconcile_only": profile in (profiles.DB0062, profiles.DB0063)
+        }
         seen.append("account_stop")
         return stop.NativeAccountRestartRecovery0056V1(
             "STOP_OBSERVED", 9, "a" * 64, database_head=profiles.head(profile)
@@ -155,7 +157,7 @@ def lab(monkeypatch, profile=profiles.DB0056):
     async def inspect_control(_factory):
         return (
             manual.original.ExistingControl(8, False, True, True, True)
-            if profile in (profiles.DB0059, profiles.DB0062)
+            if profile in (profiles.DB0059, profiles.DB0062, profiles.DB0063)
             and "genuine_recover" in seen
             else before
         )
@@ -232,6 +234,7 @@ def lab(monkeypatch, profile=profiles.DB0056):
         profiles.DB0058,
         profiles.DB0059,
         profiles.DB0062,
+        profiles.DB0063,
     ),
 )
 async def test_original_stop_then_genuine_recovery_and_independent_readback(

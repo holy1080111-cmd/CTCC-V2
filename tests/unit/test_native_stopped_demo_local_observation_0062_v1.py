@@ -20,7 +20,7 @@ SCOPE = local.LedgerScope(
 REVISIONS = [("BTC", 1, 1, "a" * 64), ("USDT", 0, 3, None)]
 
 
-def observed():
+def observed(database_head="0062"):
     state = local.control.ControlState(
         scope=local.control.ControlScope("demo", UID),
         revision=2,
@@ -39,7 +39,7 @@ def observed():
         writer_catalog=None,
         server_incarnation_sha256="c" * 64,
         role_route_sha256="d" * 64,
-        database_head="0062",
+        database_head=database_head,
     )
 
 
@@ -82,6 +82,8 @@ def test_stopped_snapshot_identity_compares_without_sample_time():
     assert before == later
     assert before != changed
     assert before.observed_at < later.observed_at
+    assert before.database_head == "0062"
+    assert before.owner_only_verified is False and before.legacy_exposure is None
     assert before.shared_control_revision == 9
     assert before.scope_revisions == tuple(REVISIONS)
     assert before.mirror_checkpoint_sha256 is None
@@ -91,6 +93,64 @@ def test_stopped_snapshot_identity_compares_without_sample_time():
     )
     assert before.control_event_sha256 == "b" * 64
     assert UID not in repr(before)
+
+
+def test_database_0063_binds_complete_owner_projection_to_its_held_profile():
+    exposure = dict.fromkeys(local._OWNER_ONLY, False)
+    valid = snapshot() | {"legacy_exposure": exposure}
+    result = local._observation(
+        REVISIONS, valid, observed("0063"), SCOPE, database_head="0063"
+    )
+    assert result.database_head == "0063" and result.owner_only_verified is True
+    assert result.legacy_exposure == tuple(
+        (table, False) for table in local._OWNER_ONLY
+    )
+    with pytest.raises(local.StoppedDemoLocalObservation0062Refused):
+        local._observation(
+            REVISIONS, valid, observed("0062"), SCOPE, database_head="0063"
+        )
+    with pytest.raises(local.StoppedDemoLocalObservation0062Refused):
+        local._observation(REVISIONS, valid, observed("0062"), SCOPE)
+    with pytest.raises(local.StoppedDemoLocalObservation0062Refused):
+        local._observation(
+            REVISIONS, snapshot(), observed("0063"), SCOPE, database_head="0063"
+        )
+
+
+@pytest.mark.parametrize("table", local._OWNER_ONLY)
+def test_database_0063_refuses_any_observed_legacy_exposure(table):
+    exposure = dict.fromkeys(local._OWNER_ONLY, False) | {table: True}
+    with pytest.raises(local.StoppedDemoLocalObservation0062Refused):
+        local._observation(
+            REVISIONS,
+            snapshot() | {"legacy_exposure": exposure},
+            observed("0063"),
+            SCOPE,
+            database_head="0063",
+        )
+
+
+@pytest.mark.parametrize(
+    "exposure",
+    [
+        None,
+        [],
+        {},
+        dict.fromkeys(local._OWNER_ONLY[1:], False),
+        dict.fromkeys(local._OWNER_ONLY, False) | {"unknown": False},
+        dict.fromkeys(local._OWNER_ONLY, False) | {"trades": 0},
+        dict.fromkeys(local._OWNER_ONLY, False) | {"trades": "false"},
+    ],
+)
+def test_database_0063_refuses_missing_malformed_or_coerced_projection(exposure):
+    with pytest.raises(local.StoppedDemoLocalObservation0062Refused):
+        local._observation(
+            REVISIONS,
+            snapshot() | {"legacy_exposure": exposure},
+            observed("0063"),
+            SCOPE,
+            database_head="0063",
+        )
 
 
 @pytest.mark.parametrize("key", local._INVENTORY)
@@ -176,10 +236,18 @@ async def test_public_lookup_rejects_unregistered_selection_without_opening_writ
 
 
 @pytest.mark.asyncio
-async def test_local_lookup_holds_exact_selected_writer_and_rolls_back(monkeypatch):
+@pytest.mark.parametrize("database_head", ("0062", "0063"))
+async def test_local_lookup_holds_exact_selected_writer_and_rolls_back(
+    monkeypatch, database_head
+):
     selection, writer, roles = object(), object(), object()
     tx = SimpleNamespace(rollback=AsyncMock())
     calls = []
+    expected_profile = local.profiles.from_head(database_head)
+    snapshot_sql = local._SNAPSHOT if database_head == "0062" else local._SNAPSHOT_0063
+    has_owner_projection = database_head == "0063"
+    expected_call = "public.ctcc_stopped_legacy_exposure_v63() AS legacy_exposure"
+    assert snapshot_sql.text.count(expected_call) == int(has_owner_projection)
 
     @asynccontextmanager
     async def transaction():
@@ -189,8 +257,11 @@ async def test_local_lookup_holds_exact_selected_writer_and_rolls_back(monkeypat
         calls.append((statement, args))
         if statement is local._SCOPES:
             return SimpleNamespace(all=lambda: REVISIONS)
-        assert statement is local._SNAPSHOT
-        return SimpleNamespace(mappings=lambda: SimpleNamespace(one=snapshot))
+        assert statement is snapshot_sql
+        value = snapshot()
+        if has_owner_projection:
+            value["legacy_exposure"] = dict.fromkeys(local._OWNER_ONLY, False)
+        return SimpleNamespace(mappings=lambda: SimpleNamespace(one=lambda: value))
 
     session = SimpleNamespace(
         begin=transaction,
@@ -228,11 +299,11 @@ async def test_local_lookup_holds_exact_selected_writer_and_rolls_back(monkeypat
         assert args == {
             "roles": roles,
             "purpose": local.locked.NativeWriterControlPurpose0056.PREPARE_OBSERVATION,
-            "profile": local.profiles.DB0062,
+            "profile": expected_profile,
         }
         assert not calls
         yield local.locked.HeldNativeWriterControl0056V1(
-            observed(), args["purpose"], lambda: None, None
+            observed(database_head), args["purpose"], lambda: None, None
         )
         assert len(calls) == 2
         tx.rollback.assert_not_called()
@@ -241,13 +312,15 @@ async def test_local_lookup_holds_exact_selected_writer_and_rolls_back(monkeypat
     monkeypatch.setattr(
         local.selectors,
         "_selection_database_profile_0056",
-        lambda _: local.profiles.DB0062,
+        lambda _: expected_profile,
     )
     monkeypatch.setattr(local.locked, "held_native_writer_control_0056_v1", hold)
     result = await local.observe_stopped_demo_local_0062_v1(selection)
     assert result.inventory == tuple((name, 0) for name in local._INVENTORY)
+    assert result.database_head == database_head
+    assert result.owner_only_verified is has_owner_projection
     assert calls == [
         (local._SCOPES, {"uid": UID}),
-        (local._SNAPSHOT, {"uid": UID, "control_revision": 2}),
+        (snapshot_sql, {"uid": UID, "control_revision": 2}),
     ]
     tx.rollback.assert_awaited_once_with()

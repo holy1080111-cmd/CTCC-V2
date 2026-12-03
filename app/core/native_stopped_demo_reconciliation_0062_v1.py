@@ -1,4 +1,4 @@
-"""Observe current Demo inventory between two held, stopped DB0062 reads."""
+"""Observe current Demo inventory between two independent stopped ledger reads."""
 
 import asyncio
 from uuid import uuid4
@@ -12,6 +12,7 @@ from app.database.repositories import (
 )
 from app.demo_automation import native_server_selectors_v2 as selectors
 from app.demo_automation.native_source_only_v1 import _dispose
+from app.domain import native_database_profile_v1 as profiles
 from app.domain.native_clock import native_stamp
 from app.domain.source_primitives import canonical, sha, utc_from_ns, validate_stamps
 from app.exchange.okx.private_rest import OkxDemoPrivateRestClient
@@ -58,7 +59,7 @@ def _publish_evidence(root, document, observed):
     )
     for _, raw, digest, limit in originals:
         _need(type(raw) is bytes and 0 < len(raw) <= limit and sha(raw) == digest)
-    leaf = "stopped-demo0062-" + uuid4().hex
+    leaf = f"stopped-demo{document['database_head']}-{uuid4().hex}"
     payload = canonical({**document, "evidence_id": leaf})
     _need(len(payload) <= _RECEIPT_LIMIT)
     with _root_context(root) as directory:
@@ -97,10 +98,13 @@ def _local_receipt(first):
         "mirror_checkpoint_sha256": first.mirror_checkpoint_sha256,
         "unresolved_inventory": dict(first.inventory),
         "owner_only_tables": list(first.owner_only_tables),
+        "legacy_exposure": dict(first.legacy_exposure)
+        if first.legacy_exposure
+        else None,
     }
 
 
-async def _observe(settings):
+async def _observe(settings, database_head):
     require_manual_demo_recovery_only_settings_0059_v1(settings)
     root = require_private_evidence_base_v2(settings.okx_demo_native_evidence_root)
     client = OkxDemoPrivateRestClient(settings=settings)
@@ -113,7 +117,15 @@ async def _observe(settings):
             )
             original = selectors._record(selection)
             factories = original["factories"]
+            _need(
+                profiles.head(selectors._selection_database_profile_0056(selection))
+                == database_head
+            )
             before = await local.observe_stopped_demo_local_0062_v1(selection)
+            _need(
+                before.database_head == database_head
+                and before.owner_only_verified is (database_head == "0063")
+            )
             barrier = native_stamp()
             barrier_completed = utc_from_ns(barrier["utc_ns"])
             observed = (
@@ -151,7 +163,7 @@ async def _observe(settings):
     checkpoint = _local_receipt(before)
     document = {
         "schema_version": _SCHEMA,
-        "database_head": "0062",
+        "database_head": database_head,
         "status": "CURRENT_EXPOSURE_OBSERVED"
         if has_exposure
         else "CURRENT_INVENTORY_EMPTY",
@@ -168,7 +180,7 @@ async def _observe(settings):
         "local_checkpoint_sha256": sha(canonical(checkpoint)),
         "account_complete": False,
         "history_complete": False,
-        "owner_only_local_tables_verified": False,
+        "owner_only_local_tables_verified": before.owner_only_verified,
         "execution_authority": False,
     }
     result = _publish_evidence(
@@ -181,12 +193,12 @@ async def _observe(settings):
     return result
 
 
-async def observe_stopped_demo_current_reconciliation_0062_v1():
+async def observe_stopped_demo_current_reconciliation_0062_v1(*, database_head):
     """One operator-requested exchange read and two independent local checks."""
-    _need(not _RECONCILIATION_LOCK.locked())
+    _need(database_head in ("0062", "0063") and not _RECONCILIATION_LOCK.locked())
     try:
         async with _RECONCILIATION_LOCK, asyncio.timeout(60):
-            return await _observe(get_settings())
+            return await _observe(get_settings(), database_head)
     except StoppedDemoReconciliation0062Error:
         raise
     except Exception:  # noqa: BLE001 -- source, filesystem and driver errors may be private.

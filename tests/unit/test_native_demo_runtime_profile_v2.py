@@ -118,8 +118,10 @@ async def test_runtime_head_requires_exactly_one_supported_sql_row(monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("head", ["0062", "0063"])
 async def test_post_configuration_head_requires_explicit_nonoverlapping_purpose(
     monkeypatch,
+    head,
 ):
     statements = []
 
@@ -129,9 +131,7 @@ async def test_post_configuration_head_requires_explicit_nonoverlapping_purpose(
 
         async def execute(self, statement):
             statements.append(str(statement))
-            return SimpleNamespace(
-                scalars=lambda: SimpleNamespace(all=lambda: ["0062"])
-            )
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [head]))
 
     writer = lambda: nullcontext(Session())
     factories = selectors.ConfiguredNativeDemoFactoriesV2(
@@ -143,13 +143,13 @@ async def test_post_configuration_head_requires_explicit_nonoverlapping_purpose(
         await selectors._observe_runtime_database_head_v2(
             factories, post_configuration_0062=True
         )
-        == "0062"
+        == head
     )
     assert (
         await selectors._observe_runtime_database_head_v2(
             factories, manual_startup=True
         )
-        == "0062"
+        == head
     )
     assert len(statements) == 4
     with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):

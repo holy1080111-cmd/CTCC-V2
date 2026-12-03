@@ -35,6 +35,7 @@ def verify_0056_pair(
                     profiles.DB0060,
                     profiles.DB0061,
                     profiles.DB0062,
+                    profiles.DB0063,
                 )
                 else set()
             )
@@ -47,6 +48,7 @@ def verify_0056_pair(
                     profiles.DB0060,
                     profiles.DB0061,
                     profiles.DB0062,
+                    profiles.DB0063,
                 )
                 else set()
             )
@@ -74,6 +76,7 @@ def verify_0056_pair(
             profiles.DB0060,
             profiles.DB0061,
             profiles.DB0062,
+            profiles.DB0063,
         )
         and raw["g12_0057"] != writer["g12_0057"]
     ):
@@ -86,6 +89,7 @@ def verify_0056_pair(
             profiles.DB0060,
             profiles.DB0061,
             profiles.DB0062,
+            profiles.DB0063,
         )
         and raw["native_protective58"] != writer["native_protective58"]
     ):

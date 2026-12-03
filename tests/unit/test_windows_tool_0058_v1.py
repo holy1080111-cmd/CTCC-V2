@@ -463,13 +463,20 @@ def test_demo_recovery_source_settings_keep_all_venue_writes_and_workers_disable
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("pinned", "observed"),
-    [("0059", "0058"), ("0059", "0059"), ("0062", "0062"), ("0062", "0059")],
+    [
+        ("0059", "0058"),
+        ("0059", "0059"),
+        ("0062", "0062"),
+        ("0062", "0059"),
+        ("0063", "0063"),
+        ("0063", "0062"),
+    ],
 )
 async def test_windows_demo_recovery_launcher_requires_physical_successor(
     monkeypatch, pinned, observed
 ):
     from app import main
-    from app.domain.native_database_profile_v1 import DB0059, DB0062
+    from app.domain.native_database_profile_v1 import DB0059, DB0062, DB0063
 
     @asynccontextmanager
     async def startup(instance):
@@ -492,7 +499,7 @@ async def test_windows_demo_recovery_launcher_requires_physical_successor(
         with pytest.raises(tool.WindowsToolRefused):
             async with application.router.lifespan_context(application):
                 pytest.fail("Manual startup changed the physical database profile")
-    preflight.assert_awaited_once_with((DB0059, DB0062))
+    preflight.assert_awaited_once_with((DB0059, DB0062, DB0063))
 
 
 def test_private_loader_failure_is_fixed_and_unset_get_settings_unchanged(monkeypatch):

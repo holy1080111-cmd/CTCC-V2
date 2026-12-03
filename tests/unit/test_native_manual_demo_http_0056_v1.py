@@ -287,8 +287,9 @@ async def test_actual59_manual_http_is_authenticated_recovery_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_actual62_manual_http_only_allows_stopped_observation(monkeypatch):
-    instance = app(monkeypatch, head="0062")
+@pytest.mark.parametrize("head", ["0062", "0063"])
+async def test_manual_http_only_allows_stopped_observation(monkeypatch, head):
+    instance = app(monkeypatch, head=head)
     stopped_status = AsyncMock(
         return_value={
             "capability_enabled": False,
@@ -331,7 +332,7 @@ async def test_actual62_manual_http_only_allows_stopped_observation(monkeypatch)
         assert readiness.status_code == 200
         assert readiness.json() == {
             "status": "NATIVE_MANUAL_DEMO_POST_RECOVERY_STOPPED_V1",
-            "database_head": "0062",
+            "database_head": head,
             "startup_recovery_confirmed": True,
             "execution_authority": False,
             "observation_only": True,
@@ -366,14 +367,16 @@ async def test_actual62_manual_http_only_allows_stopped_observation(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_actual62_current_reconciliation_requires_token_and_refuses_partial_reads(
+@pytest.mark.parametrize("head", ["0062", "0063"])
+async def test_current_reconciliation_requires_token_and_refuses_partial_reads(
     monkeypatch,
+    head,
 ):
     from app.core import native_stopped_demo_reconciliation_0062_v1 as reconciliation
 
-    instance = app(monkeypatch, head="0062")
+    instance = app(monkeypatch, head=head)
     report = {
-        "database_head": "0062",
+        "database_head": head,
         "status": "CURRENT_INVENTORY_EMPTY",
         "account_complete": False,
         "execution_authority": False,
@@ -403,6 +406,9 @@ async def test_actual62_current_reconciliation_requires_token_and_refuses_partia
             "detail": "stopped_demo_current_reconciliation_refused"
         }
         assert observe.await_count == 2
+        assert all(
+            call.kwargs == {"database_head": head} for call in observe.await_args_list
+        )
         instance.state.native_manual_demo_database_head = "0058"
         wrong_profile = await client.get(path, headers=auth)
         assert wrong_profile.status_code == 409

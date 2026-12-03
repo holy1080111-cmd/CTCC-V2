@@ -1,4 +1,4 @@
-"""Fresh DB0062 Demo inventory evidence from the original signed read lease.
+"""Fresh stopped Demo inventory evidence from the original signed read lease.
 
 This reads the V7 current query set and retains its raw packet. Empty queried
 inventories are an observation, not account flatness, registration proof, a
@@ -84,7 +84,8 @@ def _current_plan(selection, state, barrier):
         and record.private_client is state["private_client"]
         and record.scope_config is state["evidence"].scope_config
         and state["purpose_0056"] is selectors._RUNTIME_RESTART_OBSERVE_0062
-        and selectors._selection_database_profile_0056(selection) is profiles.DB0062
+        and selectors._selection_database_profile_0056(selection)
+        in (profiles.DB0062, profiles.DB0063)
         and original.environment == "demo"
         and original.registration_region == "global"
         and original.origin == selectors._ORIGIN
