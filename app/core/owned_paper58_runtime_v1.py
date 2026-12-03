@@ -22,7 +22,7 @@ from app.database.native_pg_tls_v1 import (
     reviewed_native_pg_tls_route_v1,
     verified_native_pg_tls_context_v1,
 )
-from app.database.repositories.persistence import PersistenceRepository
+from app.database.repositories.persistence import PersistenceRepository, state_checksum
 from app.domain.recovery import RecoveryStatus
 from app.paper.engine import PaperBroker
 from app.paper.execution_service import PaperExecutionService
@@ -107,6 +107,24 @@ class OwnedPaper58Runtime:
     def require_active(self) -> None:
         _need(not self._connection.closed and not self._connection.invalidated)
         self.service.require_confirmed_state()
+
+    async def persist_shutdown_checkpoint(self) -> None:
+        """Require the final commit acknowledgment on the lease-holding session."""
+        try:
+            self.require_active()
+            _need(not self._connection.in_transaction())
+            expected_checksum = state_checksum(self.service.state())
+            checksum = await self.service.persist_now("paper_state_shutdown_checkpoint")
+            self.require_active()
+            _need(
+                type(checksum) is str
+                and checksum == expected_checksum
+                and not self._connection.in_transaction()
+            )
+        except Exception:  # noqa: BLE001 -- Never emit private persistence details.
+            raise Paper58RuntimeRefused(
+                "paper58_runtime_shutdown_checkpoint_refused"
+            ) from None
 
     async def probe(self) -> None:
         self.require_active()
@@ -404,5 +422,4 @@ SELECT pg_catalog.pg_try_advisory_lock(CAST(:lease_key AS pg_catalog.int8))
         try:
             yield runtime
         finally:
-            if not actual.closed and not actual.invalidated:
-                await runtime.service.persist_now("paper_state_shutdown_checkpoint")
+            await runtime.persist_shutdown_checkpoint()

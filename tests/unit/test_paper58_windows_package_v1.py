@@ -4,9 +4,11 @@ import json
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import uvicorn
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import windows_tool_profile_0058_v1 as private_profile
 from app.core import owned_paper58_runtime_v1 as runtime
@@ -163,6 +165,78 @@ def test_paper_check_and_launch_use_same_package_lock(
             "status": "REFUSED",
             "code": "paper58_launch_refused",
         }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    (
+        None,
+        "closed_actor",
+        "invalidated_actor",
+        "active_transaction",
+        "earlier_unknown",
+        "commit_unknown",
+        "missing_checksum",
+        "wrong_checksum",
+        "actor_lost_after_commit",
+    ),
+)
+async def test_owned_paper_shutdown_requires_same_actor_checkpoint_ack(
+    monkeypatch, fault
+):
+    actor = SimpleNamespace(
+        closed=fault == "closed_actor",
+        invalidated=fault == "invalidated_actor",
+        in_transaction=lambda: fault == "active_transaction",
+    )
+    repository = runtime.PersistenceRepository(async_sessionmaker(bind=actor))
+    service = runtime.PaperExecutionService(runtime.PaperBroker(), repository)
+    expected = runtime.state_checksum(service.state())
+    recovery = runtime.RecoveryStatus(
+        persistence_enabled=True, initialized=True, recovered=True
+    )
+    owned = runtime.OwnedPaper58Runtime(service, recovery, actor)
+    if fault == "earlier_unknown":
+        monkeypatch.setattr(service, "_persistence_outcome_unknown", True)
+
+    async def commit(state, *, action, mark_committing, **_details):
+        assert repository.session_factory.kw["bind"] is actor
+        assert action == "paper_state_shutdown_checkpoint"
+        assert runtime.state_checksum(state) == expected
+        mark_committing()
+        if fault == "commit_unknown":
+            raise RuntimeError("synthetic private database failure")
+        if fault == "actor_lost_after_commit":
+            actor.invalidated = True
+        if fault == "missing_checksum":
+            return None
+        if fault == "wrong_checksum":
+            return "0" * 64
+        return expected
+
+    save = AsyncMock(side_effect=commit)
+    monkeypatch.setattr(repository, "_save_paper_state", save)
+    if fault is None:
+        await owned.persist_shutdown_checkpoint()
+    else:
+        with pytest.raises(
+            runtime.Paper58RuntimeRefused,
+            match="^paper58_runtime_shutdown_checkpoint_refused$",
+        ) as refused:
+            await owned.persist_shutdown_checkpoint()
+        assert refused.value.__cause__ is None
+    if fault in {
+        "closed_actor",
+        "invalidated_actor",
+        "active_transaction",
+        "earlier_unknown",
+    }:
+        save.assert_not_awaited()
+    else:
+        save.assert_awaited_once()
+    if fault == "commit_unknown":
+        assert await service.persist_now("another_checkpoint") is None
+        save.assert_awaited_once()
 
 
 @pytest.mark.parametrize("fault", ("content", "profile_pointer"))

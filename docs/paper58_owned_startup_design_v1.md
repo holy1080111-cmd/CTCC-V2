@@ -103,8 +103,10 @@ The local-only ASGI app exposes the same path and method allowlist, the existing
 dashboard, snapshot analysis and Paper service. Its Paper handlers explicitly
 bind the recovered service and serialize operations on the lease-holding
 backend. It refuses cross-origin requests. The startup code requires a
-consistent, error-free, committed recovery checksum before serving. Shutdown
-uses the same service and skips a checkpoint if its commit outcome is unknown.
+consistent, error-free, committed recovery checksum before serving. An owned
+shutdown requires a checkpoint commit acknowledged on the same leased session
+with the expected Paper checksum. If the session is unavailable or persistence
+is uncertain, shutdown releases its resources and reports a refusal.
 
 The candidate Windows `Recover-WAL` path admits a clean PostgreSQL 17
 control file with a complete, source-bound residual `postmaster.pid` only
