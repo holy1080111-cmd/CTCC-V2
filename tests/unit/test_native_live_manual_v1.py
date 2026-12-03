@@ -6,6 +6,9 @@ late cleanup failure. They are never accepted by the genuine source boundary.
 
 import asyncio
 import json
+import re
+import shutil
+import subprocess
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -20,6 +23,134 @@ from app.dashboard.native_live_manual_v1 import render_live_manual_dashboard_v1
 TOKEN = "synthetic-live-http-only-access-000000000000"
 RESERVATION = "a" * 64
 CHALLENGE = "b" * 64
+
+_STOP_DASHBOARD_PROBE = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const script = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const controls = new Map(), replies = [], calls = [];
+const get = id => {
+  if (!controls.has(id)) controls.set(id, { value:'', hidden:false, disabled:false, events:{},
+    addEventListener(name, listener) { this.events[name] = listener; } });
+  return controls.get(id);
+};
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+const token = 'synthetic-local-ui-token';
+const result = (value, code=200) => ({ ok:code===200, status:code, json:async()=>value });
+const snapshot = (job, ready=false) => ({ job, startup_inhibit_confirmed:ready, setup_status:'STOPPED_DEFAULT_OFF', execution_authority:false });
+const id = 'a'.repeat(32), nextId = 'b'.repeat(32);
+const challenge = {
+  challenge_id:'c'.repeat(64), instrument_id:'BTC-USDT-SWAP', direction:'long',
+  account_label:'…0001', caps:['0.25','0.25','25','25'], existing_leverage:3,
+  challenge_expires_at:'2030-01-01T00:00:00Z', arm_seconds:30,
+  arm_phrase:'synthetic-arm', clear_stop_phrase:'synthetic-clear', controlled_exit_phrase:'',
+  controlled_exit_seconds:0, controlled_exit_requested:false
+};
+const state = (operation_id, status, activeChallenge=null) => snapshot({ operation_id,status,challenge:activeChallenge,result:null });
+vm.runInNewContext(script, {
+  document:{getElementById:get}, window:{addEventListener(){}},
+  setTimeout:()=>1, clearTimeout:()=>{},
+  fetch:async(path, options)=>{
+    const route = path.replace('/api/live-tool/', '');
+    const [expected, response] = replies.shift();
+    assert.equal(route, expected);
+    assert.equal(options.headers['X-CTCC-Token'], token);
+    calls.push({route, body:options.body && JSON.parse(options.body)});
+    return await response;
+  },
+});
+const click = (name, route, response) => {
+  assert.equal(get(name).disabled, false, name + ' is unavailable');
+  replies.push([route, response]);
+  return get(name).events.click();
+};
+function fillPhrases() {
+  get('armPhrase').value=challenge.arm_phrase;
+  get('clearPhrase').value=challenge.clear_stop_phrase;
+  get('armPhrase').events.input();
+}
+(async()=>{
+  get('token').value=token;
+  await click('refresh', 'status', result(snapshot(null,true)));
+  const pendingPrepare=deferred();
+  const preparing=click('prepare','prepare',pendingPrepare.promise);
+  assert.equal(get('stop').disabled,true);
+  await click('refresh','status',result(state(id,'AWAITING_HUMAN_ARM',challenge)));
+  const previousRead=deferred();
+  const reading=click('refresh','status',previousRead.promise);
+  const pendingStop=deferred();
+  const stopping=click('stop','stop',pendingStop.promise);
+  assert.deepEqual(calls.at(-1).body,{operation_id:id});
+  assert.equal(get('approve').disabled,true);
+  assert.equal(get('prepare').disabled,true);
+  assert.equal(get('stop').disabled,true);
+  await get('stop').events.click();
+  assert.equal(calls.filter(call=>call.route==='stop').length,1);
+  pendingStop.resolve(result(state(id,'STOP_REQUESTED')));
+  await stopping;
+  previousRead.resolve(result(state(id,'AWAITING_HUMAN_ARM',challenge)));
+  pendingPrepare.resolve(result(state(id,'PREPARING_READ_ONLY')));
+  await Promise.all([reading,preparing]);
+  assert.equal(get('state').textContent,'已要求停止');
+  assert.equal(get('approval').hidden,true);
+
+  await click('refresh','status',result(state(nextId,'AWAITING_HUMAN_ARM',challenge)));
+  await click('refresh','status',result({},503));
+  assert.equal(get('state').textContent,'狀態尚未確認');
+  assert.equal(get('approve').disabled,true);
+  assert.equal(get('prepare').disabled,true);
+  assert.equal(get('stop').disabled,false);
+  await click('refresh','status',result(state(nextId,'AWAITING_HUMAN_ARM',challenge)));
+  fillPhrases();
+  const pendingApproval=deferred();
+  const approving=click('approve','approve',pendingApproval.promise);
+  assert.equal(get('stop').disabled,false);
+  await click('stop','stop',result({},409));
+  assert.equal(get('stop').disabled,false);
+  assert.equal(get('approval').hidden,true);
+  assert.equal(get('armPhrase').value,'');
+  assert.equal(get('state').textContent,'狀態尚未確認');
+  assert.notEqual(get('notice').textContent,'已要求停止');
+
+  pendingApproval.resolve(result(state(nextId,'RUNNING_ONCE')));
+  await approving;
+  assert.equal(get('state').textContent,'狀態尚未確認');
+  await click('refresh','status',result(state(nextId,'AWAITING_HUMAN_ARM',challenge)));
+  fillPhrases();
+  assert.equal(get('approve').disabled,true);
+  await click('stop','stop',result(state(nextId,'STOP_REQUESTED')));
+  assert.deepEqual(calls.at(-1).body,{operation_id:nextId});
+  assert.equal(get('approval').hidden,true);
+  assert.equal(get('state').textContent,'已要求停止');
+  assert.equal(calls.filter(call=>call.route==='approve').length,1);
+  assert.equal(calls.filter(call=>call.route==='prepare').length,1);
+  assert.equal(calls.filter(call=>call.route==='stop').length,3);
+  assert.equal(replies.length,0);
+  console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+
+
+def test_live_dashboard_can_stop_while_another_response_is_pending():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the browser-script regression")
+    page = render_live_manual_dashboard_v1().body.decode()
+    script = re.search(r"<script[^>]*>(.*?)</script>", page, re.DOTALL)[1]
+    result = subprocess.run(
+        [node, "-e", _STOP_DASHBOARD_PROBE],
+        input=json.dumps(script),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0 and result.stdout.strip() == "PASS", result.stderr
 
 
 def _data():
