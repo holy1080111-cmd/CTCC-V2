@@ -87,6 +87,23 @@ _OWNER_READER_PAIR58_V4_MEASUREMENT = (
     "72084eb564abe348e790cb1f854e19ee7bb028fa2b8ace958b6061bcdb19076a",
 )
 _V4_SOURCE_MANIFEST = "5582fab4b70330fd1702139b56082e369ae35147d764cec285a85fb87c8cd2b0"
+
+_REVIEWED_OWNER_READER_PAIR58_V5 = (
+    "e27ea4f7ff2577b81d3f6d920436f8054266629846549e074fed9ef1668d9a04",
+    "a89bba7cc6f0917b65f30435f0711d374a8f4ac5be3f73ac97bcc86cdd6cad23",
+)
+# 0a784db6 measured both physical catalogs across eight isolated TLS sessions.
+# Exact broker receipt SHA256: 9aaf48972672a9aa0ced9e99d72bd338d4c8ec7265cf5bf423118329c52c9362.
+_OWNER_READER_PAIR58_V5_MEASUREMENT = (
+    "scripts/db0056_owner_reference_43465801180/source58-reader-successor-0a784db6.json",
+    "40556c517fc0c3b718e9e291e96a31c42b9e0fc0d8663b72379d825d5c3145cd",
+)
+_V5_SOURCE_MANIFEST = "aa41564d9871ee7b3c1a40432e8b9f8ad07f3c25f2b9571c9da1b88f37411b47"
+_SUCCESSOR_MEASUREMENT_MANIFESTS = {
+    _OWNER_READER_PAIR58_V3_MEASUREMENT: _V3_SOURCE_MANIFEST,
+    _OWNER_READER_PAIR58_V4_MEASUREMENT: _V4_SOURCE_MANIFEST,
+    _OWNER_READER_PAIR58_V5_MEASUREMENT: _V5_SOURCE_MANIFEST,
+}
 _V3_CHANGED_OBSERVERS = frozenset(
     {
         "app/core/native_role_preflight_0056_full_diagnostic_v1.py",
@@ -118,8 +135,10 @@ def _owner_reader_measurement58(reader_hashes):
         return _OWNER_READER_PAIR58_V2_MEASUREMENT
     if reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V3:
         return _OWNER_READER_PAIR58_V3_MEASUREMENT
-    _need(reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V4)
-    return _OWNER_READER_PAIR58_V4_MEASUREMENT
+    if reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V4:
+        return _OWNER_READER_PAIR58_V4_MEASUREMENT
+    _need(reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V5)
+    return _OWNER_READER_PAIR58_V5_MEASUREMENT
 
 
 def _read_owner_reader_measurement58(source, measurement):
@@ -131,11 +150,8 @@ def _read_owner_reader_measurement58(source, measurement):
 
 def _successor_observer_pins(source, reader_hashes):
     measurement = _owner_reader_measurement58(reader_hashes)
-    if measurement == _OWNER_READER_PAIR58_V3_MEASUREMENT:
-        expected_manifest = _V3_SOURCE_MANIFEST
-    else:
-        _need(measurement == _OWNER_READER_PAIR58_V4_MEASUREMENT)
-        expected_manifest = _V4_SOURCE_MANIFEST
+    expected_manifest = _SUCCESSOR_MEASUREMENT_MANIFESTS.get(measurement)
+    _need(expected_manifest is not None)
     raw = _read_owner_reader_measurement58(source, measurement)
     value = read_evidence_json(raw)
     _need(
@@ -180,11 +196,7 @@ def _verified_historical_owner_source58(source):
     measurement = _owner_reader_measurement58(measured_readers)
     pins = (
         _successor_observer_pins(source, measured_readers)
-        if measurement
-        in (
-            _OWNER_READER_PAIR58_V3_MEASUREMENT,
-            _OWNER_READER_PAIR58_V4_MEASUREMENT,
-        )
+        if measurement in _SUCCESSOR_MEASUREMENT_MANIFESTS
         else _REVIEWED_SOURCE58_FILES
     )
     _need(
