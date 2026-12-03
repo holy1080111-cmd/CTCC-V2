@@ -58,6 +58,7 @@ _SCRIPT = r"""
   let safetyBusy = false;
   let uncertain = false;
   let protectedReservation = null;
+  let journalReservation = null;
   let journalRevision = 0;
   let statusRevision = 0;
   let journalPending = null;
@@ -157,6 +158,7 @@ _SCRIPT = r"""
       option.textContent = row.instrument_id + '｜' + (row.direction === 'long' ? '多' : '空') + '｜' + states[row.local_state] + '｜' + row.reservation_id.slice(0,12);
       options.push(option);
     }
+    clearJournalReservation();
     el('journalSelection').replaceChildren(...options);
     el('configurationJournal').hidden = !configuration;
     el('configurationJournalState').textContent = configuration ? configuration.instrument_id + '｜' + phases[configuration.phase] : '';
@@ -165,16 +167,20 @@ _SCRIPT = r"""
     el('journalMessage').textContent = '本機待對帳 ' + journalPending + ' 筆。' + (value.unresolved_other ? '另含其他本機待處理紀錄，可能是舊流程或槓桿設定。請保留停止。' : '') + (value.truncated ? '目前顯示最新 ' + value.limit + ' 筆，待處理紀錄優先。' : '') + ' 保護與交易所持倉須另按對帳確認。';
     update();
   }
+  function clearJournalReservation() {
+    const reservation = el('reservation');
+    if (reservation.value === journalReservation) reservation.value = '';
+    journalReservation = null;
+  }
   function clearJournal(message) {
     journalRevision++;
     el('journalMessage').textContent = message;
     el('configurationJournal').hidden = true;
     el('configurationJournalState').textContent = '';
     el('configurationJournalId').textContent = '';
-    const selection = el('journalSelection');
-    if (selection.value && selection.value === el('reservation').value) el('reservation').value = '';
+    clearJournalReservation();
     const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = '請先查找本機交易紀錄';
-    selection.replaceChildren(placeholder);
+    el('journalSelection').replaceChildren(placeholder);
   }
   function baseOrder() {
     const instrument_id = el('instrument').value;
@@ -218,7 +224,10 @@ _SCRIPT = r"""
     }
     if (action === 'entry-hold') {
       if (invocation && value.action === 'entry_hold' && value.status === 'protected_hold' && value.classification === 'original_position_protected_hold_retained' && digest(value.reservation_id) && digest(value.hold_outcome_id) && digest(value.cleanup_outcome_id) && value.risk_hold_retained === true && value.entry_authority_revoked === true && value.execution_complete === false && value.execution_authority === false && value.order_retry_authority === false) {
-        protectedReservation = value.reservation_id; el('reservation').value = value.reservation_id; return;
+        protectedReservation = value.reservation_id;
+        journalReservation = null;
+        el('reservation').value = value.reservation_id;
+        return;
       }
       if (invocation && value.action === 'arm_execute' && value.status === 'zero_fill_flat_settled' && value.classification === 'terminal_zero_fill_flat_settled' && digest(value.closure_outcome_id) && digest(value.cleanup_outcome_id) && value.execution_complete === true && value.risk_hold_retained === false) return;
       latch(); throw Error('持倉或保護結果尚未確認。新增曝險已鎖定，請使用對帳編號核對；請勿重送。');
@@ -334,7 +343,11 @@ _SCRIPT = r"""
   }
   el('token').addEventListener('input',credentialsChanged);
   el('forget').addEventListener('click',() => { el('token').value = ''; credentialsChanged(); });
-  el('reservation').addEventListener('input',update);
+  el('reservation').addEventListener('input',() => {
+    journalReservation = null;
+    el('journalSelection').value = '';
+    update();
+  });
   el('refresh').addEventListener('click',async () => {
     const revision = statusRevision;
     try {
@@ -347,7 +360,9 @@ _SCRIPT = r"""
   });
   el('loadJournal').addEventListener('click',async () => {
     if (busy) return;
-    const revision = ++journalRevision;
+    clearJournal('正在重新讀取本機紀錄。');
+    const revision = journalRevision;
+    update();
     try {
       const value = await request('/api/demo-automation/native/journal?limit=100&version=2');
       if (revision === journalRevision) renderJournal(value);
@@ -358,7 +373,11 @@ _SCRIPT = r"""
   });
   el('journalSelection').addEventListener('change',() => {
     const value = el('journalSelection').value;
-    if (/^[a-f0-9]{64}$/.test(value)) el('reservation').value = value;
+    clearJournalReservation();
+    if (/^[a-f0-9]{64}$/.test(value)) {
+      journalReservation = value;
+      el('reservation').value = value;
+    }
     update();
   });
   el('history').addEventListener('click',async () => {

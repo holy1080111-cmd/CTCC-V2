@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
@@ -940,27 +941,34 @@ def test_native_windows_late_write_failure_preserves_durable_name_and_bytes(
 
 @pytest.mark.skipif(os.name != "nt", reason="Real Windows extended-length publication")
 def test_native_windows_long_path_publish_readback_no_clobber_and_pins(tmp_path):
-    root = tmp_path / ("a" * 90) / ("b" * 90) / ("c" * 90)
-    root.relative_to(tmp_path)
+    fixture = tmp_path.resolve(strict=True) / ("a" * 90)
+    root = fixture / ("b" * 90) / ("c" * 90)
     assert len(str(root)) > 260
     native = storage_module._windows_native_path(root)
-    os.makedirs(native)
-    files = bundle()
-    receipt = publish(root, files)
-    assert receipt.status == "written"
-    assert receipt.report_directory == str(root / REPORT)
-    assert publish(root, files).status == "already_present"
-    changed = bundle(image_overrides={"4h.png": png_bytes(color=(3, 2, 1))})
-    with pytest.raises(EvidencePublicationError, match="conflicts"):
-        publish(root, changed)
-    with storage_module._windows_root(root) as directory:
-        with pytest.raises(PermissionError), storage_module._windows_root(root):
-            pytest.fail("extended path bypassed the publisher lease")
-        with directory.child(REPORT) as report:
-            assert set(report.names()) == set(NAMES)
-            for name, payload in files.items():
-                assert report.read(name, BYTE_LIMIT) == payload
-    assert {p.name for p in Path(native).iterdir()} == {REPORT}
+    native_fixture = storage_module._windows_native_path(fixture)
+    try:
+        os.makedirs(native)
+        files = bundle()
+        receipt = publish(root, files)
+        assert receipt.status == "written"
+        assert receipt.report_directory == str(root / REPORT)
+        assert publish(root, files).status == "already_present"
+        changed = bundle(image_overrides={"4h.png": png_bytes(color=(3, 2, 1))})
+        with pytest.raises(EvidencePublicationError, match="conflicts"):
+            publish(root, changed)
+        with storage_module._windows_root(root) as directory:
+            with pytest.raises(PermissionError), storage_module._windows_root(root):
+                pytest.fail("extended path bypassed the publisher lease")
+            with directory.child(REPORT) as report:
+                assert set(report.names()) == set(NAMES)
+                for name, payload in files.items():
+                    assert report.read(name, BYTE_LIMIT) == payload
+        assert {p.name for p in Path(native).iterdir()} == {REPORT}
+    finally:
+        # Remove only this synthetic tree while keeping the same extended path form.
+        if os.path.isdir(native_fixture):
+            shutil.rmtree(native_fixture)
+    assert not fixture.exists()
 
 
 @pytest.mark.parametrize(

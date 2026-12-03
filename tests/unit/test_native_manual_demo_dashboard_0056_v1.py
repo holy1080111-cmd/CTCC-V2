@@ -357,7 +357,7 @@ const controls = new Map();
 const control = () => ({
   value: '', disabled: false, hidden: true, events: {},
   addEventListener(name, listener) { this.events[name] = listener; },
-  replaceChildren(...children) { this.children = children; }
+  replaceChildren(...children) { this.children = children; this.value = children[0]?.value ?? ''; }
 });
 function get(id) {
   if (!controls.has(id)) controls.set(id, control());
@@ -391,6 +391,13 @@ function defer() {
   let resolve;
   const promise = new Promise(accept => { resolve = accept; });
   return {promise, resolve};
+}
+function chooseReservation(id) {
+  const select = get('journalSelection');
+  assert.equal(select.disabled, false);
+  assert.ok(select.children.some(option => option.value === id));
+  select.value = id;
+  select.events.change();
 }
 const status = {recovered: true, armed: false, emergency_stop: false, locked: false};
 const journal = {
@@ -447,6 +454,54 @@ function assertBlocked() {
   await click('refresh', statusRoute, status);
   assertBlocked();
   await click('loadJournal', journalRoute, journal);
+
+  chooseReservation(historical.reservation_id);
+  assert.equal(get('reservation').value, historical.reservation_id);
+  assert.equal(get('reconcile').disabled, false);
+  chooseReservation('');
+  assert.equal(get('reservation').value, '');
+  assert.equal(get('reconcile').disabled, true);
+
+  chooseReservation(historical.reservation_id);
+  const superseded = defer();
+  const olderJournal = click('loadJournal', journalRoute, superseded.promise);
+  assert.equal(get('journalSelection').value, '');
+  assert.equal(get('reservation').value, '');
+  assert.equal(get('reconcile').disabled, true);
+  await click('loadJournal', journalRoute, journal);
+  chooseReservation(historical.reservation_id);
+  superseded.resolve({...journal, entries: [], total_native: 0});
+  await olderJournal;
+  assert.equal(get('journalSelection').value, historical.reservation_id);
+  assert.equal(get('reservation').value, historical.reservation_id);
+
+  const oldCredentials = defer();
+  const oldCredentialsRead = click('loadJournal', journalRoute, oldCredentials.promise);
+  get('token').value = 't'.repeat(31) + '3';
+  get('token').events.input();
+  oldCredentials.resolve(journal);
+  await oldCredentialsRead;
+  assert.deepEqual(get('journalSelection').children.map(option => option.value), ['']);
+  assert.equal(get('reservation').value, '');
+  assert.equal(get('reconcile').disabled, true);
+  await click('refresh', statusRoute, status);
+  await click('loadJournal', journalRoute, journal);
+
+  chooseReservation(historical.reservation_id);
+  get('reservation').value = historical.reservation_id;
+  get('reservation').events.input();
+  assert.equal(get('journalSelection').value, '');
+  await click('loadJournal', journalRoute, {...journal, entries: [], total_native: 0});
+  assert.equal(get('reservation').value, historical.reservation_id);
+  assert.equal(get('reconcile').disabled, false);
+  get('token').value = 't'.repeat(31) + '4';
+  get('token').events.input();
+  assert.equal(get('reservation').value, historical.reservation_id);
+  get('reservation').value = '';
+  get('reservation').events.input();
+  await click('refresh', statusRoute, status);
+  await click('loadJournal', journalRoute, journal);
+
   get('instrument').value = config.symbols[0];
   get('strategy').value = config.strategies[0];
   get('contracts').value = '1';
@@ -461,9 +516,10 @@ function assertBlocked() {
   await entry;
   assert.equal(get('reservation').value, held.reservation_id);
   assertBlocked();
+  await click('loadJournal', journalRoute, journal);
+  assert.equal(get('reservation').value, held.reservation_id);
 
-  get('journalSelection').value = historical.reservation_id;
-  get('journalSelection').events.change();
+  chooseReservation(historical.reservation_id);
   await click('reconcile', reconcileRoute, historical);
   assert.deepEqual(calls.at(-1).body, {reservation_id: historical.reservation_id});
   await click('refresh', statusRoute, status);

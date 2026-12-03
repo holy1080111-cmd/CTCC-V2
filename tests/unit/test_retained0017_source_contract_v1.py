@@ -34,6 +34,7 @@ def test_current_contract_matches_independently_recorded_legacy_graph_and_shape(
 
 def test_comparator_host_replay_is_genuinely_stdlib_only_without_site_packages():
     code = """import json,sys
+assert sys.dont_write_bytecode
 sys.path.insert(0,sys.argv[1])
 from scripts.retained0017_catalog_baseline_v1 import source17_contract_v1
 value=source17_contract_v1()
@@ -41,7 +42,7 @@ assert not any(name.split('.')[0] in {'alembic','sqlalchemy','pydantic','app'} f
 print(json.dumps({'prefix':value['source17_prefix_sha256'],'tables':len(value['columns'])}))
 """
     completed = subprocess.run(
-        [sys.executable, "-I", "-S", "-c", code, str(ROOT)],
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(ROOT)],
         capture_output=True,
         check=False,
         timeout=15,
