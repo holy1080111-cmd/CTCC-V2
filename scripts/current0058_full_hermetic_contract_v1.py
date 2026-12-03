@@ -376,6 +376,10 @@ RETROSPECTIVE_REPORT0060_CASE = (
     "tests.integration.test_native_retrospective_reporting_0060_pg",
     "test_actual0060_replays_spools_and_projects_one_retrospective_report",
 )
+RETROSPECTIVE_DELIVERY0063_CASE = (
+    "tests.integration.test_native_retrospective63_notion_delivery_pg",
+    "test_retained_v60_report_delivers_only_from_stopped_actual_db0063",
+)
 SUCCESSOR_CASES = (
     *(
         case
@@ -394,6 +398,7 @@ SUCCESSOR_CASES = (
     *STOPPED_SETUP_CASES,
     *LIVE_CONTROLLED_CLOSE_CASES,
     RETROSPECTIVE_REPORT0060_CASE,
+    RETROSPECTIVE_DELIVERY0063_CASE,
     (
         "tests.integration.test_native_protective_hold_schema_v58_pg",
         "test_actual0058_original_oco_predicate_compiles_and_missing_targets_never_resolve",
@@ -427,6 +432,7 @@ REQUIRED_CASES = (
     *storage_diagnostic.CASES,
     *PAPER58_CASES,
     RETROSPECTIVE_REPORT0060_CASE,
+    RETROSPECTIVE_DELIVERY0063_CASE,
     (
         "tests.integration.test_paper58_owned_runtime_v1_pg",
         "test_actual58_owned_paper_http_recovers_real_restricted_state_after_commit_ack_fault",

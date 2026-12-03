@@ -102,6 +102,7 @@ POSTGRES_INTEGRATION = (
     "test_native_live_controlled_close_v1_pg.py",
     "test_native_original_oco_reporting_0058_pg.py",
     "test_native_retrospective_reporting_0060_pg.py",
+    "test_native_retrospective63_notion_delivery_pg.py",
     "test_native_stopped_setup_0058_pg.py",
     "test_native_live_physical_v1_pg.py",
     "test_native_demo_profile_0058_pg.py",

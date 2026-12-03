@@ -213,6 +213,20 @@ Do not delete or edit individual cooldown records to remove a pause. Any uncerta
 report must separately use the existing explicit outbox reconciliation with
 verified remote page state; resetting cooldown history does not make it retryable.
 
+### Retained reports after a DB0063 maintenance upgrade
+
+The standalone DB0063 reporter reads an existing v60 report, its committed
+projection receipt and the matching local outbox files. It verifies the
+current DB0063 role and catalog, including both durable Stop latches and the
+legacy exposure check, in each of two independent database readbacks. The
+reads must agree before issuing one-use delivery permission. The reporter
+keeps the existing report and journal bytes and can run without Demo or Live
+credentials.
+
+The DB0063 mode supports retained reports only. Report generation remains
+with the reviewed DB0060 flow. A DB0063 release requires the isolated
+upgrade-and-readback integration case before worker activation.
+
 ## Acceptance boundary
 
 The targeted tests use native durable files and synthetic HTTP: successful page

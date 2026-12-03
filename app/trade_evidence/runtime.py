@@ -386,3 +386,37 @@ class Retrospective60NotionOutboxRuntime(NotionOutboxRuntime):
             report_id=report_id,
             expected_envelope_sha256=expected_envelope_sha256,
         )
+
+
+class Retrospective63NotionOutboxRuntime(NotionOutboxRuntime):
+    """Stopped DB0063 delivery of retained v60 reports; no trading source."""
+
+    def _require_report_only(self):
+        from app.trade_evidence import native_current58_reporting_v1 as reporting
+
+        reporting.require_retrospective63_reporting_settings_v1(
+            self.settings, delivery=True
+        )
+
+    def _configuration_presence(self):
+        self._require_report_only()
+        super()._configuration_presence()
+
+    def _configuration(self):
+        self._require_report_only()
+        return super()._configuration()
+
+    async def _acquire_source(
+        self,
+        native_source,
+        *,
+        root: Path,
+        report_id: str,
+        expected_envelope_sha256: str,
+    ):
+        self._require_report_only()
+        return await native_source.acquire_retrospective63_notion_delivery_source_v1(
+            root=root,
+            report_id=report_id,
+            expected_envelope_sha256=expected_envelope_sha256,
+        )

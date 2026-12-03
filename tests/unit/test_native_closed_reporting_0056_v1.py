@@ -26,6 +26,31 @@ ENVELOPE = "d" * 64
 DEFINITIONS = "e" * 64
 
 
+def test_db0063_historical_role_requires_explicit_report_only_choice():
+    roles = subject.NativeRoleIdentity0056V2(
+        91,
+        92,
+        ("writer", "custody", "frame"),
+        (1, 2, 3),
+        "8" * 64,
+        "7" * 64,
+        "6" * 64,
+        DEFINITIONS,
+        "5" * 64,
+        schema=profiles.schema(
+            profiles.DB0063, "ctcc.native_only.restricted_role_identity0056.v2"
+        ),
+    )
+    with pytest.raises(subject.NativeTerminalReport0056Error):
+        subject._profile_from_expected_identity(roles)
+    assert (
+        subject._profile_from_expected_identity(roles, permit_stopped_report63=True)
+        is profiles.DB0063
+    )
+    with pytest.raises(subject.NativeTerminalReport0056Error):
+        subject._profile_from_expected_identity(roles, permit_stopped_report63=1)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", [profiles.DB0056, profiles.DB0057])
 @pytest.mark.parametrize(

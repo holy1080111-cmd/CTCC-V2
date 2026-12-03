@@ -317,7 +317,7 @@ def _configured_projection_queue(settings):
     return root, queue(settings.submission_outbox_queue_namespace)
 
 
-def _profile_from_expected_identity(expected):
+def _profile_from_expected_identity(expected, *, permit_stopped_report63=False):
     _need(type(expected) is NativeRoleIdentity0056V2)
     _need(
         type(expected.schema) is str
@@ -346,6 +346,11 @@ def _profile_from_expected_identity(expected):
         if expected.schema == "ctcc.native_only.restricted_role_identity0058.v2"
         else profiles.from_head("0060")
         if expected.schema == "ctcc.native_only.restricted_role_identity0060.v2"
+        else profiles.DB0063
+        if (
+            permit_stopped_report63 is True
+            and expected.schema == "ctcc.native_only.restricted_role_identity0063.v2"
+        )
         else None
     )
     _need(
@@ -386,9 +391,11 @@ async def _profile_from_selected_head(selected):
     return profiles.from_head(rows[0][0])
 
 
-async def _require_matching_roles(selected, expected):
+async def _require_matching_roles(selected, expected, *, permit_stopped_report63=False):
     try:
-        profile = _profile_from_expected_identity(expected)
+        profile = _profile_from_expected_identity(
+            expected, permit_stopped_report63=permit_stopped_report63
+        )
         actual = await witness56.observe_restricted_native_roles_0056_witness_v1(
             selected, source=_SOURCE, **profiles.arguments(profile)
         )
