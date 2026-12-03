@@ -340,6 +340,9 @@ def main(arguments=None):
 
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])
         document = configure_process(profile, expected_mode=args.expected_mode)
+        from app.config.windows_tool_profile_0058_v1 import REPORT63_MODE
+
+        package.need(document["mode"] != REPORT63_MODE)
         package.need(intent_id is None or document["mode"] == "demo-recovery")
         if startup is not None:
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])

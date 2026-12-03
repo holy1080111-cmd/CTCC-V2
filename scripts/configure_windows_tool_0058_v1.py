@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
+from app.config.windows_tool_profile_0058_v1 import REPORT63_MODE
 from scripts import local_analysis_private_dir as acl
 from scripts import windows_tool_0058_v1 as package
 
@@ -81,15 +82,7 @@ def _new_notion_outbox(root):
     return root / "notion-outbox"
 
 
-def _link_existing_notion(values, root):
-    """Optional existing private locators for one NEW profile; no remote IO."""
-    values.update(notion_outbox_enabled=False, submission_outbox_enabled=False)
-    selected = input(
-        "報告同步：1 略過，2 連結這台電腦已核對的 Notion 設定（預設 1）："
-    ).strip()
-    package.need(selected in ("", "1", "2"))
-    if selected != "2":
-        return
+def _existing_notion_locators():
     destination_file = _path("既有 Notion 目的地設定檔路徑")
     expected = input("這份目的地設定檔已核對的 SHA256：").strip().lower()
     package.need(re.fullmatch(r"[a-f0-9]{64}", expected) is not None)
@@ -108,15 +101,58 @@ def _link_existing_notion(values, root):
     # binding afresh when it is explicitly activated.
     binding.load_destination(destination_file, expected)
     binding.load_private_token(token_file)
+    return {
+        "notion_outbox_destination_file": str(destination_file),
+        "notion_outbox_destination_sha256": expected,
+        "notion_outbox_token_file": str(token_file),
+    }
+
+
+def _link_existing_notion(values, root):
+    """Optional existing private locators for one NEW profile; no remote IO."""
+    values.update(notion_outbox_enabled=False, submission_outbox_enabled=False)
+    selected = input(
+        "報告同步：1 略過，2 連結這台電腦已核對的 Notion 設定（預設 1）："
+    ).strip()
+    package.need(selected in ("", "1", "2"))
+    if selected != "2":
+        return
+    locators = _existing_notion_locators()
     outbox = _new_notion_outbox(root)
     values.update(
-        notion_outbox_destination_file=str(destination_file),
-        notion_outbox_destination_sha256=expected,
-        notion_outbox_token_file=str(token_file),
+        **locators,
         notion_outbox_root=str(outbox),
         submission_outbox_root=str(outbox),
     )
     print("既有設定已連結；同步程式與報告佇列仍關閉，沒有送出任何內容。")
+
+
+def _stopped_report_settings():
+    from app.trade_evidence.native_private_root_v2 import (
+        require_private_evidence_base_v2,
+    )
+
+    values = {
+        name: _secret(label)
+        for name, label in (
+            ("database_url", "DB0063 限權 writer 角色連線"),
+            ("okx_demo_native_custody_database_url", "DB0063 限權 custody 角色連線"),
+            (
+                "okx_demo_native_frame_reader_database_url",
+                "DB0063 限權 frame-reader 角色連線",
+            ),
+        )
+    }
+    ca_file = _path("已核對的 PostgreSQL CA 檔案")
+    ca_sha256 = input("已獨立核對的 CA SHA256：").strip().lower()
+    values.update(
+        ctcc_native_pg_tls_ca_file=str(ca_file),
+        ctcc_native_pg_tls_ca_sha256=ca_sha256,
+        submission_outbox_root=str(_path("既有報告佇列目錄")),
+    )
+    require_private_evidence_base_v2(values["submission_outbox_root"])
+    values.update(_existing_notion_locators())
+    return values
 
 
 def _configure_paper(package_root, identity, port):
@@ -189,7 +225,7 @@ def configure(package_root, identity, mode, port):
     package.need(package_root / "source" == package._SOURCE)
     package.verify_dependencies(package_root)
     package.need(
-        mode in ("analysis", "demo", "demo-recovery", "live", "paper")
+        mode in ("analysis", "demo", "demo-recovery", "live", "paper", REPORT63_MODE)
         and type(port) is int
         and 1024 <= port <= 65535
     )
@@ -203,9 +239,12 @@ def configure(package_root, identity, mode, port):
         mkdir_private_evidence_child_v2,
     )
 
-    root = create_private_root()
-    token = secrets.token_urlsafe(48)
-    values = {"api_token": token}
+    if mode == REPORT63_MODE:
+        values = _stopped_report_settings()
+        root = None
+    else:
+        root = create_private_root()
+        values = {"api_token": secrets.token_urlsafe(48)}
     runtime = None
     if mode in ("demo", "demo-recovery"):
         for name, label in (
@@ -271,22 +310,26 @@ def configure(package_root, identity, mode, port):
     }
     # Validation only. This does not import a runtime, create a database engine,
     # open an account, initialize counters, recover, clear a stop or grant Arm.
-    Settings(_env_file=None, **_values(Settings, document))
+    settings = Settings(_env_file=None, **_values(Settings, document))
+    if mode == REPORT63_MODE:
+        from app.config.windows_tool_profile_0058_v1 import verify_report63_paths
+
+        verify_report63_paths(settings)
+        root = create_private_root()
     profile = root / "tool-profile.json"
     package._new(profile, package.canonical(document))
-    package._new(root / "api_token", token.encode())
-    print(
-        package.canonical(
-            {
-                "status": "PRIVATE_CONFIGURATION_CREATED",
-                "profile_file": str(profile),
-                "token_file": str(root / "api_token"),
-                "token_printed": False,
-                "execution_authority": False,
-                "database_observed": False,
-            }
-        ).decode()
-    )
+    result = {
+        "status": "PRIVATE_CONFIGURATION_CREATED",
+        "profile_file": str(profile),
+        "token_printed": False,
+        "execution_authority": False,
+        "database_observed": False,
+    }
+    if "api_token" in values:
+        token_path = root / "api_token"
+        package._new(token_path, values["api_token"].encode())
+        result["token_file"] = str(token_path)
+    print(package.canonical(result).decode())
     return profile
 
 
@@ -297,7 +340,7 @@ def main(arguments=None):
     parser.add_argument(
         "--mode",
         required=True,
-        choices=("analysis", "demo", "demo-recovery", "live", "paper"),
+        choices=("analysis", "demo", "demo-recovery", "live", "paper", REPORT63_MODE),
     )
     parser.add_argument("--port", required=True, type=int)
     args = parser.parse_args(arguments)

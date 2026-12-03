@@ -18,6 +18,7 @@ from app.config import settings as configuration
 from app.config import windows_tool_profile_0058_v1 as profile
 from scripts import launch_windows_tool_0058_v1 as launcher
 from scripts import manifest
+from scripts import run_native_retrospective_notion_outbox_0063_v1 as report_tool
 from scripts import windows_tool_0058_v1 as tool
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -631,6 +632,149 @@ def test_runtime_operation_lock_excludes_second_process_and_recovers_after_exit(
         pytest.fail("parallel runtime lock admitted")
     with launcher.runtime_lock(tmp_path):
         assert (tmp_path / "runtime-operation.lock").is_file()
+
+
+def test_report63_profile_pins_queue_and_ignores_inherited_venue_settings(
+    monkeypatch, tmp_path
+):
+    data = document(profile.REPORT63_MODE)
+    data["settings"] = dict.fromkeys(profile._REPORT63, "synthetic")
+    data["settings"]["ctcc_native_pg_tls_ca_sha256"] = "a" * 64
+    data["settings"]["submission_outbox_root"] = str(tmp_path / "existing-report-queue")
+    monkeypatch.setattr(profile, "read_profile", Mock(return_value=data))
+    monkeypatch.setenv("OKX_DEMO_API_KEY", "synthetic-must-not-be-used")
+    monkeypatch.setenv("OKX_DEMO_ALLOW_ORDER_WRITES", "true")
+    monkeypatch.setenv("OKX_LIVE_ALLOW_ORDER_WRITES", "true")
+    monkeypatch.setenv("NOTION_OUTBOX_ROOT", str(tmp_path / "other-queue"))
+    path = str(tmp_path / "profile.json")
+    with pytest.raises(tool.WindowsToolRefused):
+        profile.load_settings(configuration.Settings, path)
+    # The isolated CLI enters with an empty process settings cache.
+    monkeypatch.setattr(configuration, "get_settings", Mock())
+    configuration.get_settings.cache_info.return_value = SimpleNamespace(currsize=0)
+    with profile.report63_profile_scope():
+        settings = profile.load_settings(configuration.Settings, path)
+    with pytest.raises(tool.WindowsToolRefused):
+        profile.load_settings(configuration.Settings, path)
+    assert settings.trading_mode == "analysis_only"
+    assert settings.notion_outbox_enabled and settings.submission_outbox_enabled
+    assert (
+        settings.notion_outbox_root
+        == settings.submission_outbox_root
+        == str(tmp_path / "existing-report-queue")
+    )
+    assert not settings.okx_demo_api_key.get_secret_value()
+    assert (
+        not settings.okx_demo_allow_order_writes
+        and not settings.okx_live_allow_order_writes
+    )
+    assert not settings.api_token.get_secret_value()
+
+
+@pytest.mark.parametrize(
+    "fault", (None, "embedded_credential", "missing_input", "flag")
+)
+def test_report63_profile_accepts_only_required_report_inputs(
+    monkeypatch, tmp_path, fault
+):
+    root = tmp_path / "package"
+    monkeypatch.setattr(
+        profile,
+        "__file__",
+        str(root / "source/app/config/windows_tool_profile_0058_v1.py"),
+    )
+    data = {
+        "schema": profile.SCHEMA,
+        "package_identity_sha256": "a" * 64,
+        **document(profile.REPORT63_MODE, package_root=str(root)),
+    }
+    data["settings"] = dict.fromkeys(profile._REPORT63, "synthetic")
+    if fault == "embedded_credential":
+        data["settings"]["okx_demo_api_key"] = "synthetic"
+    elif fault == "missing_input":
+        del data["settings"]["notion_outbox_token_file"]
+    elif fault == "flag":
+        data["settings"]["notion_outbox_enabled"] = True
+    monkeypatch.setattr(profile, "_private", Mock(return_value=tool.canonical(data)))
+    monkeypatch.setattr(tool, "verify", Mock())
+    if fault:
+        with pytest.raises(tool.WindowsToolRefused):
+            profile.read_profile(tmp_path / "profile.json")
+    else:
+        assert profile.read_profile(tmp_path / "profile.json") == data
+
+
+def test_report63_installed_check_reads_roles_without_starting_worker(
+    monkeypatch, tmp_path, capsys
+):
+    from app.trade_evidence import native_current58_reporting_v1 as reporting
+    from app.trade_evidence import runtime
+
+    path = tmp_path / "profile.json"
+    doc = document(profile.REPORT63_MODE, package_root=str(tmp_path))
+    configure = Mock(return_value=doc)
+    settings = object()
+    monkeypatch.setattr(launcher, "configure_process", configure)
+    monkeypatch.setattr(configuration, "get_settings", Mock(return_value=settings))
+    configuration.get_settings.cache_info.return_value = SimpleNamespace(currsize=0)
+    monkeypatch.setattr(
+        report_tool.sys, "executable", str(tmp_path / "runtime/Scripts/python.exe")
+    )
+    monkeypatch.setattr(report_tool.sys, "prefix", str(tmp_path / "runtime"))
+    monkeypatch.setattr(tool, "verify_dependencies", Mock())
+    monkeypatch.setattr(profile, "verify_report63_paths", Mock())
+    monkeypatch.setattr(
+        reporting, "require_retrospective63_reporting_settings_v1", Mock()
+    )
+    monkeypatch.setattr(reporting, "_source_manifest", Mock())
+    cap = object()
+    opened = AsyncMock(return_value=cap)
+    closed = AsyncMock()
+    monkeypatch.setattr(reporting, "acquire_retrospective63_reporting_v1", opened)
+    monkeypatch.setattr(reporting, "close_retrospective63_reporting_v1", closed)
+    worker = Mock(side_effect=AssertionError("check constructed a delivery worker"))
+    monkeypatch.setattr(runtime, "Retrospective63NotionOutboxRuntime", worker)
+    assert report_tool.main(["--profile", str(path), "--check"]) == 0
+    configure.assert_called_once_with(path, expected_mode=profile.REPORT63_MODE)
+    opened.assert_awaited_once_with()
+    closed.assert_awaited_once_with(cap)
+    worker.assert_not_called()
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "REPORTING_DB0063_ROLES_VERIFIED",
+        "execution_authority": False,
+    }
+    assert launcher.main(["--profile", str(path), "--check"]) == 1
+
+
+def test_report63_preflight_rejects_token_from_retained_queue(monkeypatch, tmp_path):
+    from app.database import native_pg_tls_v1 as tls
+    from app.trade_evidence import native_private_root_v2 as private
+    from app.trade_evidence import notion_binding
+
+    queue = tmp_path / "queue"
+    settings = configuration.Settings(
+        _env_file=None,
+        database_url="postgresql+asyncpg://writer@localhost:5432/ctcc",
+        okx_demo_native_custody_database_url="postgresql+asyncpg://custody@localhost:5432/ctcc",
+        okx_demo_native_frame_reader_database_url="postgresql+asyncpg://reader@localhost:5432/ctcc",
+        submission_outbox_root=str(queue),
+        notion_outbox_root=str(queue),
+        notion_outbox_destination_file=str(tmp_path / "destination.json"),
+        notion_outbox_token_file=str(queue / "token"),
+    )
+    monkeypatch.setattr(
+        tls, "configured_native_pg_tls_context_v1", Mock(return_value=object())
+    )
+    monkeypatch.setattr(
+        private, "require_private_evidence_base_v2", Mock(return_value=queue)
+    )
+    token_reader = Mock(
+        side_effect=AssertionError("token must not be read from the queue")
+    )
+    monkeypatch.setattr(notion_binding, "load_private_token", token_reader)
+    with pytest.raises(tool.WindowsToolRefused):
+        profile.verify_report63_paths(settings)
+    token_reader.assert_not_called()
 
 
 @pytest.mark.parametrize(("resolve", "exit_code"), [(False, 0), (True, 3)])

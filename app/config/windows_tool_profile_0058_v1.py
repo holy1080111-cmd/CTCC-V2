@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from scripts import windows_tool_0058_v1 as package
@@ -11,7 +13,22 @@ ENVIRONMENT_NAME = "CTCC_WINDOWS_TOOL_CONFIG_FILE"
 LIVE_RUNTIME_CONFIG_ENVIRONMENT_NAME = "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_FILE"
 LIVE_RUNTIME_SHA256_ENVIRONMENT_NAME = "CTCC_NATIVE_LIVE_RUNTIME_CONFIG_SHA256"
 SCHEMA = "ctcc.windows_tool.physical0058.private_profile.v1"
+REPORT63_MODE = "report-0063"
+_REPORT63_SCOPE = ContextVar("ctcc_windows_report63_scope", default=False)
 _COMMON = frozenset({"api_token"})
+_REPORT63 = frozenset(
+    {
+        "database_url",
+        "ctcc_native_pg_tls_ca_file",
+        "ctcc_native_pg_tls_ca_sha256",
+        "okx_demo_native_custody_database_url",
+        "okx_demo_native_frame_reader_database_url",
+        "submission_outbox_root",
+        "notion_outbox_destination_file",
+        "notion_outbox_destination_sha256",
+        "notion_outbox_token_file",
+    }
+)
 _DEMO_RECOVERY = frozenset(
     {
         "database_url",
@@ -86,7 +103,8 @@ def read_profile(path):
             "live_runtime",
         }
         and document["schema"] == SCHEMA
-        and document["mode"] in ("analysis", "demo", "demo-recovery", "live")
+        and document["mode"]
+        in ("analysis", "demo", "demo-recovery", "live", REPORT63_MODE)
         and type(document["port"]) is int
         and 1024 <= document["port"] <= 65535
         and type(document["settings"]) is dict
@@ -96,23 +114,26 @@ def read_profile(path):
         root.is_absolute() and root / "source" == Path(__file__).resolve().parents[2]
     )
     package.verify(root, document["package_identity_sha256"])
-    allowed = (
-        _COMMON
-        | {
-            "analysis": frozenset(),
-            "demo": _DEMO,
-            "demo-recovery": _DEMO_RECOVERY,
-            "live": _LIVE,
-        }[document["mode"]]
-    )
-    package.need(
-        set(document["settings"]).issubset(allowed)
-        and "api_token" in document["settings"]
-    )
-    package.need(
-        type(document["settings"]["api_token"]) is str
-        and len(document["settings"]["api_token"]) >= 32
-    )
+    settings = document["settings"]
+    if document["mode"] == REPORT63_MODE:
+        package.need(set(settings) == _REPORT63)
+        package.need(
+            all(type(value) is str and bool(value) for value in settings.values())
+        )
+    else:
+        allowed = (
+            _COMMON
+            | {
+                "analysis": frozenset(),
+                "demo": _DEMO,
+                "demo-recovery": _DEMO_RECOVERY,
+                "live": _LIVE,
+            }[document["mode"]]
+        )
+        package.need(set(settings).issubset(allowed) and "api_token" in settings)
+        package.need(
+            type(settings["api_token"]) is str and len(settings["api_token"]) >= 32
+        )
     runtime = document["live_runtime"]
     package.need(runtime is None or document["mode"] == "live")
     if runtime is not None:
@@ -167,14 +188,74 @@ def _values(settings_type, document):
         )
     if document["mode"] == "live" and document["live_runtime"] is not None:
         values.update(trading_mode="live", okx_live_enabled=True)
+    if document["mode"] == REPORT63_MODE:
+        values.update(
+            submission_outbox_enabled=True,
+            notion_outbox_enabled=True,
+            notion_outbox_root=document["settings"]["submission_outbox_root"],
+        )
     values.update(document["settings"])
     package.need(set(values) == set(settings_type.model_fields))
     return values
 
 
+def verify_report63_paths(settings):
+    """Validate local custody and the declared TLS routes without network I/O."""
+    from app.database import native_pg_tls_v1 as tls
+    from app.demo_automation.native_server_selectors_v2 import _database_route
+    from app.trade_evidence import notion_binding, storage
+    from app.trade_evidence.native_private_root_v2 import (
+        require_private_evidence_base_v2,
+    )
+
+    urls = tuple(
+        tls.reviewed_native_pg_tls_route_v1(value)
+        for value in (
+            settings.database_url,
+            settings.okx_demo_native_custody_database_url.get_secret_value(),
+            settings.okx_demo_native_frame_reader_database_url.get_secret_value(),
+        )
+    )
+    package.need(
+        len({_database_route(url) for url in urls}) == 1
+        and len({url.username for url in urls}) == 3
+        and settings.submission_outbox_root == settings.notion_outbox_root
+        and tls.configured_native_pg_tls_context_v1(
+            ca_file=settings.ctcc_native_pg_tls_ca_file,
+            ca_sha256=settings.ctcc_native_pg_tls_ca_sha256,
+            database_url=settings.database_url,
+        )
+        is not None
+    )
+    queue = require_private_evidence_base_v2(settings.submission_outbox_root)
+    storage._root_path(queue)
+    destination = Path(settings.notion_outbox_destination_file)
+    token = Path(settings.notion_outbox_token_file)
+    package.need(destination != token and not token.is_relative_to(queue))
+    notion_binding.load_destination(
+        destination, settings.notion_outbox_destination_sha256
+    )
+    notion_binding.load_private_token(token)
+
+
+@contextmanager
+def report63_profile_scope():
+    """A standalone launcher scope. The general API cannot load this profile."""
+    from app.config.settings import get_settings
+
+    package.need(get_settings.cache_info().currsize == 0)
+    scope = _REPORT63_SCOPE.set(True)
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
+        _REPORT63_SCOPE.reset(scope)
+
+
 def load_settings(settings_type, filename):
     try:
         document = read_profile(Path(filename))
+        package.need((document["mode"] == REPORT63_MODE) is _REPORT63_SCOPE.get())
         result = settings_type(_env_file=None, **_values(settings_type, document))
         if document["mode"] in ("demo", "demo-recovery"):
             from app.core.native_manual_demo_lifespan_0056_v1 import (
