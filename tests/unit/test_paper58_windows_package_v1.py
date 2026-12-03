@@ -100,7 +100,13 @@ def configured(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.parametrize(
     ("stop", "expected_exit"),
-    (("normal", 0), ("confirmed_interrupt", 0), ("incomplete_interrupt", 1)),
+    (
+        ("normal", 0),
+        ("nominal_incomplete", 1),
+        ("nominal_forced", 1),
+        ("confirmed_interrupt", 0),
+        ("incomplete_interrupt", 1),
+    ),
 )
 def test_paper_check_and_launch_use_same_package_lock(
     configured, monkeypatch, capsys, stop, expected_exit
@@ -122,14 +128,16 @@ def test_paper_check_and_launch_use_same_package_lock(
     class Server:
         started = False
         should_exit = False
-        force_exit = False
+        force_exit = stop == "nominal_forced"
         servers = (SimpleNamespace(is_serving=lambda: False),)
         lifespan = SimpleNamespace(
             startup_failed=False,
             shutdown_failed=False,
             error_occurred=False,
             shutdown_event=SimpleNamespace(
-                is_set=lambda: stop == "confirmed_interrupt"
+                is_set=lambda: (
+                    stop not in {"nominal_incomplete", "incomplete_interrupt"}
+                )
             ),
         )
 
@@ -146,7 +154,7 @@ def test_paper_check_and_launch_use_same_package_lock(
             assert held == [release]
             arrivals.append("server")
             self.started = True
-            if stop != "normal":
+            if stop.endswith("_interrupt"):
                 self.should_exit = True
                 raise KeyboardInterrupt
 

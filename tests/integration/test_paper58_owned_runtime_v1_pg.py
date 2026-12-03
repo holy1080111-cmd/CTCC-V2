@@ -1,6 +1,7 @@
 """Actual fresh PG58 TLS role, restricted HTTP mutations, and restart recovery."""
 
 import os
+from contextlib import AsyncExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -115,12 +116,11 @@ async def test_actual58_owned_paper_http_recovers_real_restricted_state_after_co
     }
     app = build_owned_paper58_app_v1(**settings)
     transport = httpx.ASGITransport(app=app)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=transport, base_url=_BASE, trust_env=False
-        ) as client,
-    ):
+    async with AsyncExitStack() as first_run:
+        await first_run.enter_async_context(app.router.lifespan_context(app))
+        client = await first_run.enter_async_context(
+            httpx.AsyncClient(transport=transport, base_url=_BASE, trust_env=False)
+        )
         runtime = app.state.owned_paper58_runtime
         assert (
             runtime.recovery.consistent is True and runtime.recovery.last_error is None
@@ -203,7 +203,14 @@ async def test_actual58_owned_paper_http_recovers_real_restricted_state_after_co
             await client.post("/api/paper/orders", json=_order("blocked-after-unknown"))
         ).status_code == 503
 
+        with pytest.raises(
+            Paper58RuntimeRefused,
+            match="^paper58_runtime_shutdown_checkpoint_refused$",
+        ):
+            await first_run.aclose()
+
     assert runtime._connection.closed
+    assert app.state.owned_paper58_runtime is None
     restarted = build_owned_paper58_app_v1(**settings)
     async with (
         restarted.router.lifespan_context(restarted),

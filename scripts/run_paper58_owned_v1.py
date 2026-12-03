@@ -193,7 +193,11 @@ def main(argv=None):
     operation.add_argument("--serve", action="store_true")
     args = parser.parse_args(argv)
     try:
-        from scripts.launch_windows_tool_0058_v1 import _serve_foreground, runtime_lock
+        from scripts.launch_windows_tool_0058_v1 import (
+            _require_lifespan_shutdown,
+            _serve_foreground,
+            runtime_lock,
+        )
 
         root = Path(__file__).resolve().parents[2]
         _require_installed_runtime(root)
@@ -232,9 +236,8 @@ def main(argv=None):
                 )
             )
             _serve_foreground(server, require_lifespan=True)
-            package.need(
-                server.started is True and server.lifespan.shutdown_failed is False
-            )
+            package.need(server.started is True and server.force_exit is False)
+            _require_lifespan_shutdown(server)
     except (Exception, SystemExit):  # noqa: BLE001 - private file and credential error stays local
         print('{"status":"REFUSED","code":"paper58_launch_refused"}')
         return 1
