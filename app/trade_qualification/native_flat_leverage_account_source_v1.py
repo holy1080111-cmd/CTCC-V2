@@ -1351,6 +1351,7 @@ async def _configuration_control_read_v1(record):
 
     state, ctrl = record["state"], record["state"]["control"]
     _negative_context_v1(state["configuration_binding"], key=actor._SOURCE_KEY_V1)
+    owned_database = record["inputs"].owned_database
     _negative_window_v1(record)
     async with ctrl["factory"]() as session, session.begin():
         _need(type(session) is AsyncSession)
@@ -1364,41 +1365,76 @@ async def _configuration_control_read_v1(record):
         ):
             await session.execute(text(sql))
             _negative_window_v1(record)
-        await repository.verify_actual_configuration_catalog_v1(session)
-        _negative_window_v1(record)
-        value, event = await controls.DemoControlRepositoryV2.read_in_transaction(
-            session, ctrl["scope"]
-        )
-        _negative_window_v1(record)
-        local = ledger.QualificationLedgerRepository(
-            ctrl["factory"],
-            clock=lambda: utc_from_ns(_negative_window_v1(record)["utc_ns"]),
-        )
-        row = await local._locked(session, ctrl["ledger_scope"])
-        _negative_window_v1(record)
-        before = await _source().lineage55._metadata(session)
-        _negative_window_v1(record)
-        checkpoint = await local._read_portfolio_checkpoint_locked(
-            session, ctrl["ledger_scope"], row
-        )
-        _negative_window_v1(record)
-        meta = await _source().lineage55._metadata(session)
-        _negative_window_v1(record)
-        _source()._filled_cleanup_control_metadata_v12(meta)
-        _need(
-            before[:9] == meta[:9]
-            and before[9] <= meta[9]
-            and checkpoint.known_flat is True
-        )
-        scope_json = repository._row(
-            {name: getattr(row, name) for name in repository._SCOPE_NAMES},
-            repository._SCOPE_NAMES,
-        )
-        _need(scope_json == record["expected_scope_json"])
-        result = (value, event, meta, scope_json, checkpoint.document_json, session)
+        if owned_database is None:
+            _need(ctrl.get("db0056_factories") is ctrl.get("db0056_roles") is None)
+            await repository.verify_actual_configuration_catalog_v1(session)
+            _negative_window_v1(record)
+            identity = await controls.DemoControlRepositoryV2.read_in_transaction(
+                session, ctrl["scope"]
+            )
+            result = await _configuration_control_snapshot_v1(record, session, identity)
+        else:
+            factories, roles = owned_database
+            _need(
+                factories is ctrl["db0056_factories"]
+                and roles is ctrl["db0056_roles"]
+                and factories.writer_factory is ctrl["factory"]
+                and factories.custody_factory is ctrl["custody_original_factory"]
+            )
+            async with checkpoint.held_qualification_checkpoint_0056_v1(
+                factories, session, ctrl["scope"], roles=roles
+            ) as held:
+                _negative_window_v1(record)
+                actual = held.control.control
+                identity = (actual.state, actual.event_sha256)
+                await repository.verify_actual_configuration_catalog_v1(
+                    session, _held0056=held
+                )
+                result = await _configuration_control_snapshot_v1(
+                    record, session, identity, held=held
+                )
+                _negative_window_v1(record)
+                current = await held.recheck_control()
+                _negative_window_v1(record)
+                _need(current == identity)
         record["control_reads"].append(result)
     _negative_window_v1(record)
     return result
+
+
+async def _configuration_control_snapshot_v1(record, session, identity, *, held=None):
+    from app.database.repositories import (
+        native_leverage_configuration_v55 as repository,
+    )
+
+    ctrl = record["state"]["control"]
+    _negative_window_v1(record)
+    local = ledger.QualificationLedgerRepository(
+        ctrl["factory"],
+        clock=lambda: utc_from_ns(_negative_window_v1(record)["utc_ns"]),
+    )
+    row = await local._locked(session, ctrl["ledger_scope"])
+    _negative_window_v1(record)
+    source = _source()
+    before = await source.lineage55._metadata(session)
+    _negative_window_v1(record)
+    held_args = {} if held is None else {"_held0056": held}
+    portfolio = await local._read_portfolio_checkpoint_locked(
+        session, ctrl["ledger_scope"], row, **held_args
+    )
+    _negative_window_v1(record)
+    meta = await source.lineage55._metadata(session)
+    _negative_window_v1(record)
+    source._filled_cleanup_control_metadata_v12(meta)
+    _need(
+        before[:9] == meta[:9] and before[9] <= meta[9] and portfolio.known_flat is True
+    )
+    scope_json = repository._row(
+        {name: getattr(row, name) for name in repository._SCOPE_NAMES},
+        repository._SCOPE_NAMES,
+    )
+    _need(scope_json == record["expected_scope_json"])
+    return (*identity, meta, scope_json, portfolio.document_json, session)
 
 
 def _configuration_control_document_v1(value):

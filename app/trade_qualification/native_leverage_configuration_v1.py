@@ -6,7 +6,7 @@ Only the explicit configuration purpose can reach Root's same physical gate.
 
 import asyncio
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 
 from sqlalchemy import text
@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.repositories import native_leverage_configuration_v55 as repository
 from app.database.repositories import qualification_ledger as ledger
+from app.database.repositories import qualification_native_checkpoint_v2 as checkpoint
+from app.domain.native_database_profile_v1 import DB0058
 from app.domain.source_primitives import canonical, decode, sha, utc_from_ns
 from app.exchange.okx import private_rest
 from app.trade_qualification import demo_control as control
@@ -87,6 +89,7 @@ class _ConfigurationBindingV1(_OpaqueConfigurationV1):
 @dataclass(frozen=True, slots=True, repr=False)
 class _RepositoryContextV1:
     source_view: source.FlatLeverageSourceViewV1
+    owned_database: tuple[object, object] | None
     scope_json: bytes
     intent_id: str | None
     attempt_id: str | None
@@ -118,6 +121,83 @@ def _original_state(binding):
     return state
 
 
+def _repository_database_pin(view, owned_database):
+    """Retain original repository, role, selector and route identity as data."""
+    kernel = source._source()
+    ctrl = view.source_state["control"]
+    original_repository = ctrl["repository"]
+    _need(
+        ctrl["factory"] is view.session_factory
+        and original_repository.session_factory is view.session_factory
+        and ctrl["scope"] == view.control_state.scope
+        and ctrl["identity_selection"] is view.selector
+    )
+    if owned_database is None:
+        _need(
+            type(original_repository) is repository.controls.DemoControlRepositoryV2
+            and ctrl.get("db0056_factories") is ctrl.get("db0056_roles") is None
+        )
+        return id(original_repository), id(view.session_factory)
+
+    factories, roles = owned_database
+    selected = ctrl["identity_record"]
+    _need(
+        type(original_repository) is kernel.repository56.DemoControlRepository0056V1
+        and type(factories) is kernel.selector56.ConfiguredNativeDemoFactoriesV2
+        and kernel._database_profile_from_roles_v6(roles) is DB0058
+        and original_repository._selected is factories is ctrl["db0056_factories"]
+        and original_repository._roles is roles is ctrl["db0056_roles"]
+        and original_repository._scope == ctrl["scope"]
+        and factories.writer_factory is view.session_factory
+        and factories.custody_factory is ctrl["custody_original_factory"]
+        and selected.writer_factory is factories.writer_factory
+        and selected.custody_factory is factories.custody_factory
+        and selected.raw_reader_factory is factories.frame_reader_factory
+        and selected.private_client is view.private_client
+        and selected.read_session is view.read_session
+    )
+    return (
+        id(original_repository),
+        id(selected),
+        kernel._reconciliation_selector_pin_v6(selected),
+        id(roles.observation),
+        tuple(
+            getattr(roles.observation, item.name) for item in fields(roles.observation)
+        ),
+        roles.server_incarnation_sha256,
+        roles.role_route_sha256,
+        tuple(
+            (
+                id(factory),
+                kernel.history._factory_pin(factory),
+                account._database_connection_pin_v4(factory),
+            )
+            for factory in (
+                factories.writer_factory,
+                factories.custody_factory,
+                factories.frame_reader_factory,
+            )
+        ),
+    )
+
+
+def _check_repository_database(state, *, positive):
+    view, owned = state["source"], state["owned_database"]
+    if positive:
+        # Only the positive path replays the still-live selector lease.
+        observed = source._source()._owned_database_0056_v6(view.source_state)
+        _need(
+            observed is owned is None
+            or (
+                type(observed) is type(owned) is tuple
+                and len(observed) == len(owned) == 2
+                and observed[0] is owned[0]
+                and observed[1] is owned[1]
+            )
+        )
+    _need(_repository_database_pin(view, owned) == state["database_pin"])
+
+
 def _check(binding):
     state = _original_state(binding)
     _need(
@@ -132,6 +212,7 @@ def _check(binding):
         and view.plan.request_json == state["request_json"]
         and view.plan.receipt_json == state["plan_json"]
     )
+    _check_repository_database(state, positive=True)
     client = state.get("client")
     if client is not None:
         _need(
@@ -191,6 +272,9 @@ def issue_owned_native_leverage_configuration_v1(owner):
     }
     _STATES[binding] = state
     try:
+        owned = source._source()._owned_database_0056_v6(view.source_state)
+        state["owned_database"] = owned
+        state["database_pin"] = _repository_database_pin(view, owned)
         _check(binding)
         state["task"].add_done_callback(lambda task: _task_finished(task, binding))
         return _issue(state)
@@ -395,6 +479,7 @@ def _replay_native_leverage_configuration_repository_v1(binding, *, key):
         sampled = utc_from_ns(source._check(view.source_state)["utc_ns"])
     return _RepositoryContextV1(
         state["source"],
+        state["owned_database"],
         state["scope_json"],
         state["intent_id"],
         state["attempt_id"],
@@ -457,11 +542,8 @@ def _replay_native_leverage_configuration_transport_v1(binding, *, key):
     return state["view"]
 
 
-async def _lock_native_leverage_configuration_v1(binding, session, *, key):
-    _root_key(key)
-    state = _check(binding)
-    view = state["view"]
-    factory = view.context.session_factory
+def _configuration_transport_transaction(state, session):
+    factory = state["view"].context.session_factory
     _need(
         type(session) is AsyncSession
         and session.in_transaction()
@@ -475,6 +557,10 @@ async def _lock_native_leverage_configuration_v1(binding, session, *, key):
         and transaction.parent is None
         and transaction.nested is False
     )
+    return transaction
+
+
+async def _prepare_configuration_transport_transaction(binding, session):
     for sql in (
         "SET LOCAL search_path=pg_catalog,public,pg_temp",
         "SET LOCAL TIME ZONE 'UTC'",
@@ -489,14 +575,69 @@ async def _lock_native_leverage_configuration_v1(binding, session, *, key):
         == "read committed"
     )
     _check(binding)
-    await repository.verify_actual_configuration_catalog_v1(session)
-    _check(binding)
-    (
-        actual,
-        event,
-    ) = await repository.controls.DemoControlRepositoryV2.read_in_transaction(
-        session, state["source"].control_state.scope
+
+
+async def _hold_native_leverage_configuration_transport_v1(binding, session, *, key):
+    _root_key(key)
+    state = _check(binding)
+    _need(
+        state["phase"] == "MOVED"
+        and state["transport"]["root_phase"] == "ROOT_RETAINED"
+        and state["lock"] is None
+        and state.get("transport_checkpoint") is None
     )
+    _configuration_transport_transaction(state, session)
+    owned = state["owned_database"]
+    if owned is None:
+        yield
+        return
+    await _prepare_configuration_transport_transaction(binding, session)
+    async with source._held_configuration_checkpoint(
+        state["source"].source_state, session, owned
+    ) as held:
+        _NATIVE_GUARD()
+        _check(binding)
+        state["transport_checkpoint"] = held
+        try:
+            yield
+            _NATIVE_GUARD()
+            _check(binding)
+        finally:
+            _need(state.pop("transport_checkpoint") is held)
+            state.pop("locked_checkpoint", None)
+
+
+def _configuration_transport_checkpoint(state, session):
+    held = state.get("transport_checkpoint")
+    owned = state["owned_database"]
+    if owned is None:
+        _need(held is None)
+    else:
+        checkpoint.check_held_qualification_session_0056_v1(session, held)
+        _need(held.selected is owned[0] and held.profile is DB0058)
+    return held
+
+
+async def _lock_native_leverage_configuration_v1(binding, session, *, key):
+    _root_key(key)
+    state = _check(binding)
+    view = state["view"]
+    factory = view.context.session_factory
+    transaction = _configuration_transport_transaction(state, session)
+    held = _configuration_transport_checkpoint(state, session)
+    held_args = {} if held is None else {"_held0056": held}
+    await _prepare_configuration_transport_transaction(binding, session)
+    await repository.verify_actual_configuration_catalog_v1(session, **held_args)
+    _check(binding)
+    if held is None:
+        (
+            actual,
+            event,
+        ) = await repository.controls.DemoControlRepositoryV2.read_in_transaction(
+            session, state["source"].control_state.scope
+        )
+    else:
+        actual, event = await held.recheck_control()
     _check(binding)
     _need(
         canonical(control.document(actual))
@@ -544,7 +685,7 @@ async def _lock_native_leverage_configuration_v1(binding, session, *, key):
     _check(binding)
     _need(tuple(ids) == (state["intent_id"],))
     checkpoint = await local._read_portfolio_checkpoint_locked(
-        session, view.context.scope, row
+        session, view.context.scope, row, **held_args
     )
     _check(binding)
     _need(checkpoint.known_flat is True)
@@ -559,6 +700,7 @@ async def _lock_native_leverage_configuration_v1(binding, session, *, key):
     if previous is not None:
         _need(
             previous.session is session
+            and state["locked_checkpoint"] is held
             and previous.session_transaction is transaction
             and previous.connection is connection.sync_connection
             and previous.root_transaction
@@ -582,6 +724,7 @@ async def _lock_native_leverage_configuration_v1(binding, session, *, key):
         checkpoint.document_json,
     )
     state["lock"] = locked
+    state["locked_checkpoint"] = held
     _check_native_leverage_configuration_physical_v1(binding, locked, key=key)
     return locked
 
@@ -600,6 +743,10 @@ def _check_native_leverage_configuration_physical_v1(binding, locked, *, key):
         locked.session_transaction,
         locked.connection,
         locked.root_transaction,
+    )
+    _need(
+        _configuration_transport_checkpoint(state, session)
+        is state["locked_checkpoint"]
     )
     engine = state["view"].context.session_factory.kw["bind"].sync_engine
     _need(
@@ -709,6 +856,7 @@ class _ConfigurationCommittedV1(_OpaqueConfigurationV1):
 @dataclass(frozen=True, slots=True, repr=False)
 class _ConfigurationCleanupInputV1:
     source_view: source.FlatLeverageSourceViewV1
+    owned_database: tuple[object, object] | None
     closed_handle: object
     closed_view: object
     readback: object
@@ -734,11 +882,15 @@ def _negative_state(binding):
     _need(state.get("negative_budget") is not None)
     source._source()._REQUIRE_SOURCE_KERNEL_V6()
     if state.get("source_retirement") is not None:
-        source._retired_flat_configuration_v1(
+        original = source._retired_flat_configuration_v1(
             state["source_retirement"], key=_SOURCE_KEY_V1
-        )
+        )["state"]
     else:
-        source._negative_context_v1(state["source"].binding, key=_SOURCE_KEY_V1)
+        original = source._negative_context_v1(
+            state["source"].binding, key=_SOURCE_KEY_V1
+        )
+    _need(original is state["source"].source_state)
+    _check_repository_database(state, positive=False)
     source._negative_window_v1(state["negative_budget"])
     if state.get("response") is not None and state.get("root_retired_receipt") is None:
         from app.exchange.okx import native_demo_write_v2 as root
@@ -1040,6 +1192,7 @@ def _replay_configuration_cleanup_input_for_source_v1(cap, *, key):
     )
     return _ConfigurationCleanupInputV1(
         state["source"],
+        state["owned_database"],
         state["closed_handle"],
         state["closed_view"],
         state["readback"],
@@ -1344,6 +1497,7 @@ def _install_configuration_kernel_v1():
             "_take_native_leverage_configuration_for_transport_v1",
             "_native_leverage_configuration_transport_state_v1",
             "_replay_native_leverage_configuration_transport_v1",
+            "_hold_native_leverage_configuration_transport_v1",
             "_lock_native_leverage_configuration_v1",
             "_check_native_leverage_configuration_physical_v1",
             "_retain_native_leverage_configuration_transport_buffers_v1",
@@ -1364,6 +1518,7 @@ def _install_configuration_kernel_v1():
             source.planner,
             repository,
             repository.schema,
+            checkpoint,
             contracts,
             ledger,
             account,

@@ -13,6 +13,7 @@ import re
 import sys
 import threading
 from collections.abc import Coroutine
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import FunctionType, ModuleType
 
@@ -59,6 +60,7 @@ _STATE_KEYS = frozenset(
 _FUNCTIONS = (
     "_take_native_leverage_configuration_for_transport_v1",
     "_replay_native_leverage_configuration_transport_v1",
+    "_hold_native_leverage_configuration_transport_v1",
     "_lock_native_leverage_configuration_v1",
     "_check_native_leverage_configuration_physical_v1",
     "_retain_native_leverage_configuration_transport_buffers_v1",
@@ -707,19 +709,27 @@ async def _submit_v1(record, deadline):
             view, context, _ = live_v1(record)
             async with context.session_factory() as session, session.begin():
                 record["session"] = session
-                locked = await _function("_lock_native_leverage_configuration_v1")(
+                hold_configuration = asynccontextmanager(
+                    _function("_hold_native_leverage_configuration_transport_v1")
+                )
+                async with hold_configuration(
                     record["binding"], session, key=root._LEVERAGE_CONFIGURATION_KEY_V1
-                )
-                _accept_lock_v1(record, locked, None)
-                gate = root._create_gate_record_v1(
-                    record["state"], session, view, context
-                )
-                _need(root._GATES.get(gate) is record)
-                await context.client._submit_native_demo_leverage_configuration_v1(
-                    _request_document(view), native_write_gate=gate
-                )
-                _need(record["phase"] == "completed")
-                require_lock_v1(record)
+                ):
+                    locked = await _function("_lock_native_leverage_configuration_v1")(
+                        record["binding"],
+                        session,
+                        key=root._LEVERAGE_CONFIGURATION_KEY_V1,
+                    )
+                    _accept_lock_v1(record, locked, None)
+                    gate = root._create_gate_record_v1(
+                        record["state"], session, view, context
+                    )
+                    _need(root._GATES.get(gate) is record)
+                    await context.client._submit_native_demo_leverage_configuration_v1(
+                        _request_document(view), native_write_gate=gate
+                    )
+                    _need(record["phase"] == "completed")
+                    require_lock_v1(record)
             record["unlocked"] = True
     except BaseException as error:  # noqa: BLE001 -- Retain the original failure through transaction cleanup.
         failure = error

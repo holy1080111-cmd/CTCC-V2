@@ -2,10 +2,11 @@
 
 Only the fixed native actor replay can supply context. This repository never
 accepts caller factories, financial claims, timestamps or source truth flags.
-The sole55 catalog must include the new leaves before its seal can admit them.
+The configuration schema is checked under the original database profile.
 """
 
 import asyncio
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -252,12 +253,31 @@ class _CommittedConfigurationEventV1:
         )
 
 
+@asynccontextmanager
 async def _transaction_setup(session, binding):
+    from app.database.repositories import (
+        qualification_native_checkpoint_v2 as checkpoint,
+    )
+
     ctx = _context(binding)
+    source = ctx.source_view
+    owned_database = ctx.owned_database
     _need(
         type(session) is AsyncSession
-        and session.bind is ctx.source_view.session_factory.kw["bind"]
+        and session.bind is source.session_factory.kw["bind"]
     )
+    if owned_database is None:
+        writer = nullcontext()
+    else:
+        _need(type(owned_database) is tuple and len(owned_database) == 2)
+        factories, roles = owned_database
+        _need(
+            factories.writer_factory is source.session_factory
+            and checkpoint._profile_for_original_roles_v1(roles) is profiles.DB0058
+        )
+        writer = checkpoint.held_qualification_checkpoint_0056_v1(
+            factories, session, source.control_state.scope, roles=roles
+        )
     for sql in (
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
         "SET LOCAL search_path TO pg_catalog,public,pg_temp",
@@ -268,26 +288,44 @@ async def _transaction_setup(session, binding):
     ):
         await session.execute(text(sql))
         _context(binding)
-    await verify_actual_configuration_catalog_v1(session)
-    _context(binding)
-    actual, event = await controls.DemoControlRepositoryV2.read_in_transaction(
-        session, ctx.source_view.control_state.scope
-    )
-    _context(binding)
-    _need(
-        canonical(control.document(actual))
-        == canonical(control.document(ctx.expected_control_state))
-        and event == ctx.expected_control_event_sha256
-    )
-    repository = ledger.QualificationLedgerRepository(
-        ctx.source_view.session_factory, clock=lambda: _context(binding).sampled_at
-    )
-    row = await repository._locked(session, ctx.source_view.scope)
-    _context(binding)
-    # _locked acquires the same UID advisory lock reentrantly, after the actual
-    # Control read acquired it first. No independently supplied lock key exists.
-    scope_raw = _row({name: getattr(row, name) for name in _SCOPE_NAMES}, _SCOPE_NAMES)
-    return ctx, repository, row, scope_raw
+    async with writer as held:
+        if held is None:
+            _need(owned_database is None)
+            await verify_actual_configuration_catalog_v1(session)
+            _context(binding)
+            actual, event = await controls.DemoControlRepositoryV2.read_in_transaction(
+                session, source.control_state.scope
+            )
+        else:
+            _need(owned_database is not None and held.selected is factories)
+            await verify_actual_configuration_catalog_v1(session, _held0056=held)
+            observed = held.control.control
+            actual, event = observed.state, observed.event_sha256
+        _need(
+            _context(binding).owned_database is owned_database
+            and canonical(control.document(actual))
+            == canonical(control.document(ctx.expected_control_state))
+            and event == ctx.expected_control_event_sha256
+        )
+        repository = ledger.QualificationLedgerRepository(
+            source.session_factory, clock=lambda: _context(binding).sampled_at
+        )
+        # This locks the qualification scope under the existing Control UID lock.
+        row = await repository._locked(session, source.scope)
+        _need(_context(binding).owned_database is owned_database)
+        if held is not None:
+            checkpoint.check_held_qualification_checkpoint_0056_v1(
+                repository, session, source.scope, row, held
+            )
+        scope_raw = _row(
+            {name: getattr(row, name) for name in _SCOPE_NAMES}, _SCOPE_NAMES
+        )
+        yield ctx, repository, row, scope_raw, held
+        if held is not None:
+            checkpoint.check_held_qualification_checkpoint_0056_v1(
+                repository, session, source.scope, row, held
+            )
+            _need(_context(binding).owned_database is owned_database)
 
 
 async def _actual_rows(session, binding, intent_id):
@@ -388,15 +426,29 @@ async def _commit(binding, kind, document):
             and 0 <= body[name] < 2**63
             and payload[name] == body[name]
         )
-    async with source.session_factory() as session, session.begin():
-        _ctx, repository, row, scope_raw = await _transaction_setup(session, binding)
-        _need(scope_raw == ctx.scope_json)
+    async with (
+        source.session_factory() as session,
+        session.begin(),
+        _transaction_setup(session, binding) as (
+            locked,
+            repository,
+            row,
+            scope_raw,
+            held,
+        ),
+    ):
+        _need(
+            locked.owned_database is ctx.owned_database and scope_raw == ctx.scope_json
+        )
         if kind in ("intent", "attempt"):
-            checkpoint = await repository._read_portfolio_checkpoint_locked(
-                session, source.scope, row
+            portfolio = await repository._read_portfolio_checkpoint_locked(
+                session,
+                source.scope,
+                row,
+                **({"_held0056": held} if held is not None else {}),
             )
             _context(binding)
-            _need(checkpoint.known_flat is True)
+            _need(portfolio.known_flat is True)
         if kind != "intent":
             actual = await _actual_rows(session, binding, ctx.intent_id)
             _need(
@@ -462,7 +514,7 @@ async def _commit(binding, kind, document):
             <= datetime.fromisoformat(inserted["db_recorded_at"])
             <= after[9]
         )
-    _context(binding)
+    _need(_context(binding).owned_database is ctx.owned_database)
     cap = object.__new__(_CommittedConfigurationEventV1)
     _EVENTS[cap] = (
         binding,
@@ -472,6 +524,7 @@ async def _commit(binding, kind, document):
         scope_after,
         after,
         session,
+        ctx.owned_database,
     )
     return cap
 
@@ -503,15 +556,22 @@ async def read_configuration_commit_v1(cap, *, key):
         scope_expected,
         write_metadata,
         write_session,
+        owned_database,
     ) = record
     ctx = _context(binding)
-    async with ctx.source_view.session_factory() as session, session.begin():
-        await _transaction_setup(session, binding)
+    _need(ctx.owned_database is owned_database)
+    async with (
+        ctx.source_view.session_factory() as session,
+        session.begin(),
+        _transaction_setup(session, binding) as (locked, _, _, _, _),
+    ):
+        _need(locked.owned_database is owned_database)
         before = await _read_metadata(session, binding)
         _need(
             session is not write_session
             and before[8] != write_metadata[8]
             and write_metadata[9] <= before[9]
+            and (owned_database is None or before[:7] == write_metadata[:7])
         )
         actual = await _actual_rows(session, binding, identity)
         saved = (
@@ -539,7 +599,7 @@ async def read_configuration_commit_v1(cap, *, key):
             and actual == expected
             and scope_after == scope_expected
         )
-    _context(binding)
+    _need(_context(binding).owned_database is owned_database)
     result = ConfigurationCommitReadbackV1(*actual, scope_after, write_metadata, after)
     _READBACKS[id(result)] = (result, cap, record)
     return result
@@ -553,7 +613,7 @@ def _replay_configuration_readback_v1(value, *, key):
         and record[0] is value
         and record[2][1] is asyncio.current_task()
     )
-    _context(record[2][0])
+    _need(_context(record[2][0]).owned_database is record[2][7])
     return record[2][0], value
 
 
