@@ -13,7 +13,6 @@ from decimal import Decimal
 from app.config import settings as configured
 from app.config.settings import NATIVE_DEMO_RISK_PRESET_V1, Settings
 from app.trade_qualification import demo_control as control
-from app.trade_qualification import high_vol_momentum_qualification_v1 as high_vol
 from app.trade_qualification.portfolio import PortfolioRiskPolicy
 
 VERSION = "ctcc-owned-demo-risk-config-subset-v1"
@@ -143,18 +142,11 @@ def _native_risk_preset_projection(settings: Settings) -> Settings:
 
 def validate_native_risk_preset_v1(settings: Settings) -> None:
     """Validate installed profile DATA before creating or opening the tool."""
-    projection = _native_risk_preset_projection(settings)
-    _freeze_demo_risk_config(projection, native_preset=NATIVE_DEMO_RISK_PRESET_V1)
+    _checked_risk_values(_native_risk_preset_projection(settings))
 
 
-def _freeze_demo_risk_config(
-    settings: Settings, *, native_preset: str | None = None
-) -> OwnedDemoRiskPolicyIdentity:
-    """Freeze only explicitly selected nonsecret Settings fields, fail closed.
-
-    An exact Settings record is necessary but does not authenticate environment,
-    file, operator, account, deployment, or the live process using it.
-    """
+def _checked_risk_values(settings: Settings) -> dict:
+    """Validate risk fields without importing runtime or strategy modules."""
     if (
         type(settings) is not Settings
         or set(settings.__dict__) != set(Settings.model_fields)
@@ -210,6 +202,17 @@ def _freeze_demo_risk_config(
         or values["okx_demo_structural_20x_max_instability"] < 0
     ):
         _deny("owned_risk_20x_quality_weakened_or_invalid")
+    return values
+
+
+def _freeze_demo_risk_config(
+    settings: Settings, *, native_preset: str | None = None
+) -> OwnedDemoRiskPolicyIdentity:
+    """Freeze the checked policy and its selected strategy profile."""
+    values = _checked_risk_values(settings)
+    # Strategy imports may call get_settings() during cold import. A private
+    # profile can validate its numeric caps before the runtime is configured.
+    from app.trade_qualification import high_vol_momentum_qualification_v1 as high_vol
 
     document = {
         "version": VERSION,

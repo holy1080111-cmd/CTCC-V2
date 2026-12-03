@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import threading
 import zipfile
 from contextlib import asynccontextmanager
@@ -560,6 +561,46 @@ def test_native_demo_risk_preset_keeps_runtime_fences_and_freezes_scoped_math(
     assert identity.execution_authority is False
     assert all(getattr(actual, name) is False for name in switches)
     assert actual.okx_demo_trade_cooldown_seconds == 1800
+
+
+def test_native_demo_risk_preset_loads_once_in_a_fresh_process():
+    doc = document("demo")
+    doc["settings"].update(
+        okx_demo_api_key="synthetic_key",
+        okx_demo_api_secret="synthetic_secret",
+        okx_demo_api_passphrase="synthetic_passphrase",
+        ctcc_native_pg_tls_ca_file="synthetic_ca_not_opened",
+        ctcc_native_pg_tls_ca_sha256="a" * 64,
+        **{profile.DEMO_RISK_PRESET_KEY: configuration.NATIVE_DEMO_RISK_PRESET_V1},
+    )
+    program = """
+import json
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from app.config import settings as configuration
+from app.config import windows_tool_profile_0058_v1 as profile
+
+document = json.load(sys.stdin)
+profile.read_profile = lambda path: document
+os.environ[profile.ENVIRONMENT_NAME] = "synthetic-private-profile"
+assert configuration.get_settings.cache_info().currsize == 0
+actual = configuration.get_settings()
+assert configuration.get_settings() is actual
+assert actual.ctcc_native_demo_risk_preset == configuration.NATIVE_DEMO_RISK_PRESET_V1
+assert not actual.okx_demo_continuous_session_enabled
+assert "app.exchange.okx.public_rest" not in sys.modules
+"""
+    completed = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", program, str(ROOT)],
+        input=json.dumps(doc),
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.mark.parametrize(
