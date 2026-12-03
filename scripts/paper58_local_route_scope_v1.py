@@ -339,7 +339,7 @@ FUNCTION_PINS = (
     (
         "app/main.py",
         "lifespan",
-        "41047edaf135fc1ee9561cf4307bbec087297ca4cd6e20102727371887326155",
+        "9b4ee142c0fdebab4448095a82235508f0f098daed307bdec327be414b1a32a9",
     ),
     (
         "app/monitoring/redis_health.py",
