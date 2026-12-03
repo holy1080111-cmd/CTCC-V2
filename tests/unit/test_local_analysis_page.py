@@ -23,6 +23,7 @@ const vm = require('node:vm');
 const script = __SCRIPT__;
 const order = '88888888-8888-4888-8888-888888888888';
 const position = '99999999-9999-4999-8999-999999999999';
+const secondPosition = '77777777-7777-4777-8777-777777777777';
 const installation = 'a'.repeat(64);
 const runtime = '11111111-1111-4111-8111-111111111111';
 const newer = '22222222-2222-4222-8222-222222222222';
@@ -38,6 +39,7 @@ function tab() {
   const elements = new Map();
   function element() {
     return {value:'',checked:false,hidden:true,children:[],events:{},
+            get options(){ return this.children; },
             addEventListener(k,f){ this.events[k]=f; },
             replaceChildren(x){ this.children=[x]; this.value=x.value; },
             append(x){this.children.push(x);}};
@@ -60,18 +62,63 @@ function tab() {
                    return outcome(path, options);
                  }};
   vm.runInNewContext(script,board);
-  return {get, click: id=>get(id).events.click(), authorize:()=>{get('token').value='test-local-token';get('paperConfirm').checked=true;}};
+  return {
+    get,
+    click: id=>{ const button=get(id); if (!button.disabled) return button.events.click(); },
+    choose(id, value) {
+      const select=get(id);
+      assert.equal(select.disabled,false, id+' must allow selection');
+      assert.ok(select.options.some(option=>option.value===value));
+      select.value=value;
+      select.events.change();
+    },
+    confirmRecovery() {
+      const confirm=get('paperRecoveryConfirm');
+      confirm.checked=true;
+      confirm.events.change();
+    },
+    authorize() { get('token').value='test-local-token'; get('paperConfirm').checked=true; }
+  };
+}
+function inventory(tab, id, button, values, disabled, selected='') {
+  const select=tab.get(id);
+  assert.deepEqual(select.options.map(option=>option.value), values);
+  assert.equal(select.value, selected);
+  assert.equal(select.disabled, disabled, id+' disabled state');
+  assert.equal(tab.get(button).disabled, disabled || !selected, button+' disabled state');
 }
 (async () => {
   let a=tab();
+  const pending='paperPendingOrder';
+  const open='paperOpenPosition';
+  const cancel='paperCancel';
+  const close='paperClose';
+  inventory(a,pending,cancel,[],true);
+  inventory(a,open,close,[],true);
+  const initial=view;
+  view={...initial,state:{...initial.state,orders:[...initial.state.orders,...initial.state.orders],positions:[]}};
   a.authorize(); await a.click('paperRead');
-  a.get('paperPendingOrder').value=order;
-  a.get('paperOpenPosition').value=position;
+  inventory(a,pending,cancel,[''],true);
+  inventory(a,open,close,[''],true);
+  view=initial;
+  a.authorize(); await a.click('paperRead');
+  inventory(a,pending,cancel,['',order],false);
+  inventory(a,open,close,['',position],false);
+  a.choose(pending,order);
+  a.choose(open,position);
+  inventory(a,pending,cancel,['',order],false,order);
+  inventory(a,open,close,['',position],false,position);
+  a.authorize(); await a.click('paperRead');
+  inventory(a,pending,cancel,['',order],false);
+  inventory(a,open,close,['',position],false);
+  a.choose(pending,order);
+  a.choose(open,position);
   a.get('paperClosePrice').value='101';
   a.authorize();
   const cancelled='/api/paper/orders/'+order+'/cancel';
-  const sent=a.click('paperCancel');
-  await a.click('paperClose');
+  const sent=a.click(cancel);
+  for (const id of [pending,open,cancel,close]) assert.equal(a.get(id).disabled,true);
+  await a.click(close);
   await sent;
   const posts=()=>calls.filter(([,o])=>o.method==='POST');
   assert.equal(posts().length,1);
@@ -84,9 +131,11 @@ function tab() {
   assert.equal(marker.includes('101'),false);
   assert.equal(JSON.parse(marker).target,order);
   a=tab();
-  for (const id of ['paperOrder','paperTick','paperCancel','paperClose']) assert.equal(a.get(id).disabled,true);
+  for (const id of ['paperOrder','paperTick',pending,open,cancel,close]) assert.equal(a.get(id).disabled,true);
   a.authorize(); await a.click('paperRead');
-  a.get('paperRecoveryConfirm').checked=true;
+  inventory(a,pending,cancel,['',order],true);
+  inventory(a,open,close,['',position],true);
+  a.confirmRecovery();
   a.authorize(); await a.click('paperResume');
   assert.equal(store.size,1);
   view={...view,runtime_id:newer,installation_binding:'b'.repeat(64)};
@@ -97,24 +146,42 @@ function tab() {
   assert.equal(a.get('paperResume').disabled,true);
   view={...view,recovered:true};
   a.authorize(); await a.click('paperRead');
-  a.get('paperRecoveryConfirm').checked=true;
+  a.confirmRecovery();
   view={...view,state:{...view.state,account:{cash_balance:'123'}}};
   a.authorize(); await a.click('paperResume');
   assert.equal(store.size,1);
-  a.get('paperRecoveryConfirm').checked=true;
+  a.confirmRecovery();
   a.authorize(); await a.click('paperResume');
   assert.equal(store.size,0);
-  a.get('paperOpenPosition').value=position;
+  inventory(a,open,close,['',position],false);
+  a.choose(open,position);
   a.get('paperClosePrice').value='101';
   outcome=(path, options)=> {
     assert.equal(path,'/api/paper/positions/'+position+'/close');
     assert.deepEqual(JSON.parse(options.body),{price:'101',reason:'manual_local:'+operation});
-    return response(200,{id:position,status:'closed',close_reason:'manual_local:'+operation});
+    const closed={id:position,status:'closed',close_reason:'manual_local:'+operation};
+    view={...view,state:{...view.state,positions:[closed,{id:secondPosition,status:'open'}]}};
+    return response(200,closed);
   };
-  a.authorize(); await a.click('paperClose');
+  a.authorize(); await a.click(close);
   assert.equal(posts().length,2);
   assert.equal(store.size,0);
-})().catch(()=>{process.exitCode=1;});
+  inventory(a,open,close,['',secondPosition],false);
+  inventory(a,pending,cancel,['',order],false);
+  a.choose(pending,order);
+  outcome=(path, options)=>{
+    assert.equal(path,cancelled);
+    assert.equal(Object.hasOwn(options,'body'),false);
+    const cancelledOrder={id:order,status:'cancelled'};
+    view={...view,state:{...view.state,orders:[cancelledOrder]}};
+    return response(200,cancelledOrder);
+  };
+  a.authorize(); await a.click(cancel);
+  assert.equal(posts().length,3);
+  assert.equal(store.size,0);
+  inventory(a,pending,cancel,[''],true);
+  inventory(a,open,close,['',secondPosition],false);
+})().catch(error=>{console.error(error); process.exitCode=1;});
 """
     result = subprocess.run(
         [node, "-"],

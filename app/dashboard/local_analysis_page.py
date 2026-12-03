@@ -277,10 +277,10 @@ function renderPaperControls() {
   const disabled = paperBusy || marker !== null || !navigator.locks;
   paperOrderButton.disabled = disabled;
   paperTickButton.disabled = disabled;
-  pendingSelect.disabled = disabled || !pendingSelect.value;
-  openSelect.disabled = disabled || !openSelect.value;
-  cancelButton.disabled = pendingSelect.disabled;
-  closeButton.disabled = openSelect.disabled;
+  pendingSelect.disabled = disabled || pendingSelect.options.length < 2;
+  openSelect.disabled = disabled || openSelect.options.length < 2;
+  cancelButton.disabled = pendingSelect.disabled || !pendingSelect.value;
+  closeButton.disabled = openSelect.disabled || !openSelect.value;
   paperButton.disabled = paperBusy;
   recovery.hidden = marker === null;
   resumeButton.disabled = paperBusy || !recoveryRead || !recoveryConfirm.checked;
