@@ -874,9 +874,9 @@ async def perform_native_demo_action_v2(service, request, *, operator_token):
                         roots=_handoff_roots(state["roots"]),
                         _protected_entry_purpose=purpose,
                     )
-                    if (
-                        type(intent)
-                        is invocation.original55.NativeOriginalLocalNoTradeV2
+                    if type(intent) in (
+                        invocation.original55.NativeOriginalLocalNoTradeV2,
+                        invocation.NativePostpublicationNoTradeV2,
                     ):
                         _need(
                             intent.issued_owner is issued
@@ -885,12 +885,20 @@ async def perform_native_demo_action_v2(service, request, *, operator_token):
                         )
                         _ready(service, state)
                         _check_request_v2(request, selected)
+                        postpublication = (
+                            type(intent) is invocation.NativePostpublicationNoTradeV2
+                        )
                         result = NativeDemoNoTradeResultV1(
                             invocation_id=invocation_id,
                             action="entry_hold"
                             if state["normal_protected_entry"]
                             else "arm_execute",
-                            decision=intent.action,
+                            classification=(
+                                "postpublication_recheck_rejected"
+                                if postpublication
+                                else "original_gates_rejected"
+                            ),
+                            decision="CANCEL" if postpublication else intent.action,
                         )
                         await facade._settle_retired_preledger_disarm_v1(owner, state)
                         state["controller"], state["selection"] = None, None

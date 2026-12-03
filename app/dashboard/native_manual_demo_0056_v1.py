@@ -206,8 +206,10 @@ _SCRIPT = r"""
           && Object.keys(value).sort().join('|') === keys.join('|')
           && invocation && /^[a-f0-9]{32}$/.test(value.invocation_id)
           && value.action === expectedAction[action]
-          && value.classification === 'original_gates_rejected'
-          && ['WAIT', 'CANCEL', 'NO_TRADE'].includes(value.decision)
+          && ((value.classification === 'original_gates_rejected'
+               && ['WAIT', 'CANCEL', 'NO_TRADE'].includes(value.decision))
+              || (value.classification === 'postpublication_recheck_rejected'
+                  && value.decision === 'CANCEL'))
           && value.disarm_confirmed === true && value.risk_hold_retained === false
           && value.execution_complete === false && value.execution_authority === false
           && value.order_retry_authority === false) return 'qualification_no_trade';
@@ -284,8 +286,10 @@ _SCRIPT = r"""
         const statusNote = refreshed
           ? '目前狀態與本機紀錄已重新讀取。'
           : '狀態或紀錄未能重新核對，請手動讀取後再操作。';
+        const gate = value.classification === 'postpublication_recheck_rejected'
+          ? 'G12 後複查' : '原始資格閘';
         el('resultMessage').textContent =
-          '原始資格閘判定' + decision + '。已確認解除 Arm，沒有風險預留或送單。' + statusNote;
+          gate + '判定' + decision + '。已確認解除 Arm，沒有風險預留或送單。' + statusNote;
       } else if (config.recovery_only && name === 'reconcile') {
         el('resultMessage').textContent = value.risk_hold_retained ? '對帳完成，這筆交易的風險額度仍保留。' : '已核對平倉，這筆交易的風險額度已解除。緊急停止仍有效。';
       } else {

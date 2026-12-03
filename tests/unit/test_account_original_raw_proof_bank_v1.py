@@ -143,3 +143,52 @@ async def test_explicit_cancel_prevents_result_or_reuse(monkeypatch):
     with pytest.raises(bank.OriginalRawProofBankError):
         _finish(value, batches)
     assert value._fold is None
+
+
+async def test_closed_run_funding_v2_accepts_only_reconciled_explicit_zero():
+    run = {
+        "net_outcome_arithmetic_reconciled": True,
+        "position_funding_total": {"numerator": "0", "denominator": "1"},
+    }
+    trade_bill = {"family": "bills", "raw": {"type": "2", "subType": "4"}}
+    assert bank._closed_run_funding_obligations_v2([], []) == ()
+    assert bank._closed_run_funding_obligations_v2([run], [trade_bill]) == ()
+    assert bank._closed_run_funding_obligations_v2(
+        [{**run, "position_funding_total": None}], [trade_bill]
+    ) == ("closed_run_funding_total_unknown",)
+    assert bank._closed_run_funding_obligations_v2(
+        [{**run, "net_outcome_arithmetic_reconciled": False}], [trade_bill]
+    ) == ("closed_run_funding_total_unknown",)
+    assert bank._closed_run_funding_obligations_v2(
+        [{**run, "position_funding_total": {"numerator": "1", "denominator": "1"}}],
+        [trade_bill],
+    ) == ("closed_run_funding_total_unattributed",)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"type": "8", "subType": "173", "balChg": "-1"}],
+        [{"type": "8", "subType": "174", "balChg": "1"}],
+        [
+            {"type": "8", "subType": "173", "balChg": "-1"},
+            {"type": "8", "subType": "174", "balChg": "1"},
+        ],
+        [{"type": "8", "subType": "other", "balChg": "-1"}],
+        [{"type": "other", "subType": "173", "balChg": "-1"}],
+    ],
+)
+async def test_closed_run_funding_v2_never_nets_or_ignores_unattributed_postings(rows):
+    members = [
+        {
+            "family": "bills",
+            "raw": row,
+            "identity_sha256": f"{index + 1:064x}",
+            "row_sha256": bank.sha(bank.canonical(row)),
+            "locators": [{"original_index": index}],
+        }
+        for index, row in enumerate(rows)
+    ]
+    assert bank._closed_run_funding_obligations_v2([], members) == (
+        "original_funding_posting_unattributed",
+    )

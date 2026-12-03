@@ -91,13 +91,24 @@ class NativeDemoNoTradeResultV1(BaseModel):
     invocation_id: str = Field(pattern=r"^[a-f0-9]{32}$", min_length=32, max_length=32)
     action: Literal["arm_execute", "entry_hold"]
     status: Literal["qualification_no_trade"] = "qualification_no_trade"
-    classification: Literal["original_gates_rejected"] = "original_gates_rejected"
+    classification: Literal[
+        "original_gates_rejected", "postpublication_recheck_rejected"
+    ] = "original_gates_rejected"
     decision: Literal["WAIT", "CANCEL", "NO_TRADE"]
     disarm_confirmed: Literal[True] = True
     risk_hold_retained: Literal[False] = False
     execution_complete: Literal[False] = False
     execution_authority: Literal[False] = False
     order_retry_authority: Literal[False] = False
+
+    @model_validator(mode="after")
+    def recheck_denial_cancels(self):
+        if (
+            self.classification == "postpublication_recheck_rejected"
+            and self.decision != "CANCEL"
+        ):
+            raise ValueError("native_demo_recheck_denial_requires_cancel")
+        return self
 
 
 class NativeDemoConfigureLeverageResultV1(BaseModel):

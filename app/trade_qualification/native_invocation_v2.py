@@ -6,9 +6,11 @@ accepted. Legacy final write guards remain unchanged. Final native transport
 requires its separate genuine same-task source and physical-write boundary.
 """
 
+from __future__ import annotations
+
 import sys as _native_sys
 from collections.abc import Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.demo_automation import native_caller_v2 as caller
@@ -34,8 +36,17 @@ class NativeCurrent55InvocationRootsV2:
     continuation: NativeInvocationRootsV2
 
 
+@dataclass(frozen=True, slots=True)
+class NativePostpublicationNoTradeV2:
+    """A retired R7 denial bound to the invocation's original issued owner."""
+
+    issued_owner: account.OwnedIssuedAccountRevisionV1 = field(repr=False)
+
+
 def _release(state):
     pending = state.pop("pending", None)
+    state.pop("original_issued_owner", None)
+    state.pop("original_candidate_binding", None)
     try:
         if pending is not None:
             pending.close()
@@ -114,12 +125,13 @@ def complete_owned_native_invocation_v2(
         "owner": original,
         "roots": roots,
         "protected_entry_purpose": _protected_entry_purpose,
+        "original_issued_owner": original_issued_account_owner,
     }
     try:
+        account_binding = candidate._OWNERS[original]["account_binding"]
+        state["original_candidate_binding"] = account_binding
         if caller_state is not None:
-            caller_state["protected_entry_candidate_binding"] = candidate._OWNERS[
-                original
-            ]["account_binding"]
+            caller_state["protected_entry_candidate_binding"] = account_binding
         state["pending"] = publication.publish_owned_native_candidate_v2(
             original, evidence_root=roots.evidence_root
         )
@@ -132,14 +144,30 @@ def complete_owned_native_invocation_v2(
 
 async def _run(state):
     try:
-        state["owner"] = await state["pending"]
+        published = await state["pending"]
+        state["owner"] = published
         state["pending"] = None
+        publication_sha256 = publication._OWNERS[published][
+            "facts"
+        ].publication.publication_sha256
         state["pending"] = recheck.capture_recheck_owned_native_v2(
-            state["owner"], roots=state["roots"].postpublication
+            published, roots=state["roots"].postpublication
         )
         state["owner"] = None
-        state["owner"] = await state["pending"]
+        outcome = await state["pending"]
         state["pending"] = None
+        if type(outcome) is recheck.NativeR7PreledgerDenialV2:
+            if (
+                outcome.original_candidate_binding
+                is not state["original_candidate_binding"]
+                or outcome.publication_owner is not published
+                or outcome.publication_sha256 != publication_sha256
+                or outcome.action != "CANCEL"
+                or outcome.execution_authority is not False
+            ):
+                raise ValueError("native_invocation_r7_denial_binding_changed")
+            return NativePostpublicationNoTradeV2(state["original_issued_owner"])
+        state["owner"] = outcome
         state["pending"] = ledger.begin_owned(
             state["owner"], _protected_entry_purpose=state["protected_entry_purpose"]
         )

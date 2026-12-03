@@ -520,7 +520,7 @@ def test_protected_hold_reconcile_is_bound_to_original_reservation_and_fresh_rea
 _NO_TRADE_DOM_PROBE = r"""
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const {script, config, armResult, holdResult} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const {script, config, armResult, holdResult, badResult, badAction} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const controls = new Map();
 const control = () => ({
   value:'', disabled:false, hidden:true, events:{},
@@ -589,17 +589,20 @@ function orderPhrases(holding) {
   assert.equal(get('holdPhrase').value, '');
   assert.equal(get('entryHold').disabled, false);
   assert.ok(get('resultMessage').textContent.includes('沒有風險預留或送單'));
-  orderPhrases(false);
-  await click('armExecute', [root+'/native/arm-execute',{...armResult, disarm_confirmed:false}]);
+  assert.ok(get('resultMessage').textContent.includes('G12 後複查判定取消'));
+  const badButton = badAction === 'entry-hold' ? 'entryHold' : 'armExecute';
+  orderPhrases(badAction === 'entry-hold');
+  await click(badButton, [root+'/native/'+badAction,badResult]);
   assert.equal(get('uncertain').hidden, false);
-  assert.equal(get('armExecute').disabled, true);
+  assert.equal(get(badButton).disabled, true);
   assert.equal(calls.filter(item => item.method === 'POST').length, 3);
   assert.equal(replies.length, 0);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
 
 
-def test_browser_accepts_only_exact_preledger_no_trade_and_refreshes_reads():
+@pytest.mark.parametrize("bad_case", ["invalid_disarm", "invalid_recheck_decision"])
+def test_browser_accepts_only_exact_preledger_no_trade_and_refreshes_reads(bad_case):
     _, _, script, _, config = rendered()
     node = shutil.which("node")
     if node is None:
@@ -608,7 +611,15 @@ def test_browser_accepts_only_exact_preledger_no_trade_and_refreshes_reads():
         invocation_id="a" * 32, action="arm_execute", decision="WAIT"
     )
     hold = NativeDemoNoTradeResultV1(
-        invocation_id="b" * 32, action="entry_hold", decision="CANCEL"
+        invocation_id="b" * 32,
+        action="entry_hold",
+        classification="postpublication_recheck_rejected",
+        decision="CANCEL",
+    )
+    bad_action, bad_result = (
+        ("arm-execute", {**arm.model_dump(), "disarm_confirmed": False})
+        if bad_case == "invalid_disarm"
+        else ("entry-hold", {**hold.model_dump(), "decision": "WAIT"})
     )
     result = subprocess.run(
         [node, "-e", _NO_TRADE_DOM_PROBE],
@@ -618,6 +629,8 @@ def test_browser_accepts_only_exact_preledger_no_trade_and_refreshes_reads():
                 "config": config,
                 "armResult": arm.model_dump(),
                 "holdResult": hold.model_dump(),
+                "badResult": bad_result,
+                "badAction": bad_action,
             }
         ),
         text=True,

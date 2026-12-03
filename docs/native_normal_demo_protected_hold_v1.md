@@ -35,6 +35,13 @@ response. An uncertain cleanup follows the emergency-stop path. The dashboard
 refreshes status and the journal after a confirmed result. Any new attempt
 requires a separate manual authorization.
 
+After G12, R7 can return a separate `CANCEL` before the ledger starts. The
+supported cases require verified stale source timestamps or an adverse
+executable price that fails net R/R while the unchanged candidate passes.
+The cancellation binds the original publication, requires independent
+readback of the denial evidence and uses the same durable Control release.
+An unknown reservation or order result retains its normal recovery path.
+
 `POST /api/demo-automation/native/reconcile` selects the original reservation and
 opens a new bounded DATA-only source. Open-position readback requires a distinct
 fresh read session after the retained capture. It binds the fresh parent order

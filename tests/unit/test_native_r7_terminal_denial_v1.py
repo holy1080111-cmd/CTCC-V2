@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace as Data
 
@@ -119,10 +120,18 @@ def _read_decision(root):
     return directory, raw, decode(raw), readback
 
 
-@pytest.mark.parametrize("late_write_failure", [False, True])
+@pytest.mark.parametrize(
+    ("late_write_failure", "future_reference", "release_failure"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
+)
 @pytest.mark.asyncio
-async def test_first_owned_stale_g1_denial_preserves_decision_and_original_error(
-    monkeypatch, tmp_path, late_write_failure
+async def test_first_owned_stale_g1_denial_requires_receipt_causality_and_release(
+    monkeypatch, tmp_path, late_write_failure, future_reference, release_failure
 ):
     state, facts, packet, g1, issued, scanned = _fixture(tmp_path, monkeypatch)
     root = state["published"]["root"]
@@ -136,12 +145,34 @@ async def test_first_owned_stale_g1_denial_preserves_decision_and_original_error
     issued.read_session, issued.private_client = object(), object()
     original_binding = object()
     state["published"]["candidate"] = {"account_binding": original_binding}
+    state["publication_owner"] = object()
     state["roots"] = Data(
         public_root=tmp_path / "public",
         public_account_proof_root=tmp_path / "public-proof",
         account_roots=object(),
     )
     released = []
+    data_context = Data(
+        market=Data(
+            received_at=_at(5),
+            ticker=Data(timestamp=_at(4)),
+            order_book=Data(timestamp=_at(4)),
+        ),
+        reference=Data(
+            source_time=_at(4), received_at=_at(7 if future_reference else 5)
+        ),
+        quote=Data(
+            ticker=_ticker("99.99", "100.01", 4),
+            mark=Data(exchange_data_return_at=_at(4)),
+            funding=Data(exchange_data_return_at=_at(4)),
+            capture_completed_at=_at(5),
+        ),
+    )
+
+    def release(actual):
+        released.append(actual)
+        if release_failure:
+            raise subject.NativeR7Error("synthetic_r7_retirement_failed")
 
     async def acquire(*_args, **_kwargs):
         return object()
@@ -160,9 +191,9 @@ async def test_first_owned_stale_g1_denial_preserves_decision_and_original_error
     monkeypatch.setattr(
         subject, "_scan_original_with_fresh_terminal_tokens", lambda *_: None
     )
-    monkeypatch.setattr(subject, "_public", lambda _: (packet, None))
+    monkeypatch.setattr(subject, "_public", lambda _: (packet, data_context))
     monkeypatch.setattr(subject, "_prefix_policy", lambda _: Data(data=object()))
-    monkeypatch.setattr(subject, "_release", lambda actual: released.append(actual))
+    monkeypatch.setattr(subject, "_release", release)
     monkeypatch.setattr(
         subject, "_register_postpublication_public_scan_v2", lambda _: None
     )
@@ -215,8 +246,22 @@ async def test_first_owned_stale_g1_denial_preserves_decision_and_original_error
     with pytest.raises(subject.NativeR7Error, match="^native_r7_current_g1_rejected$"):
         subject._evaluate(state)
     assert not (root / f"r7-denial-{_INVOCATION}").exists()
-    with pytest.raises(subject.NativeR7Error, match="^native_r7_current_g1_rejected$"):
-        await subject._capture(state)
+    if late_write_failure or future_reference or release_failure:
+        detail = (
+            "synthetic_r7_retirement_failed"
+            if release_failure
+            else "native_r7_current_g1_rejected"
+        )
+        with pytest.raises(subject.NativeR7Error, match=f"^{detail}$"):
+            await subject._capture(state)
+    else:
+        result = await subject._capture(state)
+        assert type(result) is subject.NativeR7PreledgerDenialV2
+        assert result.original_candidate_binding is original_binding
+        assert result.publication_owner is state["publication_owner"]
+        assert result.publication_sha256 == facts.publication.publication_sha256
+        assert result.code == "native_r7_current_g1_rejected"
+        assert result.action == "CANCEL" and result.execution_authority is False
     assert released == [state] and not state.get("issued", False)
     directory, raw, decision, marker = _read_decision(root)
     assert decision["category"] == "data_freshness"
@@ -236,6 +281,11 @@ async def test_first_owned_stale_g1_denial_preserves_decision_and_original_error
             == facts.publication.publication_sha256
         )
         assert marker["decision_readback_completed"] == _clock(7)
+        if not (future_reference or release_failure):
+            assert result.decision_sha256 == sha(raw)
+            assert result.readback_sha256 == sha(
+                (directory / "readback.json").read_bytes()
+            )
 
     before = {path.name: path.read_bytes() for path in directory.iterdir()}
     subject._publish_denial_packet(
@@ -300,6 +350,11 @@ async def test_counterfactual_keeps_cost_operands_fixed(
         for entry in (fixed.candidate_entry, executable)
     )
     assert scenarios[1].code == expected_code
+    assert subject._adverse_reference_failed_net_rr(scenarios, direction) is attributed
+    rejected_candidate = replace(scenarios[0], code="net_rr_below_minimum")
+    assert not subject._adverse_reference_failed_net_rr(
+        (rejected_candidate, scenarios[1]), direction
+    )
     subject._retain_terminal_denial(
         state,
         code="native_r7_fixed_economics_rejected",

@@ -202,6 +202,23 @@ async def test_native_no_trade_response_requires_exact_typed_preledger_result_an
         response = await client.post(path, headers={"X-CTCC-Token": TOKEN}, json=body)
         assert response.status_code == 200
         assert response.json() == result.model_dump()
+        recheck = NativeDemoNoTradeResultV1(
+            invocation_id="b" * 32,
+            action=expected_action,
+            classification="postpublication_recheck_rejected",
+            decision="CANCEL",
+        )
+        action.return_value = recheck
+        recheck_response = await client.post(
+            path, headers={"X-CTCC-Token": TOKEN}, json=body
+        )
+        assert recheck_response.status_code == 200
+        assert recheck_response.json() == recheck.model_dump()
+        action.return_value = recheck.model_copy(update={"decision": "WAIT"})
+        invalid_recheck = await client.post(
+            path, headers={"X-CTCC-Token": TOKEN}, json=body
+        )
+        assert invalid_recheck.status_code == 409
         action.return_value = result.model_copy(
             update={
                 "action": (

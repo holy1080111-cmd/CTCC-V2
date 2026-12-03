@@ -13,8 +13,9 @@ import json
 import os
 import sys as _native_sys
 from collections.abc import Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 from weakref import WeakKeyDictionary, finalize
 
@@ -63,6 +64,24 @@ _DENIAL_MAX_BYTES = 16 * 1024
 
 class NativeR7Error(ValueError):
     """Fixed rejections only; no raw source/private/path/SQL details."""
+
+
+@dataclass(frozen=True, slots=True)
+class NativeR7PreledgerDenialV2:
+    """A read-back R7 cancellation before the reservation path starts."""
+
+    original_candidate_binding: object = field(repr=False)
+    publication_owner: object = field(repr=False)
+    publication_sha256: str
+    decision_sha256: str
+    readback_sha256: str
+    code: Literal[
+        "native_r7_current_g1_rejected",
+        "native_r7_original_cost_quote_stale",
+        "native_r7_fixed_economics_rejected",
+    ]
+    action: Literal["CANCEL"] = field(default="CANCEL", init=False)
+    execution_authority: Literal[False] = field(default=False, init=False)
 
 
 def _deny(code="native_r7_unavailable"):
@@ -489,7 +508,7 @@ def _retain_terminal_denial(
         account.scan_issued_metadata_v1(
             state["account_binding"], raw, key=_ACCOUNT_KEY_V2
         )
-        _publish_denial_packet(
+        return _publish_denial_packet(
             published["root"],
             facts,
             invocation_id,
@@ -552,6 +571,53 @@ def _publish_denial_packet(root, facts, invocation_id, raw, *, barrier, binding)
                 or native._native_recheck_root_identity(root) != identity
             ):
                 raise ValueError("native_r7_denial_readback_failed")
+    return sha(raw), sha(receipt)
+
+
+def _causal_at(context, at):
+    """Distinguish expired evidence from a future source that also fails age."""
+    market_data, reference, quote = context.market, context.reference, context.quote
+    return (
+        market_data.ticker.timestamp <= market_data.received_at <= at
+        and market_data.order_book.timestamp <= market_data.received_at
+        and reference.source_time <= reference.received_at <= at
+        and all(
+            stamp <= at
+            for stamp in (
+                quote.ticker.source_generated_at,
+                quote.mark.exchange_data_return_at,
+                quote.funding.exchange_data_return_at,
+                quote.capture_completed_at,
+            )
+        )
+    )
+
+
+def _preledger_denial_data(state, code, digests):
+    _check(state)
+    _fresh_account(state)
+    published = state["published"]
+    return NativeR7PreledgerDenialV2(
+        original_candidate_binding=published["candidate"]["account_binding"],
+        publication_owner=state["publication_owner"],
+        publication_sha256=published["facts"].publication.publication_sha256,
+        decision_sha256=digests[0],
+        readback_sha256=digests[1],
+        code=code,
+    )
+
+
+def _adverse_reference_failed_net_rr(scenarios, direction):
+    candidate, executable = scenarios
+    return (
+        candidate.math_checks_passed is True
+        and executable.code == "net_rr_below_minimum"
+        and (
+            executable.entry > candidate.entry
+            if direction == "long"
+            else executable.entry < candidate.entry
+        )
+    )
 
 
 def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
@@ -559,7 +625,7 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
     original, _, previous, stamp = _check(state)
     issued = _fresh_account(state)
     _scan_original_with_fresh_terminal_tokens(state, original)
-    packet, _ = _public(state)
+    packet, captured_context = _public(state)
     at = utc_from_ns(stamp["utc_ns"]) if observed_at is None else observed_at
     if not state["published"]["facts"].receipt.completed_at < at < state["deadline"]:
         _deny("native_r7_cutoff_outside_original_window")
@@ -579,7 +645,7 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
     )
     if not g1.passed:
         if retain_denial and g1.gate.code == "stale_market_data":
-            _retain_terminal_denial(
+            digests = _retain_terminal_denial(
                 state,
                 code="native_r7_current_g1_rejected",
                 g1=g1,
@@ -587,6 +653,10 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
                 issued=issued,
                 at=at,
             )
+            if digests is not None and _causal_at(captured_context, at):
+                return _preledger_denial_data(
+                    state, "native_r7_current_g1_rejected", digests
+                )
         _deny("native_r7_current_g1_rejected")
     context = market.public_market_context_v2(
         packet, expected_bundle_sha256=packet.bundle_sha256, evaluated_at=at
@@ -700,7 +770,7 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
     )
     if not economics.quote_within_economics_policy_age_v2(packet, costs_policy, at):
         if retain_denial:
-            _retain_terminal_denial(
+            digests = _retain_terminal_denial(
                 state,
                 code="native_r7_original_cost_quote_stale",
                 g1=g1,
@@ -710,6 +780,10 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
                 context=context,
                 costs_policy=costs_policy,
             )
+            if digests is not None and _causal_at(context, at):
+                return _preledger_denial_data(
+                    state, "native_r7_original_cost_quote_stale", digests
+                )
         _deny("native_r7_original_cost_quote_stale")
     result = fixed.result
     current_fixed = _owned_fixed_v2.evaluate_owned_fixed_protection_v2(
@@ -763,7 +837,7 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
     )
     if not all(item.math_checks_passed for item in scenarios):
         if retain_denial:
-            _retain_terminal_denial(
+            digests = _retain_terminal_denial(
                 state,
                 code="native_r7_fixed_economics_rejected",
                 g1=g1,
@@ -774,6 +848,14 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
                 costs_policy=costs_policy,
                 scenarios=scenarios,
             )
+            if (
+                digests is not None
+                and _adverse_reference_failed_net_rr(scenarios, intent.direction)
+                and _causal_at(context, at)
+            ):
+                return _preledger_denial_data(
+                    state, "native_r7_fixed_economics_rejected", digests
+                )
         _deny("native_r7_fixed_economics_rejected")
     specs = [
         item
@@ -987,6 +1069,7 @@ def capture_recheck_owned_native_v2(owner, *, roots):
     )
     state = {
         "published": published,
+        "publication_owner": owner,
         "roots": roots,
         "task": asyncio.current_task(),
         "barrier": decode(published["facts"].barrier_json),
@@ -1061,6 +1144,10 @@ async def _capture(state):
             )
             _register_postpublication_public_scan_v2(state)
             evaluated = _evaluate(state, retain_denial=True)
+            if type(evaluated) is NativeR7PreledgerDenialV2:
+                # The finally block must retire both acquisitions and G12
+                # ownership before this value crosses the invocation boundary.
+                return evaluated
             state["prepared_proof"] = evaluated[-1]
             state["prepared_proof_sha256"] = sha(evaluated[-1])
             owner = object.__new__(OwnedNativePostpublicationR7V2)

@@ -60,6 +60,15 @@ be assigned wholesale to a UTC daily or rolling seven-day loss window merely
 because its final fill closes inside that window. Source-time cashflows and
 funding accrual coverage remain separate requirements for those risk totals.
 
+The current native Demo risk path uses the evaluated windows V2 policy. An
+original funding posting without a source-proven position association leaves
+daily and rolling seven-day net PnL unknown, even when there are no fills or
+the signed postings sum to zero. A reconciled closed run must explicitly show
+zero funding when attribution is unavailable. The original bill locators
+remain in the source bank. This policy never uses bill `ts` as an accrual
+timestamp. An initialized loss counter cannot override unresolved funding.
+Historical window receipts can still be replayed.
+
 All original account bill movements and unmatched position-history rows remain
 in the receipt, including foreign-currency bills. No unsupported movement or
 unjoined row disappears to make an account-wide loss window appear complete.

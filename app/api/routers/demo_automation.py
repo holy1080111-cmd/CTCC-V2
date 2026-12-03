@@ -211,8 +211,19 @@ def _check_no_trade_route(result, *, action: str):
         if type(result) is dict
         else getattr(result, "status", None)
     )
-    if status_value == "qualification_no_trade" and (
-        type(result) is not NativeDemoNoTradeResultV1 or result.action != action
+    if type(result) is NativeDemoNoTradeResultV1 and result.action == action:
+        try:
+            # model_copy(update=...) does not validate an existing Pydantic
+            # instance. Revalidate its actual fields before HTTP serialization.
+            return NativeDemoNoTradeResultV1.model_validate(result.model_dump())
+        except Exception:  # noqa: BLE001 - fixed refusal; never expose source data.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="native_demo_action_failed_or_unknown",
+            ) from None
+    if (
+        status_value == "qualification_no_trade"
+        or type(result) is NativeDemoNoTradeResultV1
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

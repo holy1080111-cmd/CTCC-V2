@@ -279,7 +279,7 @@ def derive_owned_finite_financial_values_v1(
     if not original_validated_at <= now < expiry:
         _deny("owned_financial_original_expiry")
     position_path._digest(original_prefix_sha256)
-    windows = bank._derive_evaluated_api_asof_windows_v1(
+    windows = bank._derive_evaluated_api_asof_windows_v2(
         population,
         scope=scope,
         original_validated_at=original_validated_at,
@@ -294,8 +294,8 @@ def derive_owned_finite_financial_values_v1(
     )
     document = decode(population.original_raw_bank.raw_source_json, bank.MAX_RAW_BYTES)
     if (
-        receipt["schema_version"] != bank.FINITE_EVALUATED_WINDOWS_SCHEMA_V1
-        or receipt["policy_sha256"] != bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1
+        receipt["schema_version"] != bank.FINITE_EVALUATED_WINDOWS_SCHEMA_V2
+        or receipt["policy_sha256"] != bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2
         or receipt["window_evaluated_at"] != now.isoformat()
         or core["index_head_sha256"] != document["index_head_sha256"]
     ):
@@ -505,7 +505,7 @@ def derive_owned_finite_financial_values_v1(
         actual_continuous_peak=None,
         cashflow_adjusted_peak=None,
         original_expires_at=expiry,
-        bank_window_policy_sha256=bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1,
+        bank_window_policy_sha256=bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2,
         current_source_reference=FiniteCurrentReferenceV1(
             **measurement.observed.reference_document(reference)
         ),
@@ -555,7 +555,7 @@ def _checked_finite_evaluation_v1(claims, *, evaluated_at):
         != finite_risk_policy_sha256_v1(claims.risk_policy)
         or not financial.available_at <= now < financial.original_expires_at
         or financial.bank_window_policy_sha256
-        != bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1
+        != bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2
         or financial.measured_hwm_policy_sha256 != measurement.POLICY_SHA256
     ):
         _deny("owned_financial_evaluation_window_or_policy_changed")

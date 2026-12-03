@@ -43,7 +43,7 @@ def _complete_DATA(claims):
     }
     financial = _copy(
         claims.financial,
-        bank_window_policy_sha256=bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1,
+        bank_window_policy_sha256=bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V2,
         measured_hwm_policy_sha256=owned.measurement.POLICY_SHA256,
     )
     authority = _copy(
@@ -177,6 +177,21 @@ def test_G11_evaluation_cannot_reuse_a_precomputed_other_window(finite_claims):
         )
 
 
+def test_G11_refuses_legacy_window_policy_with_unchecked_funding(finite_claims):
+    claims = _complete_DATA(finite_claims)
+    legacy = _copy(
+        claims,
+        financial=_copy(
+            claims.financial,
+            bank_window_policy_sha256=bank.FINITE_EVALUATED_WINDOWS_POLICY_SHA256_V1,
+        ),
+    )
+    with pytest.raises(
+        owned.OwnedFinancialValuesError, match="evaluation_window_or_policy_changed"
+    ):
+        _evaluate(legacy)
+
+
 def test_configured_selector_uses_existing_settings_and_hard_ceiling():
     settings = Settings(
         _env_file=None,
@@ -234,6 +249,50 @@ async def test_actual_original_source_windows_recompute_week_at_G11_time(monkeyp
     assert old_document["schema_version"] == bank.WINDOW_OPERANDS_SCHEMA_V3
     assert "window_evaluated_at" not in old_document
     assert old.account_complete is old.execution_authority is False
+
+
+@pytest.mark.asyncio
+async def test_funding_only_history_does_not_certify_zero_loss(monkeypatch):
+    population, current, checked, positions = await original._asof_source_values(
+        monkeypatch
+    )
+    at = original.source.original.NOW
+    funding = next(
+        item
+        for item in original._complete_trade_members(
+            at - timedelta(seconds=240), at - timedelta(seconds=180)
+        )
+        if item["raw"].get("type") == "8"
+    )
+    funding["raw"]["balChg"] = funding["raw"]["pnl"] = "-1"
+    funding["row_sha256"] = bank.sha(bank.canonical(funding["raw"]))
+    # The fixture keeps the captured source joins and varies only the inert
+    # financial row input. Neither result is an acquired account capability.
+    observed = original._inert_vector(population, [funding])
+    kwargs = {
+        "scope": original.source.original.SCOPE,
+        "original_validated_at": checked,
+        "evaluated_at": checked,
+        "held_current_record": current,
+        "original_position_source": positions,
+    }
+    legacy = bank.decode(
+        bank._derive_evaluated_api_asof_windows_v1(observed, **kwargs).receipt_json
+    )
+    current_receipt = bank.decode(
+        bank._derive_evaluated_api_asof_windows_v2(observed, **kwargs).receipt_json
+    )
+    assert "funding_posting_missing_obligations" not in legacy
+    assert current_receipt["funding_posting_missing_obligations"] == [
+        "original_funding_posting_unattributed"
+    ]
+    for window in ("UTC_day", "rolling_7d"):
+        assert legacy["source_windows"][window]["exact_full_net_PnL"] == ["0", "1"]
+        assert current_receipt["source_windows"][window]["exact_full_net_PnL"] is None
+        assert current_receipt["source_windows"][window]["posted_bill_debit"] == [
+            "1",
+            "1",
+        ]
 
 
 @pytest.mark.asyncio
@@ -508,8 +567,10 @@ async def test_counter_DATA_cannot_change_original_immutable_row_column(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_inert_counter_vector_preserves_pre_epoch_daily_and_weekly_loss(
+@pytest.mark.parametrize("funded", [False, True])
+async def test_inert_counter_vector_retains_pre_epoch_loss_or_unknown_funding(
     monkeypatch,
+    funded,
 ):
     # Explicit arithmetic component after original source fixtures; these
     # replaced numerical rows/core receipts are NOT native source evidence.
@@ -519,16 +580,19 @@ async def test_inert_counter_vector_preserves_pre_epoch_daily_and_weekly_loss(
     at = original.source.original.NOW
     opened, closed = at - timedelta(seconds=240), at - timedelta(seconds=180)
     members = original._complete_trade_members(opened, closed)
+    if not funded:
+        members = [item for item in members if item["raw"].get("type") != "8"]
+    gross, exit_price = ("-3", "97") if funded else ("-4", "96")
     for member in members:
         row = member["raw"]
         if member["family"] == "fills":
             row["fillSz"] = "100"
             if row["side"] == "sell":
-                row["fillPx"], row["fillPnl"] = "97", "-3"
+                row["fillPx"], row["fillPnl"] = exit_price, gross
         elif row["type"] == "2":
             row["sz"] = "100"
             if row["subType"] == "4":
-                row["px"], row["pnl"], row["balChg"] = "97", "-3", "-3"
+                row["px"], row["pnl"], row["balChg"] = exit_price, gross, gross
         else:
             row["balChg"] = "-1"
         member["row_sha256"] = bank.sha(bank.canonical(row))
@@ -536,7 +600,10 @@ async def test_inert_counter_vector_preserves_pre_epoch_daily_and_weekly_loss(
     core = bank.decode(changed.original_raw_bank.financial_facts.receipt_json)
     run = original._run(1, closed, -4, members[0]["identity_sha256"])
     run["opened_at_execution"] = opened.isoformat()
-    run["position_funding_total"] = {"numerator": "-1", "denominator": "1"}
+    run["position_funding_total"] = {
+        "numerator": "-1" if funded else "0",
+        "denominator": "1",
+    }
     run["original_fill_rows"] = [
         {
             "identity_sha256": member["identity_sha256"],
@@ -584,13 +651,28 @@ async def test_inert_counter_vector_preserves_pre_epoch_daily_and_weekly_loss(
         original_prefix_sha256=core["index_head_sha256"],
         policy_counter_initialization=initialized,
     )
-    assert value.financial.current_loss_streak_upper_bound == 0
     assert value.financial.original_start_seed is None
-    assert (
-        value.financial.daily_net_pnl
-        == value.financial.weekly_net_pnl
-        == codec.ExactRatioV1(numerator="-4", denominator="1")
-    )
+    result = bank.decode(value.original_window_receipt_json)
+    assert result["schema_version"] == bank.FINITE_EVALUATED_WINDOWS_SCHEMA_V2
+    if funded:
+        assert value.financial.daily_net_pnl is value.financial.weekly_net_pnl is None
+        assert value.financial.current_loss_streak_upper_bound is None
+        assert (
+            "original_funding_posting_unattributed"
+            in value.financial.missing_obligations
+        )
+        assert result["source_windows"]["UTC_day"]["exact_full_net_PnL"] is None
+        assert (
+            "original_funding_posting_unattributed"
+            in result["funding_posting_missing_obligations"]
+        )
+    else:
+        assert value.financial.current_loss_streak_upper_bound == 0
+        assert (
+            value.financial.daily_net_pnl
+            == value.financial.weekly_net_pnl
+            == codec.ExactRatioV1(numerator="-4", denominator="1")
+        )
     assert value.financial.measured_hwm_window_started_at == started
     assert value.account_complete is value.execution_authority is False
 
