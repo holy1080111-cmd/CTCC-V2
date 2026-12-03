@@ -75,6 +75,18 @@ _OWNER_READER_PAIR58_V3_MEASUREMENT = (
     "2f6bcf50947ba7e883cc5d71d0a32c258c072cdf7eb49c089e52300f033ad45f",
 )
 _V3_SOURCE_MANIFEST = "1ec4ac32855dc042f49446d8d62553ea2c360b9ed0e2a47c1985111a067cf29c"
+
+_REVIEWED_OWNER_READER_PAIR58_V4 = (
+    "e27ea4f7ff2577b81d3f6d920436f8054266629846549e074fed9ef1668d9a04",
+    "d4023531e6ad4fb953ca6aa37820c5abe426dac5bf079e92856575b4b412431c",
+)
+# 22b3bd4a eight-session TLS measurement. Exact broker receipt:
+# 1488cefd9908bec57c6fa1cbed8e3c2766f05f99ff8b92e098ac041679934a.
+_OWNER_READER_PAIR58_V4_MEASUREMENT = (
+    "scripts/db0056_owner_reference_43465801180/source58-reader-successor-22b3bd4a.json",
+    "72084eb564abe348e790cb1f854e19ee7bb028fa2b8ace958b6061bcdb19076a",
+)
+_V4_SOURCE_MANIFEST = "5582fab4b70330fd1702139b56082e369ae35147d764cec285a85fb87c8cd2b0"
 _V3_CHANGED_OBSERVERS = frozenset(
     {
         "app/core/native_role_preflight_0056_full_diagnostic_v1.py",
@@ -104,8 +116,10 @@ def _owner_reader_measurement58(reader_hashes):
         return None
     if reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V2:
         return _OWNER_READER_PAIR58_V2_MEASUREMENT
-    _need(reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V3)
-    return _OWNER_READER_PAIR58_V3_MEASUREMENT
+    if reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V3:
+        return _OWNER_READER_PAIR58_V3_MEASUREMENT
+    _need(reader_hashes == _REVIEWED_OWNER_READER_PAIR58_V4)
+    return _OWNER_READER_PAIR58_V4_MEASUREMENT
 
 
 def _read_owner_reader_measurement58(source, measurement):
@@ -116,13 +130,19 @@ def _read_owner_reader_measurement58(source, measurement):
 
 
 def _successor_observer_pins(source, reader_hashes):
-    raw = _read_owner_reader_measurement58(source, _OWNER_READER_PAIR58_V3_MEASUREMENT)
+    measurement = _owner_reader_measurement58(reader_hashes)
+    if measurement == _OWNER_READER_PAIR58_V3_MEASUREMENT:
+        expected_manifest = _V3_SOURCE_MANIFEST
+    else:
+        _need(measurement == _OWNER_READER_PAIR58_V4_MEASUREMENT)
+        expected_manifest = _V4_SOURCE_MANIFEST
+    raw = _read_owner_reader_measurement58(source, measurement)
     value = read_evidence_json(raw)
     _need(
         type(value) is dict
         and canonical(value) == raw
         and value["schema"] == "ctcc.source58.owner_reader_isolation_compatibility.v2"
-        and value["source_manifest_sha256"] == _V3_SOURCE_MANIFEST
+        and value["source_manifest_sha256"] == expected_manifest
         and value["execution_authority"] is False
     )
     pins = value["reviewed_observer_sha256"]
@@ -160,7 +180,11 @@ def _verified_historical_owner_source58(source):
     measurement = _owner_reader_measurement58(measured_readers)
     pins = (
         _successor_observer_pins(source, measured_readers)
-        if measurement == _OWNER_READER_PAIR58_V3_MEASUREMENT
+        if measurement
+        in (
+            _OWNER_READER_PAIR58_V3_MEASUREMENT,
+            _OWNER_READER_PAIR58_V4_MEASUREMENT,
+        )
         else _REVIEWED_SOURCE58_FILES
     )
     _need(

@@ -37,6 +37,7 @@ def test_source58_owner_readers_require_a_complete_reviewed_pair():
     legacy = tuple(subject._REVIEWED_SOURCE58_FILES[path] for path in paths)
     revised = subject._REVIEWED_OWNER_READER_PAIR58_V2
     successor = subject._REVIEWED_OWNER_READER_PAIR58_V3
+    current = subject._REVIEWED_OWNER_READER_PAIR58_V4
     assert subject._owner_reader_measurement58(legacy) is None
     assert (
         subject._owner_reader_measurement58(revised)
@@ -46,10 +47,15 @@ def test_source58_owner_readers_require_a_complete_reviewed_pair():
         subject._owner_reader_measurement58(successor)
         == subject._OWNER_READER_PAIR58_V3_MEASUREMENT
     )
+    assert (
+        subject._owner_reader_measurement58(current)
+        == subject._OWNER_READER_PAIR58_V4_MEASUREMENT
+    )
     for mismatched in (
         (legacy[0], revised[1]),
         (revised[0], legacy[1]),
         (legacy[0], successor[1]),
+        (legacy[0], current[1]),
         ("0" * 64, revised[1]),
     ):
         with pytest.raises(subject.HistoricalOwnerSource0058Error):
@@ -59,7 +65,7 @@ def test_source58_owner_readers_require_a_complete_reviewed_pair():
 def test_revised_source58_reader_pair_requires_its_exact_reviewed_measurement(
     monkeypatch,
 ):
-    measurement_path, _ = subject._OWNER_READER_PAIR58_V3_MEASUREMENT
+    measurement_path, _ = subject._OWNER_READER_PAIR58_V4_MEASUREMENT
     original_read = subject.previous._read
     seen = []
 
@@ -80,6 +86,7 @@ def test_revised_source58_reader_pair_requires_its_exact_reviewed_measurement(
     (
         subject._OWNER_READER_PAIR58_V2_MEASUREMENT,
         subject._OWNER_READER_PAIR58_V3_MEASUREMENT,
+        subject._OWNER_READER_PAIR58_V4_MEASUREMENT,
     ),
 )
 def test_each_reader_measurement_rejects_changed_bytes(monkeypatch, measurement):
