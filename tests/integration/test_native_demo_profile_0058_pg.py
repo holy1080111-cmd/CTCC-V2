@@ -1,4 +1,4 @@
-"""Actual isolated TLS DB0058 Demo graph; no venue, credential or order.
+"""Actual isolated TLS DB0058 Demo and stopped DB0061 recovery graphs.
 
 This case is authored for the explicit hosted lab. Collection is not execution.
 It creates a UUID-named disposable database and three roles, grants the unchanged
@@ -7,13 +7,17 @@ It creates a UUID-named disposable database and three roles, grants the unchange
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -24,6 +28,7 @@ from app.core.native_role_witness_0056_v1 import (
 from app.database.models.demo_automation import DemoAutomationState
 from app.database.models.okx_demo import OkxDemoSyncCheckpoint
 from app.database.repositories import native_issuer_transaction as issuer
+from app.database.repositories import native_leverage_configuration_cold_0061_v1 as cold
 from app.database.repositories import native_leverage_configuration_v55 as configuration
 from app.database.repositories import qualification_native_checkpoint_v2 as checkpoint
 from app.database.repositories.account_capture_journal import (
@@ -1270,6 +1275,286 @@ async def _assert_flat_configuration_after_commit(
                 await session.scalar(text(f"SELECT count(*) FROM public.{table}"))
                 == expected
             )
+
+
+async def _prepare_cold_configuration(monkeypatch, context, intent):
+    binding = object()
+    key = actor._REPOSITORY_KEY_V1
+
+    def replay(actual, *, key):
+        assert actual is binding and key is configuration._SOURCE_KEY_V1
+        context.sampled_at = datetime.now(UTC)
+        return context
+
+    with monkeypatch.context() as process:
+        process.setattr(
+            actor, "_replay_native_leverage_configuration_repository_v1", replay
+        )
+        process.setattr(configuration, "_EVENTS", {})
+        process.setattr(configuration, "_READBACKS", {})
+        committed = await configuration.insert_configuration_intent_v1(
+            binding, intent, key=key
+        )
+        prepared = await configuration.read_configuration_commit_v1(committed, key=key)
+        assert configuration._replay_configuration_readback_v1(prepared, key=key) == (
+            binding,
+            prepared,
+        )
+        assert prepared.attempt_row_json is prepared.result_row_json is None
+        assert prepared.write_metadata[8] != prepared.read_metadata[8]
+    return prepared
+
+
+async def _cold_configuration_database_expiry(owner, deadline):
+    clock = text("SELECT pg_catalog.clock_timestamp()")
+    async with owner.connect() as connection:
+        now = await connection.scalar(clock)
+        remaining = (deadline - now).total_seconds()
+        assert remaining <= control.LEASE_SECONDS
+        await asyncio.sleep(max(0, remaining) + 0.05)
+        assert await connection.scalar(clock) > deadline
+
+
+def _deny_cold_configuration_downgrade(connection, script):
+    context = MigrationContext.configure(
+        connection, opts={"fn": lambda heads, _: script._downgrade_revs("0060", heads)}
+    )
+    assert context.get_current_heads() == ("0061",)
+    with Operations.context(context), context.begin_transaction():
+        context.run_migrations()
+
+
+async def _cold_configuration_storage(connection):
+    intent = (
+        (
+            await connection.execute(
+                text(f"SELECT * FROM public.{configuration_schema.INTENT_TABLE}")
+            )
+        )
+        .mappings()
+        .one()
+    )
+    result = (
+        (
+            await connection.execute(
+                text(f"SELECT * FROM public.{configuration_schema.RESULT_TABLE}")
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    for table in (
+        configuration_schema.ATTEMPT_TABLE,
+        "qualification_reservations",
+        "qualification_submission_outcomes",
+        "demo_collector_issued_account_revisions",
+        "native_live_reservations_v1",
+        "okx_demo_order_state",
+        "okx_demo_algo_order_state",
+        "okx_demo_position_state",
+    ):
+        assert (
+            await connection.scalar(text(f"SELECT count(*) FROM public.{table}")) == 0
+        )
+    return (
+        decode(configuration._row(dict(intent), configuration._INTENT_NAMES)),
+        None
+        if result is None
+        else decode(configuration._row(dict(result), configuration._RESULT_NAMES)),
+    )
+
+
+async def _upgrade_retained_cold_configuration(owner, names, owner61):
+    from scripts import native_owner_upgrade_0059_v1 as owner59
+
+    old = owner59.owner_tools.old
+    script = owner61._script()
+    async with owner.begin() as connection:
+        for sql in old._READBACK_SETTINGS:
+            await connection.exec_driver_sql(sql)
+        actual = tuple((await connection.execute(owner59.route._PROFILE_SQL)).one())
+        role_oids = tuple(
+            [
+                await connection.scalar(
+                    text(
+                        "SELECT oid::bigint FROM pg_catalog.pg_roles WHERE rolname=:name"
+                    ),
+                    {"name": name},
+                )
+                for name in names
+            ]
+        )
+    assert actual[2].startswith("ctcc_demo58_") and owner.url.password is None
+    assert actual[7] is True and actual[9:11] == ("on", "0058")
+    # This operates on the reviewed graph inside the disposable lab only. The
+    # owner CLI additionally verifies an external archive and separate consent.
+    pins = owner61.OwnerProfileUpgrade0061PinsV1(
+        "a" * 40,
+        "b" * 40,
+        "c" * 64,
+        owner59.route.OwnerRoutePinsV1(
+            sha((ROOT / "MANIFEST.sha256").read_bytes()),
+            os.environ["CTCC_DEVVAL_CUSTODY_TEST_TLS_CA_SHA256"],
+            sha(actual[11].encode("ascii")),
+            owner.url.host,
+            owner.url.port or 5432,
+            actual[2],
+            actual[0],
+            actual[5],
+            actual[4],
+            "0058",
+        ),
+        names,
+        role_oids,
+    )
+    before = await owner61._observe(owner, pins, script)
+    assert before["head"] == "0058" and before["retained_prepared_count"] == 1
+    async with old._marker_checked_v2(owner, pins) as connection:
+        baseline, old_result = await _cold_configuration_storage(connection)
+        assert old_result is None and baseline["phase"] == "prepared"
+    installed = await owner61._commit_once(owner, pins, script, before)
+    assert installed["head"] == "0061"
+    assert installed["retained_prepared_count"] == 1
+    assert installed["retained_prepared_sha256"] == before["retained_prepared_sha256"]
+    assert (
+        installed["retained_uncertain_count"] == before["retained_uncertain_count"] == 0
+    )
+    installed_pins = replace(pins, route=replace(pins.route, database_head="0061"))
+    assert await owner61._observe(owner, installed_pins, script) == installed
+    async with old._marker_checked_v2(owner, installed_pins) as connection:
+        assert await _cold_configuration_storage(connection) == (baseline, None)
+    return script, pins, baseline
+
+
+async def test_actual0058_prepared_leverage_cold_recovery_at_0061(
+    _actual58_demo_lab, monkeypatch
+):
+    """Persist under 0058, abandon process handles, restore only the no-send ledger."""
+    from scripts import native_owner_upgrade_0061_v1 as owner61
+
+    owner, selected, names = _actual58_demo_lab
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0058
+    )
+    lineage, _ = await _flat_configuration_lineage(monkeypatch, owner, selected)
+    context, intent, lineage_data = await _flat_configuration_context(
+        selected, roles, lineage, target=5
+    )
+    prepared = await _prepare_cold_configuration(monkeypatch, context, intent)
+    scope, intent_id = lineage.scope, sha(intent)
+    saved = decode(prepared.intent_row_json)
+    original = context.source_view.control_state
+    assert saved["intent_id"] == intent_id and saved["phase"] == "prepared"
+    assert saved["db_role_oid"] == lineage_data["db_role_oid"]
+
+    repository = DemoControlRepository0056V1(
+        selected,
+        roles=roles,
+        scope=original.scope,
+        clock=lambda: datetime.now(UTC),
+        profile=profiles.DB0058,
+    )
+    stopped = await repository.latch_stop(original.scope, command_id="9" * 64)
+    assert stopped.state.emergency_stop is True
+    assert stopped.state.revision == original.revision + 1
+    assert stopped.state.arm_request_id is stopped.state.arm_expires_at is None
+    assert stopped.state.owner_sha256 == original.owner_sha256
+    assert stopped.state.owner_epoch == original.owner_epoch
+    assert (
+        await DemoAutomationRepository(selected.writer_factory).latch_emergency_stop(
+            "isolated_prepared_configuration_restart"
+        )
+        == 2
+    )
+    await _cold_configuration_database_expiry(
+        owner, max(context.source_view.original_expires_at, stopped.state.lease_until)
+    )
+
+    script, pins, retained = await _upgrade_retained_cold_configuration(
+        owner, names, owner61
+    )
+    assert retained == saved
+    with pytest.raises(cold.NativeLeverageColdConfigurationRefused):
+        await cold.reconcile_expired_prepared_leverage_configuration_0061_v1(
+            selected, roles, scope, intent_id
+        )
+    cold_roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0061
+    )
+    assert cold_roles.observation.database_head == "0061"
+    assert cold_roles.startup_admission is cold_roles.execution_authority is False
+    assert saved["db_role_oid"] == pins.role_oids[0]
+    accepted = await cold.reconcile_expired_prepared_leverage_configuration_0061_v1(
+        selected, cold_roles, scope, intent_id
+    )
+    observed = await cold.observe_expired_prepared_leverage_configuration_0061_v1(
+        selected, cold_roles, scope, intent_id
+    )
+    assert accepted.intent_id == observed.intent_id == intent_id
+    assert accepted.result_id == observed.result_id
+    assert accepted.classification == observed.classification == "not_sent"
+    assert accepted.ledger_revision == observed.ledger_revision == 2
+    assert (
+        accepted.control_event_sha256
+        == observed.control_event_sha256
+        == stopped.event_sha256
+    )
+    assert accepted.result_recorded_at == observed.result_recorded_at
+    assert accepted.result_recorded_at <= accepted.observed_at <= observed.observed_at
+    assert (
+        accepted.account_complete
+        is accepted.execution_authority
+        is accepted.order_retry_authority
+        is False
+    )
+    with pytest.raises(cold.NativeLeverageColdConfigurationRefused):
+        await cold.reconcile_expired_prepared_leverage_configuration_0061_v1(
+            selected, cold_roles, scope, intent_id
+        )
+    async with owner.begin() as connection:
+        prepared_after, result = await _cold_configuration_storage(connection)
+        assert prepared_after == {
+            **saved,
+            "phase": "not_sent",
+            "latest_result_sequence": 1,
+        }
+        assert result is not None
+        assert (result["result_id"], result["attempt_id"], result["db_role_oid"]) == (
+            accepted.result_id,
+            None,
+            saved["db_role_oid"],
+        )
+        assert result["db_transaction_id"] not in (
+            prepared.write_metadata[8],
+            prepared.read_metadata[8],
+        )
+        assert sha(result["result_json"].encode("utf-8")) == accepted.result_id
+        assert (
+            decode(result["result_json"].encode("utf-8"))["cold_recovery_schema"]
+            == cold.schema.COLD_RECOVERY_SCHEMA
+        )
+        assert (
+            await connection.scalar(
+                text(
+                    "SELECT public.qualification_leverage_configuration_blocked_v55('demo', :uid)"
+                ),
+                {"uid": scope.account_id},
+            )
+            is False
+        )
+    with pytest.raises(
+        ValueError, match="configuration61_preserve_cold_recovery_history"
+    ):
+        async with owner.begin() as connection:
+            await connection.run_sync(_deny_cold_configuration_downgrade, script)
+    async with owner.begin() as connection:
+        assert (
+            await connection.scalar(
+                text("SELECT version_num FROM public.alembic_version")
+            )
+            == "0061"
+        )
+        assert await _cold_configuration_storage(connection) == (prepared_after, result)
 
 
 async def test_actual0058_native_g12_custody_six_sessions_keep_real_head(

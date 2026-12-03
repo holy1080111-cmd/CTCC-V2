@@ -359,7 +359,7 @@ def _utc(value):
     return control.utc(datetime.fromisoformat(value))
 
 
-def _validate_local(document):
+def _validate_stopped_local_state(document):
     _need(
         type(document) is dict
         and set(document) == {"now", "controls", "automation", "counts"}
@@ -419,6 +419,10 @@ def _validate_local(document):
         and last is not None
         and _utc(first) <= _utc(last) <= now
     )
+
+
+def _validate_local(document):
+    _validate_stopped_local_state(document)
     _need(
         type(document["counts"]) is dict
         and set(document["counts"]) == set(_COUNTS)

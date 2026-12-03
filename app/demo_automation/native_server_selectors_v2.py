@@ -53,6 +53,7 @@ _RUNTIME_CONTROLLED = object()
 _RUNTIME_HISTORY = object()
 _RUNTIME_RECOVERY = object()
 _RUNTIME_RESTART_STOP_0059 = object()
+_CONFIGURATION_RECOVERY_0061 = object()
 _RECOVERY_0056 = object()
 _ROUTE_ARTIFACT_NAME = "configured_demo_official_route_evidence_v2.json"
 _ROUTE_ARTIFACT_SHA = "426a0fe117bc756e2c8c2c850f5658134966e8be785d1f2aca46e4ed0e0d7544"
@@ -243,7 +244,13 @@ def _record(selection):
         _server_settings_pin(state["settings"]) == state["server_settings_pin"],
         "native_demo_selector_server_database_settings_changed",
     )
-    if state.get("database_profile") is profiles.DB0059:
+    profile = state.get("database_profile")
+    _need(
+        (profile is profiles.DB0061)
+        == (state["purpose_0056"] is _CONFIGURATION_RECOVERY_0061),
+        "native_demo_configuration_recovery_profile_refused",
+    )
+    if profile in (profiles.DB0059, profiles.DB0061):
         _require_recovery_only_policy_0059(state["settings"])
     _need(
         _route_artifact() == state["evidence"].route_artifact_json,
@@ -348,6 +355,7 @@ async def select_configured_demo_identity_v2(
                         _RUNTIME_HISTORY,
                         _RUNTIME_RECOVERY,
                         _RUNTIME_RESTART_STOP_0059,
+                        _CONFIGURATION_RECOVERY_0061,
                     )
                 )
                 and not source_only_role_preflight
@@ -359,6 +367,13 @@ async def select_configured_demo_identity_v2(
         artifact = _route_artifact()
         factories = select_configured_native_demo_factories_v2()
         database_profile = profiles.DB0056
+        if _source_use is _CONFIGURATION_RECOVERY_0061:
+            _require_recovery_only_policy_0059(settings)
+            head = await _observe_runtime_database_head_v2(
+                factories, configuration_recovery=True
+            )
+            _need(head == "0061", "native_demo_configuration_recovery_profile_refused")
+            database_profile = profiles.DB0061
         if any(
             _source_use is purpose
             for purpose in (
@@ -427,7 +442,7 @@ async def select_configured_demo_identity_v2(
             and _server_settings_pin(settings) == server_pin,
             "native_demo_selector_settings_changed_before_get",
         )
-        if database_profile is profiles.DB0059:
+        if database_profile in (profiles.DB0059, profiles.DB0061):
             _require_recovery_only_policy_0059(settings)
         prepare_demo_config_reader_v2()
         before = native_stamp()
@@ -495,6 +510,8 @@ async def select_configured_demo_identity_v2(
                         if _source_use is _RECOVERY_0056
                         else "configured_demo_restart_stop_selector_0059"
                         if _source_use is _RUNTIME_RESTART_STOP_0059
+                        else "configured_demo_configuration_recovery_selector_0061"
+                        if _source_use is _CONFIGURATION_RECOVERY_0061
                         else "configured_demo_route_selector_v2"
                     ),
                     "route_artifact_sha256": _ROUTE_ARTIFACT_SHA,
@@ -612,9 +629,15 @@ async def _source_roles_before_get_0056(factories, *, profile=profiles.DB0056):
     return roles
 
 
-async def _observe_runtime_database_head_v2(factories):
+async def _observe_runtime_database_head_v2(factories, *, configuration_recovery=False):
     """Choose a strict verifier from actual SQL; this DATA grants no authority."""
     _need(type(factories) is ConfiguredNativeDemoFactoriesV2)
+    _need(type(configuration_recovery) is bool)
+    permitted_heads = (
+        ("0061",)
+        if configuration_recovery
+        else ("0055", "0056", "0057", "0058", "0059")
+    )
     writer = factories.writer_factory
     _need(runtime._configured_factory(writer))
     pin = history._factory_pin(writer)
@@ -634,7 +657,7 @@ async def _observe_runtime_database_head_v2(factories):
         _need(
             len(rows) == 1
             and type(rows[0]) is str
-            and rows[0] in ("0055", "0056", "0057", "0058", "0059")
+            and rows[0] in permitted_heads
             and history._factory_pin(writer) == pin,
             "native_demo_runtime_database_profile_refused",
         )
@@ -679,6 +702,18 @@ async def _select_configured_demo_runtime_restart_identity_0059_v1(
     )
 
 
+async def select_demo_configuration_recovery_0061_v1(
+    *, private_client, read_session, instrument_ids
+):
+    """Own a fresh signed account identity for the stopped configuration ledger."""
+    return await select_configured_demo_identity_v2(
+        private_client=private_client,
+        read_session=read_session,
+        instrument_ids=instrument_ids,
+        _source_use=_CONFIGURATION_RECOVERY_0061,
+    )
+
+
 def _runtime_selection_database_head_v2(selection, *, history_only=False):
     """Read the original same-task registered purpose, never a success flag."""
     from app.core.native_role_witness_0056_v1 import RestrictedNativeRoles0056WitnessV1
@@ -711,7 +746,7 @@ def _profile_for_original_roles_0056(roles):
     _need(
         type(roles) is RestrictedNativeRoles0056WitnessV1
         and type(roles.observation) is old.RestrictedNativeRoles0056ObservationV1
-        and roles.observation.database_head in ("0056", "0057", "0058", "0059"),
+        and roles.observation.database_head in ("0056", "0057", "0058", "0059", "0061"),
         "native_demo_selector_database_profile_refused",
     )
     profile = profiles.from_head(roles.observation.database_head)

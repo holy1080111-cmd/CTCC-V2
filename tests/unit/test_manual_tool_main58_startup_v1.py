@@ -88,6 +88,7 @@ async def test_unknown_head_never_exposes_manual_journal_or_ready(monkeypatch, h
     (
         ("0059", "ctcc_db0059_requires_recovery_only_profile"),
         ("0060", "ctcc_db0060_requires_report_only_profile"),
+        ("0061", "ctcc_db0061_requires_configuration_recovery_profile"),
     ),
 )
 async def test_general_venue_lifespan_cannot_open_non_trading_head(

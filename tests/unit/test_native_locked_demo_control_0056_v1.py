@@ -386,3 +386,27 @@ async def test_reporting_only_database_refuses_held_control_before_observation(
         ):
             pytest.fail("reporting profile reached held control")
     assert scenario.events == []
+
+
+@pytest.mark.parametrize(
+    "profile,purpose",
+    (
+        ("0058", subject.NativeWriterControlPurpose0056.COLD_CONFIGURATION),
+        ("0061", subject.NativeWriterControlPurpose0056.RECOVERY_STOP),
+        ("0061", subject.NativeWriterControlPurpose0056.PREPARE_OBSERVATION),
+    ),
+)
+async def test_recovery_control_requires_its_own_head_and_purpose(
+    scenario, profile, purpose
+):
+    with pytest.raises(subject.NativeLockedDemoControl0056Error):
+        async with subject.held_native_writer_control_0056_v1(
+            scenario.selected,
+            scenario.session,
+            _SCOPE,
+            roles=_ROLES,
+            purpose=purpose,
+            profile=subject.profiles.from_head(profile),
+        ):
+            pytest.fail("wrong profile or purpose reached held control")
+    assert scenario.events == []

@@ -90,7 +90,7 @@ class RestrictedNativeRoles0056ObservationV1:
     raw_custody_catalog_sha256: str
     granted_inherited_acl_shape_sha256: str
     schema: str = field(default="ctcc.native_only.restricted0056_role_observation.v1")
-    database_head: Literal["0056", "0057", "0058", "0059", "0060"] = field(
+    database_head: Literal["0056", "0057", "0058", "0059", "0060", "0061"] = field(
         default="0056"
     )
     native_reference_sealed: Literal[False] = field(default=False, init=False)
@@ -384,7 +384,11 @@ async def observe_restricted_native_roles_0056_v1(
                 custody_sha = await raw_custody._catalog(
                     session,
                     **(
-                        {"report_only_0060": True} if profile is profiles.DB0060 else {}
+                        {"report_only_0060": True}
+                        if profile is profiles.DB0060
+                        else {"configuration_recovery_0061": True}
+                        if profile is profiles.DB0061
+                        else {}
                     ),
                 )
                 _need(_is_digest(custody_sha))

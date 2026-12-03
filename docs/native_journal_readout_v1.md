@@ -36,6 +36,26 @@ state. Reading ordinary status cannot clear that state. A new valid journal
 read is explicit; existing ambiguous-submission and protected-position latches
 keep their original rules. Stop and Emergency Stop remain available.
 
+## Cold recovery of an unattempted leverage configuration
+
+DB0061 provides a stopped recovery profile. The owner upgrade preserves all
+intent, attempt, result, and ledger history. The original stopped-mode
+requirements still apply. The upgrade only carries an unresolved configuration
+when the original intent is expired, prepared and has neither an attempt nor
+a result, and the immutable Control journal proves a subsequent Stop.
+
+The recovery command takes the full intent ID shown in the journal. Run
+`python -m scripts.recover_native_demo_leverage_0061_v1 --intent-id <id> --resolve`
+from the exact source with the configured private Demo settings and restricted
+writer. It verifies the signed Demo account identity, the held database role,
+the original intent, the absence of an attempt and the persisted Stop before
+it appends a result. An independent transaction reads back the committed result.
+
+Omit `--resolve` to observe an already committed result, including after an
+uncertain commit. A cold result records no attempt in the CTCC ledger.
+Attempted, verified-pending and unknown configurations remain held. Stop stays
+active. Exchange flatness requires its own account reconciliation.
+
 Validation is scoped: 37 local DATA/HTTP/UI contract tests and nine executable
 synthetic DOM scenarios passed without database or exchange requests. The local
 SQL query still requires the final isolated PostgreSQL integration run; these

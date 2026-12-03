@@ -196,3 +196,16 @@ def test_acl_shape_uses_exact_source_profile_without_promoting_admission():
     assert successor == roles._granted_inherited_acl_shape_sha256(
         ("writer2", "custody2", "frame2"), "a" * 64, profile=profiles.DB0057
     )
+
+
+def test_recovery_profile_keeps_exact_real_head_and_prior_role_grants():
+    names = ("demo_writer", "demo_custody", "demo_frame")
+    assert profiles.grant_plan(profiles.DB0061, names) == profiles.grant_plan(
+        profiles.DB0060, names
+    )
+    assert profiles.reservation_update_body(
+        profiles.DB0061
+    ) == profiles.reservation_update_body(profiles.DB0060)
+    query = inherited.actor_catalog_sql(profiles.DB0061)
+    assert "'schema','ctcc.collector_current0061.actual_inherited_catalog.v1'" in query
+    assert "FROM public.alembic_version" in query

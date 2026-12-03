@@ -144,7 +144,11 @@ async def observe_restricted_native_roles_0056_witness_v1(
                 custody_sha = await raw_custody._catalog(
                     session,
                     **(
-                        {"report_only_0060": True} if profile is profiles.DB0060 else {}
+                        {"report_only_0060": True}
+                        if profile is profiles.DB0060
+                        else {"configuration_recovery_0061": True}
+                        if profile is profiles.DB0061
+                        else {}
                     ),
                 )
                 old._need(old._is_digest(custody_sha))

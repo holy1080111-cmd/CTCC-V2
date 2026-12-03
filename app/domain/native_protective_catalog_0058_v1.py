@@ -50,7 +50,7 @@ def _deny():
 def catalog_sql(profile):
     if profile is profiles.DB0058:
         return CATALOG_SQL
-    if profile not in (profiles.DB0059, profiles.DB0060):
+    if profile not in (profiles.DB0059, profiles.DB0060, profiles.DB0061):
         _deny()
     from app.domain import native_retrospective_oco_schema_v59 as successor
 
@@ -100,7 +100,7 @@ def observe_submission58(rows, *, owner):
 
 def observe_closure58(value, *, owner, configuration, profile=profiles.DB0058):
     """Exact physical metadata only; source/closure authority is never a DATA field."""
-    if profile in (profiles.DB0059, profiles.DB0060):
+    if profile in (profiles.DB0059, profiles.DB0060, profiles.DB0061):
         from app.domain import native_retrospective_oco_schema_v59 as installed
     elif profile is profiles.DB0058:
         installed = schema
@@ -346,7 +346,8 @@ def observe_catalog(
     value, *, owner, original_close, profile=profiles.DB0058, writer=None
 ):
     if (
-        profile not in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+        profile
+        not in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
         or type(value) is not dict
         or set(value) != {"head", "functions", "indexes"}
         or value["head"] != [profiles.head(profile)]
@@ -359,7 +360,7 @@ def observe_catalog(
         "qualification_native_protective_flat_once_v58": schema.TERMINAL_VERSION,
     }
     specs = {schema.FUNCTION: (schema, 0)}
-    if profile in (profiles.DB0059, profiles.DB0060):
+    if profile in (profiles.DB0059, profiles.DB0060, profiles.DB0061):
         from app.domain import native_retrospective_oco_schema_v59 as successor
 
         if type(writer) is not int or not 0 < writer < 2**32 or writer == owner:
@@ -424,7 +425,7 @@ def observe_catalog(
             )
         )
     facts = {"predicate": found[schema.FUNCTION], "indexes": sorted(definitions)}
-    if profile in (profiles.DB0059, profiles.DB0060):
+    if profile in (profiles.DB0059, profiles.DB0060, profiles.DB0061):
         facts["retrospective_predicate"] = found[successor.FUNCTION]
     return {
         "predicate_body_sha256": schema.PREDICATE_BODY_SHA256,

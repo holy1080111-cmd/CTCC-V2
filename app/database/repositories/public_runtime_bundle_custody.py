@@ -1062,7 +1062,12 @@ SELECT jsonb_build_object(
 
 
 async def _current0055_custody_schema_identity(
-    session, role, *, expected_head, report_only_0060=False
+    session,
+    role,
+    *,
+    expected_head,
+    report_only_0060=False,
+    configuration_recovery_0061=False,
 ):
     """Unchanged actual55 metadata on THIS custody role, not a writer projection.
 
@@ -1080,7 +1085,8 @@ async def _current0055_custody_schema_identity(
         ) from None
 
     if expected_head not in ("0055", "0056", "0057", "0058", "0059") and not (
-        expected_head == "0060" and report_only_0060 is True
+        (expected_head == "0060" and report_only_0060 is True)
+        or (expected_head == "0061" and configuration_recovery_0061 is True)
     ):
         deny()
     baseline = current55._required_baseline()
@@ -1243,25 +1249,27 @@ class RuntimeBundleCustodyRepository:
             )
 
     @staticmethod
-    async def _catalog(session, *, report_only_0060=False):
+    async def _catalog(
+        session, *, report_only_0060=False, configuration_recovery_0061=False
+    ):
         # This shared entry runs inside every controlled custody transaction,
         # before its first role/catalog query. Native caller/pooled settings
         # cannot choose the identities, operators or cast types it resolves.
-        if type(report_only_0060) is not bool:
+        if (
+            type(report_only_0060) is not bool
+            or type(configuration_recovery_0061) is not bool
+            or (report_only_0060 and configuration_recovery_0061)
+        ):
             raise RuntimeBundleCustodyError(
                 "runtime_bundle_custody_unavailable", diagnostic_category="role_query"
             )
-        if (
-            report_only_0060
-            and (
-                await _catalog_query(
-                    session,
-                    text("SELECT pg_catalog.current_setting('transaction_read_only')"),
-                    category="role_query",
-                )
-            ).scalar_one()
-            != "on"
-        ):
+        if (report_only_0060 or configuration_recovery_0061) and (
+            await _catalog_query(
+                session,
+                text("SELECT pg_catalog.current_setting('transaction_read_only')"),
+                category="role_query",
+            )
+        ).scalar_one() != "on":
             raise RuntimeBundleCustodyError(
                 "runtime_bundle_custody_unavailable", diagnostic_category="role_query"
             )
@@ -1337,6 +1345,7 @@ class RuntimeBundleCustodyRepository:
                     "0059",
                 }
                 and not (migration_head == "0060" and report_only_0060)
+                and not (migration_head == "0061" and configuration_recovery_0061)
             ):
                 raise RuntimeBundleCustodyError(
                     "runtime_bundle_custody_unavailable",
@@ -1354,7 +1363,7 @@ class RuntimeBundleCustodyRepository:
             raise RuntimeBundleCustodyError(
                 "runtime_bundle_custody_unavailable", diagnostic_category="role_query"
             )
-        if migration_head == "0060" and not report_only_0060:
+        if (migration_head == "0061") != configuration_recovery_0061:
             raise RuntimeBundleCustodyError(
                 "runtime_bundle_custody_unavailable", diagnostic_category="role_query"
             )
@@ -1409,19 +1418,33 @@ class RuntimeBundleCustodyRepository:
                     (
                         _INCOMING_CUSTODY_FK_SQL_CURRENT0054
                         if migration_head
-                        in {"0054", "0055", "0056", "0057", "0058", "0059", "0060"}
+                        in {
+                            "0054",
+                            "0055",
+                            "0056",
+                            "0057",
+                            "0058",
+                            "0059",
+                            "0060",
+                            "0061",
+                        }
                         else _INCOMING_CUSTODY_FK_SQL
                     ),
                     category="trigger_query",
                 )
             ).all()
         )
-        if migration_head in {"0055", "0056", "0057", "0058", "0059", "0060"}:
+        if migration_head in {"0055", "0056", "0057", "0058", "0059", "0060", "0061"}:
             current55_identity = await _current0055_custody_schema_identity(
                 session,
                 role,
                 expected_head=migration_head,
                 **({"report_only_0060": True} if report_only_0060 else {}),
+                **(
+                    {"configuration_recovery_0061": True}
+                    if configuration_recovery_0061
+                    else {}
+                ),
             )
             # Actual55/56 add no direct custody FK. Reuse only this unchanged
             # physical two-FK/four-RI validator, never54 native admission.

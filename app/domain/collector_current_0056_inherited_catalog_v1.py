@@ -328,7 +328,14 @@ def _observe_inherited_graph(
 ):
     profiles.checked(profile)
     if (
-        profile in (profiles.DB0057, profiles.DB0058, profiles.DB0059, profiles.DB0060)
+        profile
+        in (
+            profiles.DB0057,
+            profiles.DB0058,
+            profiles.DB0059,
+            profiles.DB0060,
+            profiles.DB0061,
+        )
         and owner_mode
     ):
         inherited._deny()
@@ -349,12 +356,19 @@ def _observe_inherited_graph(
         | (
             {"g12_0057"}
             if profile
-            in (profiles.DB0057, profiles.DB0058, profiles.DB0059, profiles.DB0060)
+            in (
+                profiles.DB0057,
+                profiles.DB0058,
+                profiles.DB0059,
+                profiles.DB0060,
+                profiles.DB0061,
+            )
             else set()
         )
         | (
             {"native_protective58"}
-            if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+            if profile
+            in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
             else set()
         )
         or value["schema"] != profiles.schema(profile, SCHEMA)
@@ -410,6 +424,7 @@ def _observe_inherited_graph(
         owner=owner,
         actor=role["oid"],
         owner_mode=owner_mode,
+        **({"profile": profile} if profile is profiles.DB0061 else {}),
     )
     identities, combined, operator_defs = _operator_at_0056(
         value["operator55"],
@@ -433,22 +448,31 @@ def _observe_inherited_graph(
             writer=controlled_defs["writer_role_oid"],
             **(
                 {"profile": profile}
-                if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+                if profile
+                in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
                 else {}
             ),
         )
         if profile
-        in (profiles.DB0057, profiles.DB0058, profiles.DB0059, profiles.DB0060)
+        in (
+            profiles.DB0057,
+            profiles.DB0058,
+            profiles.DB0059,
+            profiles.DB0060,
+            profiles.DB0061,
+        )
         else None
     )
     submission_def = (
         protective58.observe_submission58
-        if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+        if profile
+        in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
         else inherited._submission55
     )(value["native_submission55"], owner=owner)
     closure_defs = (
         protective58.observe_closure58
-        if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+        if profile
+        in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
         else inherited._closure55
     )(
         value["native_closure55"],
@@ -456,7 +480,7 @@ def _observe_inherited_graph(
         configuration=configuration,
         **(
             {"profile": profile}
-            if profile in (profiles.DB0059, profiles.DB0060)
+            if profile in (profiles.DB0059, profiles.DB0060, profiles.DB0061)
             else {}
         ),
     )
@@ -465,7 +489,8 @@ def _observe_inherited_graph(
     )
     report_defs = (
         protective58.report_catalog.observe_catalog
-        if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+        if profile
+        in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
         else inherited.native_report.observe_catalog
     )(
         value["native_report55"],
@@ -474,7 +499,7 @@ def _observe_inherited_graph(
         owner_mode=owner_mode,
         **(
             {"profile": profile, "writer": controlled_defs["writer_role_oid"]}
-            if profile is profiles.DB0060
+            if profile in (profiles.DB0060, profiles.DB0061)
             else {}
         ),
     )
@@ -492,11 +517,12 @@ def _observe_inherited_graph(
             original_close=value["native_close_intent55"],
             **(
                 {"profile": profile, "writer": controlled_defs["writer_role_oid"]}
-                if profile in (profiles.DB0059, profiles.DB0060)
+                if profile in (profiles.DB0059, profiles.DB0060, profiles.DB0061)
                 else {}
             ),
         )
-        if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+        if profile
+        in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
         else None
     )
     # Only now reuse unchanged54 body/table structural validators. Their old
@@ -703,12 +729,14 @@ def _observe_inherited_graph(
         "controlled_history_ddl_sha256": inherited.controlled_history.DDL_SHA256,
         "native_submission_body_sha256": (
             protective58.submission.CURRENT_BODY_SHA256
-            if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+            if profile
+            in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
             else inherited.native_submission.CURRENT_BODY_SHA256
         ),
         "native_closure_body_sha256": (
             profiles.reservation_update_body(profile)
-            if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+            if profile
+            in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
             else inherited.native_closure.CURRENT_BODY_SHA256
         ),
         "native_zero_closure_body_sha256": inherited.native_closure.ZERO_BODY_SHA256,
@@ -718,10 +746,11 @@ def _observe_inherited_graph(
         "native_report_eligibility_body_sha256": (
             (
                 protective58.report_catalog.retrospective60.ELIGIBLE_BODY_SHA256
-                if profile is profiles.DB0060
+                if profile in (profiles.DB0060, profiles.DB0061)
                 else protective58.report.ELIGIBLE_BODY_SHA256
             )
-            if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060)
+            if profile
+            in (profiles.DB0058, profiles.DB0059, profiles.DB0060, profiles.DB0061)
             else inherited.native_report.schema.body_sha(
                 inherited.native_report.schema.ELIGIBLE_SQL, "$ctcc$"
             )
@@ -803,13 +832,24 @@ def observe_owner_readwrite_installation_0056(value):
 def actor_catalog_sql(profile=profiles.DB0056):
     """Capture the real head and G12 successor metadata in one SQL snapshot."""
     query = profiles.catalog_query(profile, ACTOR_CATALOG_SQL, SCHEMA)
-    if profile in (profiles.DB0057, profiles.DB0058, profiles.DB0059, profiles.DB0060):
+    if profile in (
+        profiles.DB0057,
+        profiles.DB0058,
+        profiles.DB0059,
+        profiles.DB0060,
+        profiles.DB0061,
+    ):
         additions = "'g12_0057',(" + g12.CATALOG_SQL + ")"
-        if profile in (profiles.DB0058, profiles.DB0059, profiles.DB0060):
+        if profile in (
+            profiles.DB0058,
+            profiles.DB0059,
+            profiles.DB0060,
+            profiles.DB0061,
+        ):
             additions += (
                 ",'native_protective58',(" + protective58.catalog_sql(profile) + ")"
             )
-        if profile is profiles.DB0060:
+        if profile in (profiles.DB0060, profiles.DB0061):
             old = inherited.native_report.CATALOG_SQL
             if query.count(old) != 1:
                 inherited._deny()

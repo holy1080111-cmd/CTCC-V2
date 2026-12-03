@@ -11,6 +11,7 @@ import re
 from collections import Counter
 
 from app.domain import native_closed_report_catalog_v55 as table_source
+from app.domain import native_database_profile_v1 as profiles
 from app.domain import native_leverage_configuration_enforcement_v55 as enforcement
 from app.domain import native_leverage_configuration_schema_v55 as schema
 from app.domain import native_terminal_catalog_v55 as function_source
@@ -320,7 +321,8 @@ def _acl(rows, expected):
         _deny()
 
 
-def observe_catalog(value, *, owner, actor, owner_mode):
+def observe_catalog(value, *, owner, actor, owner_mode, profile=profiles.DB0056):
+    profiles.checked(profile)
     schema.statements()
     enforcement.statements()
     _oid(owner)
@@ -342,6 +344,20 @@ def observe_catalog(value, *, owner, actor, owner_mode):
         )
         for name, arguments, returns, language, volatility, sql in schema.FUNCTION_IDENTITIES
     }
+    if profile is profiles.DB0061:
+        from app.domain import native_leverage_configuration_cold_schema_v61 as cold
+
+        guard = "qualification_leverage_configuration_guard_v55"
+        args, returns, language, volatility, _, public = specs[guard]
+        [sql] = cold.upgrade_statements()
+        specs[guard] = (
+            args,
+            returns,
+            language,
+            volatility,
+            sql.split("$f$")[1],
+            public,
+        )
     specs[enforcement.FUNCTION] = (
         "",
         "trigger",
