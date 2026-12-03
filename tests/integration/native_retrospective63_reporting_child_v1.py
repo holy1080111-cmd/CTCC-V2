@@ -14,11 +14,73 @@ from tests.integration.native_current58_reporting_child_v1 import restrict_socke
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE = ["fixture"]
+TRACE_SOURCES = frozenset(
+    {
+        "app/core/native_locked_demo_control_0056_v1.py",
+        "app/core/native_writer_observation_0056_v1.py",
+        "app/database/repositories/native_closed_reporting_0056_v1.py",
+        "app/database/repositories/native_current58_notion_projection_v1.py",
+        "app/database/repositories/native_stopped_demo_local_observation_0062_v1.py",
+        "app/domain/collector_current_0056_inherited_catalog_v1.py",
+        "app/trade_evidence/native_notion_delivery_source_v55.py",
+    }
+)
+TRACE_ERRORS = frozenset(
+    {
+        "AssertionError",
+        "AttributeError",
+        "CancelledError",
+        "Current58NotionProjectionRefused",
+        "Current0055CatalogError",
+        "DBAPIError",
+        "NativeLockedDemoControl0056Error",
+        "NativeNotionSourceUnavailable",
+        "NativeTerminalReport0056Error",
+        "NativeWriter0056ObservationError",
+        "OperationalError",
+        "ProgrammingError",
+        "StoppedDemoLocalObservation0062Refused",
+        "TimeoutError",
+        "TypeError",
+        "ValueError",
+    }
+)
+TRACE_SQLSTATES = frozenset({"42501", "42703", "42883", "42P01", "55P03", "57014"})
 
 
 def _need(condition):
     if condition is not True:
         raise ValueError("retrospective63_reporting_child_refused")
+
+
+def _stopped_failure_trace(error):
+    """Expose only fixed source locations and error categories from the test."""
+    trace = []
+    seen = set()
+    root_prefix = ROOT.as_posix() + "/"
+    while error is not None and id(error) not in seen and len(trace) < 8:
+        seen.add(id(error))
+        frames = []
+        current = error.__traceback__
+        while current is not None:
+            path = current.tb_frame.f_code.co_filename.replace("\\", "/")
+            relative = path.removeprefix(root_prefix)
+            if path.startswith(root_prefix) and relative in TRACE_SOURCES:
+                frames.append((relative, current.tb_lineno))
+            current = current.tb_next
+        name = type(error).__name__
+        sqlstate = getattr(error, "sqlstate", None)
+        trace.append(
+            {
+                "type": name if name in TRACE_ERRORS else "other",
+                "frames": frames[-8:],
+                "sqlstate": sqlstate
+                if type(sqlstate) is str and sqlstate in TRACE_SQLSTATES
+                else None,
+            }
+        )
+        error = error.__cause__ or error.__context__
+    return trace
 
 
 async def _check():
@@ -170,6 +232,11 @@ def main():
             "notion_writes": 0,
             "order_writes": 0,
         }
+        if (
+            result["failed_source_phase"] == "stopped_control"
+            and os.environ.get("CTCC_RETROSPECTIVE63_EXPECT_HEAD") == "0064"
+        ):
+            result["stopped_failure_trace"] = _stopped_failure_trace(error)
     print(json.dumps(result, sort_keys=True))
     return int(
         result["status"]

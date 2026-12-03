@@ -278,6 +278,17 @@ async def _source_child(selected, root, spool_id, report_id, *, head, refusal=""
             pytrace=False,
         )
     result = json.loads(stdout)
+    if (
+        proc.returncode != 0
+        and head == "0064"
+        and result.get("failed_source_phase") == "stopped_control"
+        and type(result.get("stopped_failure_trace")) is list
+    ):
+        pytest.fail(
+            "Reporting stopped-control trace: "
+            + json.dumps(result["stopped_failure_trace"], separators=(",", ":")),
+            pytrace=False,
+        )
     assert proc.returncode == 0, result
     assert result["status"] == expected_status, result
     assert result["database_head"] == head
