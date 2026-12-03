@@ -19,6 +19,7 @@ def empty():
         "total_native": 0,
         "unresolved_native": 0,
         "unresolved_other": 0,
+        "pending_leverage_configurations": [],
         "entries": [],
     }
 
@@ -93,6 +94,22 @@ def test_v2_exposes_only_the_local_pending_configuration_and_preserves_expired_r
     assert not result.execution_authority and not result.order_retry_authority
     assert "730058" not in result.model_dump_json()
 
+    legacy = journal._readout(data, uid="730058", head="0058", limit=20)
+    assert legacy.schema_version == "ctcc.native_journal_readout.v1"
+    assert legacy.unresolved_other == result.unresolved_other == 1
+    assert "pending_leverage_configurations" not in legacy.model_dump()
+    assert data["pending_leverage_configurations"] == [_configuration(phase)]
+
+
+@pytest.mark.parametrize("version", ("1", "2"))
+def test_query_projection_requires_the_exact_sql_columns(version):
+    missing = empty()
+    del missing["pending_leverage_configurations"]
+    extra = {**empty(), "unknown_column": []}
+    for raw in (missing, extra):
+        with pytest.raises(DemoAutomationSafetyError):
+            journal._readout(raw, uid="730058", head="0058", limit=20, version=version)
+
 
 @pytest.mark.parametrize(
     "pending,count",
@@ -149,6 +166,7 @@ def test_other_unresolved_journal_work_is_not_hidden_by_native_only_listing():
         ("total_native", False),
         ("unresolved_native", -1),
         ("unresolved_other", None),
+        ("pending_leverage_configurations", None),
     ),
 )
 def test_unknown_or_malformed_counts_never_become_zero_or_empty(key, value):

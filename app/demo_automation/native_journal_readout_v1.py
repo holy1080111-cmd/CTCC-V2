@@ -58,20 +58,18 @@ def _need(value):
 
 
 def _readout(raw, *, uid, head, limit, version="1"):
-    """Strict DATA projection only. No caller-supplied success flag is read."""
+    """Validate the exact SQL row for either public DATA projection."""
     _need(version in ("1", "2"))
     fields = {
         "observed_at",
         "total_native",
         "unresolved_native",
         "unresolved_other",
+        "pending_leverage_configurations",
         "entries",
     }
-    if version == "2":
-        fields.add("pending_leverage_configurations")
     _need(type(raw) is dict and set(raw) == fields)
-    if version == "2":
-        _need(type(raw["pending_leverage_configurations"]) is list)
+    _need(type(raw["pending_leverage_configurations"]) is list)
     _need(type(raw["entries"]) is list and len(raw["entries"]) <= limit)
     _need(
         all(
@@ -89,6 +87,8 @@ def _readout(raw, *, uid, head, limit, version="1"):
         "limit": limit,
         "truncated": raw["total_native"] > limit,
     }
+    if version == "1":
+        del value["pending_leverage_configurations"]
     model = NativeJournalReadoutV2 if version == "2" else NativeJournalReadoutV1
     return model.model_validate_json(canonical(value), strict=True)
 
@@ -165,9 +165,6 @@ async def read_native_journal_for_service_v1(
                         .one()
                     )
                     _need(selectors._record(selection) is selected)
-                    _need("pending_leverage_configurations" in raw)
-                    if version == "1":
-                        raw.pop("pending_leverage_configurations")
                     result = _readout(
                         raw, uid=uid, head=head, limit=limit, version=version
                     )

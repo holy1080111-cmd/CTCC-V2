@@ -257,7 +257,7 @@ async def _source_child(selected, root, spool_id, report_id, *, invalid_stop):
             await proc.wait()
     assert stderr == b"" and 0 < len(stdout) <= 8192
     result = json.loads(stdout)
-    assert proc.returncode == 0
+    assert proc.returncode == 0, result
     assert result["status"] == ("EXPECTED_STOP_REFUSAL" if invalid_stop else "PASS"), (
         result
     )

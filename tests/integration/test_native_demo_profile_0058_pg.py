@@ -230,7 +230,7 @@ async def test_actual0058_restricted_demo_profile_retains_full_graph_and_protect
             .mappings()
             .one()
         )
-        assert raw.pop("pending_leverage_configurations") == []
+        assert raw["pending_leverage_configurations"] == []
         view = journal._readout(raw, uid=scope.account_id, head="0058", limit=20)
         assert view.total_native == view.unresolved_native == view.unresolved_other == 0
         assert (

@@ -78,6 +78,8 @@ async def _check():
             expected_envelope_sha256=view.envelope.envelope_sha256,
         )
     except source.NativeNotionSourceUnavailable as error:
+        if not refusal_expected:
+            raise
         _need(refusal_expected and error.stage == "stopped_control")
         STAGE[0] = "refused_stopped_control"
         _need(not leases._LEASES and not leases._UNKNOWN and not source._CAPS)
