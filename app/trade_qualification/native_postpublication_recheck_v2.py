@@ -29,6 +29,7 @@ from app.domain.source_primitives import (
     utc_from_ns,
     validate_stamps,
 )
+from app.trade_qualification import account_api_key_policy as entry_key_policy
 from app.trade_qualification import account_capture as capture
 from app.trade_qualification import captured_execution_mode_v1 as _execution_mode
 from app.trade_qualification import current_economics_v2 as economics
@@ -157,7 +158,7 @@ def _check(state):
     return original, replay, issued, stamp
 
 
-def _public(state):
+def _public(state, *, original_key_policy_pin=None):
     packet, context, _stamp = market._replay_native_postpublication_v2(
         state["public_state"], key=_PUBLIC_SOURCE_KEY_V2
     )
@@ -165,6 +166,17 @@ def _public(state):
         state["public_state"]["bundle_raw"],
         expected_sha256=state["public_state"]["bundle_sha256"],
     )
+    try:
+        current_key_policy_pin = entry_key_policy.require_entry_key_policy_pin_v1(
+            bytes.fromhex(proof["config_raw_hex"])
+        )
+    except entry_key_policy.DemoApiKeyPolicyError:
+        _deny("native_r7_entry_key_policy_refused")
+    if (
+        original_key_policy_pin is not None
+        and current_key_policy_pin != original_key_policy_pin
+    ):
+        _deny("native_r7_entry_key_policy_changed")
     plan = decode(native.read("plan.json", measured.runtime.MAX_RAW))
     for value in (proof["request_start"], plan["invocation_started"]):
         measured._after(state["barrier"], value)
@@ -301,9 +313,15 @@ def _postpublication_public_scan_tokens_v2(source_generation, *, key):
 
 def _scan_original_with_fresh_terminal_tokens(state, original):
     public = original["prefix"]["frame"]["market_state"]
-    directory, _, _, events = market.replay_runtime_bundle_v4(
+    directory, proof, _, events = market.replay_runtime_bundle_v4(
         public["bundle_raw"], expected_sha256=public["bundle_sha256"]
     )
+    try:
+        original_key_policy_pin = entry_key_policy.require_entry_key_policy_pin_v1(
+            bytes.fromhex(proof["config_raw_hex"])
+        )
+    except entry_key_policy.DemoApiKeyPolicyError:
+        _deny("native_r7_entry_key_policy_refused")
     account.scan_issued_postpublication_public_v2(
         state["account_binding"], directory, events, key=_ACCOUNT_KEY_V2
     )
@@ -318,6 +336,7 @@ def _scan_original_with_fresh_terminal_tokens(state, original):
         account.scan_issued_artifact_v1(
             state["account_binding"], filename, raw_artifact, key=_ACCOUNT_KEY_V2
         )
+    return original_key_policy_pin
 
 
 def _fresh_account(state):
@@ -624,8 +643,12 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
     """Same math runs again under the existing UID/control/scope transaction."""
     original, _, previous, stamp = _check(state)
     issued = _fresh_account(state)
-    _scan_original_with_fresh_terminal_tokens(state, original)
-    packet, captured_context = _public(state)
+    original_key_policy_pin = _scan_original_with_fresh_terminal_tokens(
+        state, original
+    )
+    packet, captured_context = _public(
+        state, original_key_policy_pin=original_key_policy_pin
+    )
     at = utc_from_ns(stamp["utc_ns"]) if observed_at is None else observed_at
     if not state["published"]["facts"].receipt.completed_at < at < state["deadline"]:
         _deny("native_r7_cutoff_outside_original_window")
@@ -1197,6 +1220,7 @@ _NATIVE_GUARD = _native_guard.install_native_guards_v1(
         publication,
         publication.candidate,
         account,
+        entry_key_policy,
         market,
         measured,
         data,

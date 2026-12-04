@@ -92,6 +92,13 @@ require a new wizard profile to enter this native qualification path. HighVol
 uses the same risk, publication, recheck, reservation, intent and submission
 chain.
 
+The Windows Demo profile pins the OKX Global Demo REST origin at
+`https://openapi.okx.com` and the public WebSocket at
+`wss://wspap.okx.com:443/ws/v5/public`. A Demo entry requires a signed account
+configuration with Read and Trade permissions and one allowed IPv4 binding.
+The post-publication check verifies that this binding is still the same before
+creating an order intent. [OKX WebSocket port update](https://www.okx.com/docs-v5/log_en/#websocket-port-8443-discontinuation)
+
 ```powershell
 .\scripts\Install-CTCC-0058.ps1 -Mode Configure -Tool analysis -Port 8128 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
 .\scripts\Install-CTCC-0058.ps1 -Mode Configure -Tool demo -Port 8129 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>

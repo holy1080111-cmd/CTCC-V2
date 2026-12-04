@@ -155,6 +155,37 @@ def classify_demo_api_key_config_fields(
     }
 
 
+def require_entry_key_policy_pin_v1(raw_config: bytes) -> str:
+    """Return a private comparison pin for a caller's replayed signed config."""
+    try:
+        config, _canonical = capture._decode_json(raw_config, limit=8192, wire=True)
+    except capture.AccountCaptureError:
+        _deny("demo_entry_key_config_invalid")
+    if (
+        type(config) is not dict
+        or set(config) != {"code", "msg", "data"}
+        or config["code"] != "0"
+        or config["msg"] != ""
+        or type(config["data"]) is not list
+        or len(config["data"]) != 1
+        or type(config["data"][0]) is not dict
+    ):
+        _deny("demo_entry_key_config_invalid")
+    row = config["data"][0]
+    policy = classify_demo_api_key_config_fields(
+        permissions=row.get("perm"), bound_ips=row.get("ip")
+    )
+    if (
+        policy["permission_policy"] != "EXACT_READ_TRADE"
+        or policy["ip_binding_policy"] != "SINGLE_PERMITTED_IPV4"
+    ):
+        _deny("demo_entry_key_policy_refused")
+    # Callers compare this only in memory. It must never enter an artifact.
+    return journal.digest(
+        journal.canonical({"policy_sha256": POLICY_SHA256, "bound_ip": row["ip"]})
+    )
+
+
 def observe_v7_demo_api_key_policy(
     packet_bytes: bytes,
     *,

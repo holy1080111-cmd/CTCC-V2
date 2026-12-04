@@ -191,7 +191,7 @@ async def test_first_owned_stale_g1_denial_requires_receipt_causality_and_releas
     monkeypatch.setattr(
         subject, "_scan_original_with_fresh_terminal_tokens", lambda *_: None
     )
-    monkeypatch.setattr(subject, "_public", lambda _: (packet, data_context))
+    monkeypatch.setattr(subject, "_public", lambda _, **__: (packet, data_context))
     monkeypatch.setattr(subject, "_prefix_policy", lambda _: Data(data=object()))
     monkeypatch.setattr(subject, "_release", release)
     monkeypatch.setattr(

@@ -37,6 +37,7 @@ from app.domain.source_primitives import (
     validate_stamps,
 )
 from app.exchange.okx import private_rest
+from app.trade_qualification import account_api_key_policy as entry_key_policy
 from app.trade_qualification import account_capture as capture
 from app.trade_qualification import captured_execution_mode_v1 as execution_mode
 from app.trade_qualification import demo_market_source_v4 as market
@@ -286,10 +287,16 @@ def _public(record):
         record["public_state"], key=_PUBLIC_KEY_V2
     )
     value, _frozen, final, _pin = _source(record)
-    directory, _proof, _raw, events = market.replay_runtime_bundle_v4(
+    directory, proof, _raw, events = market.replay_runtime_bundle_v4(
         record["public_state"]["bundle_raw"],
         expected_sha256=record["public_state"]["bundle_sha256"],
     )
+    try:
+        entry_key_policy.require_entry_key_policy_pin_v1(
+            bytes.fromhex(proof["config_raw_hex"])
+        )
+    except entry_key_policy.DemoApiKeyPolicyError:
+        _deny("native_original55_entry_key_policy_refused")
     account.scan_issued_original_public_v1(
         record["issued_handle"], directory, events, key=_SOURCE_KEY_V2
     )
@@ -1021,6 +1028,7 @@ _NATIVE_GUARD = source_guard.install_native_guards_v1(
     ("capture_owned_original_current55_local_v2",),
     dependencies=(
         account,
+        entry_key_policy,
         local,
         local.high_vol,
         market,

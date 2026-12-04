@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -54,6 +55,116 @@ def observe(*, before=None, after=None):
         expected_policy_sha256=policy.POLICY_SHA256,
     )
     return packet, frozen, plan_sha256, result, json.loads(result.receipt_json)
+
+
+def _entry_config(updates=None):
+    return json.dumps(
+        {"code": "0", "msg": "", "data": [_config_with(updates)]}
+    ).encode()
+
+
+def test_entry_config_compares_bound_ipv4_without_changing_v7_observation_policy():
+    original = policy.require_entry_key_policy_pin_v1(_entry_config())
+    assert len(original) == 64
+    assert original == policy.require_entry_key_policy_pin_v1(
+        _entry_config({"perm": "trade,read_only"})
+    )
+    assert original != policy.require_entry_key_policy_pin_v1(
+        _entry_config({"ip": "1.1.1.1"})
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"perm": MISSING},
+        {"perm": "trade"},
+        {"perm": "read_only"},
+        {"perm": "read_only,trade,withdraw"},
+        {"perm": "read_only,trade,unknown"},
+        {"ip": MISSING},
+        {"ip": ""},
+        {"ip": "8.8.8.8,1.1.1.1"},
+        {"ip": "127.0.0.1"},
+        {"ip": "2001:4860:4860::8888"},
+    ),
+)
+def test_entry_config_refuses_any_other_permission_or_binding(changes):
+    with pytest.raises(
+        policy.DemoApiKeyPolicyError, match="demo_entry_key_policy_refused"
+    ):
+        policy.require_entry_key_policy_pin_v1(_entry_config(changes))
+
+
+def test_entry_config_rejects_duplicate_key_even_when_values_match():
+    raw = _entry_config().replace(
+        b'"ip": "8.8.8.8"', b'"ip": "8.8.8.8","ip":"8.8.8.8"'
+    )
+    with pytest.raises(
+        policy.DemoApiKeyPolicyError, match="demo_entry_key_config_invalid"
+    ):
+        policy.require_entry_key_policy_pin_v1(raw)
+
+
+def test_original_entry_rejects_unsafe_config_before_scanning_gate_inputs(monkeypatch):
+    from app.trade_qualification import native_original_local_current55_v2 as native
+
+    scan = Mock()
+    monkeypatch.setattr(
+        native.market, "_replay_native_original55_v2", lambda *_, **__: (None, None, None)
+    )
+    monkeypatch.setattr(native, "_source", lambda _: (None, None, None, None))
+    monkeypatch.setattr(
+        native.market,
+        "replay_runtime_bundle_v4",
+        lambda *_, **__: (
+            None, {"config_raw_hex": _entry_config({"ip": ""}).hex()}, None, ()
+        ),
+    )
+    monkeypatch.setattr(native.account, "scan_issued_original_public_v1", scan)
+    state = {"public_state": {"bundle_raw": b"synthetic", "bundle_sha256": "a" * 64}}
+    with pytest.raises(
+        native.NativeOriginalLocalError, match="native_original55_entry_key_policy_refused"
+    ):
+        native._public(state)
+    scan.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"perm": "read_only,trade,withdraw"}, "native_r7_entry_key_policy_refused"),
+        ({"ip": "1.1.1.1"}, "native_r7_entry_key_policy_changed"),
+    ],
+)
+def test_fresh_entry_rejects_unsafe_or_changed_signed_config_before_ledger(
+    monkeypatch, changes, reason
+):
+    from app.trade_qualification import native_postpublication_recheck_v2 as native
+
+    # Only the genuine market owner and raw replay are synthetic here. The
+    # actual entry boundary rejects before any market math or account use.
+    next_step = Mock(side_effect=AssertionError("used an ineligible fresh packet"))
+    monkeypatch.setattr(
+        native.market,
+        "_replay_native_postpublication_v2",
+        lambda *_, **__: (None, None, None),
+    )
+    monkeypatch.setattr(
+        native.market,
+        "replay_runtime_bundle_v4",
+        lambda *_, **__: (
+            Mock(read=next_step),
+            {"config_raw_hex": _entry_config(changes).hex()},
+            None,
+            (),
+        ),
+    )
+    state = {"public_state": {"bundle_raw": b"synthetic", "bundle_sha256": "a" * 64}}
+    original = policy.require_entry_key_policy_pin_v1(_entry_config())
+    with pytest.raises(native.NativeR7Error, match=reason):
+        native._public(state, original_key_policy_pin=original)
+    next_step.assert_not_called()
 
 
 def test_exact_replayed_config_policy_is_redacted_deny_only():

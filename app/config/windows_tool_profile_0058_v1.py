@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from app.config.settings import NATIVE_DEMO_RISK_PRESET_V1
+from app.domain.source_primitives import demo_public_v2_route
 from scripts import windows_tool_0058_v1 as package
 
 ENVIRONMENT_NAME = "CTCC_WINDOWS_TOOL_CONFIG_FILE"
@@ -192,6 +193,7 @@ def _values(settings_type, document):
     )
     if document["mode"] in ("demo", "demo-recovery"):
         execution_enabled = document["mode"] == "demo"
+        rest_origin, ws_endpoint, _, _ = demo_public_v2_route("global")
         values.update(
             trading_mode="okx_demo",
             ctcc_native_demo_manual_lifespan_0056_v1=True,
@@ -199,7 +201,8 @@ def _values(settings_type, document):
             okx_demo_allow_order_writes=execution_enabled,
             okx_demo_auto_execution=execution_enabled,
             okx_ws_enabled=execution_enabled,
-            okx_ws_public_url="wss://wspap.okx.com:8443/ws/v5/public",
+            okx_demo_rest_base_url=rest_origin,
+            okx_ws_public_url=ws_endpoint,
             okx_demo_max_leverage=20,
         )
     if document["mode"] == "live" and document["live_runtime"] is not None:

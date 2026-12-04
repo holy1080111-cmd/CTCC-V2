@@ -453,7 +453,9 @@ def test_windows_launcher_sets_runtime_path_and_digest_as_a_pair(
     )
 
 
-def test_demo_source_settings_use_only_request_owned_capabilities():
+def test_demo_source_settings_use_only_request_owned_capabilities(monkeypatch):
+    monkeypatch.setenv("OKX_WS_PUBLIC_URL", "wss://wspap.okx.com:8443/ws/v5/public")
+    monkeypatch.setenv("OKX_DEMO_REST_BASE_URL", "https://us.okx.com")
     settings = {
         "api_token": "synthetic_" + "a" * 48,
         "okx_demo_api_key": "synthetic_key",
@@ -472,6 +474,8 @@ def test_demo_source_settings_use_only_request_owned_capabilities():
 
     require_manual_demo_settings_0056_v1(result)
     assert result.ctcc_native_demo_manual_lifespan_0056_v1 is True
+    assert result.okx_ws_public_url == "wss://wspap.okx.com:443/ws/v5/public"
+    assert result.okx_demo_rest_base_url == "https://openapi.okx.com"
     assert result.okx_demo_auto_execution is result.okx_demo_allow_order_writes is True
     assert result.okx_demo_continuous_session_enabled is False
     assert result.okx_live_allow_order_writes is False
