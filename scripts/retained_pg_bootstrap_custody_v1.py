@@ -3604,6 +3604,16 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _write_private(outer / "supervisor.stderr.private", outcome.stderr)
     finally:
         _raise_owned_supervisor_terminal_v1(outcome)
+    if (
+        fault_lane is not None
+        and outcome.returncode == 2
+        and outcome.stderr == b""
+        and len(outcome.stdout) <= 513
+        and outcome.stdout.endswith(b"\n")
+    ):
+        trace = protocol.validated_fault_trace(outcome.stdout[:-1], lane=fault_lane)
+        if trace is not None:
+            print(trace)
     _need(
         outcome.returncode == 0
         and len(outcome.stdout) <= 65536

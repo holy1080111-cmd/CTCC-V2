@@ -50,7 +50,7 @@ _PROVISION_ERRORS = (
     KeyboardInterrupt,
 )
 PINS = {
-    TOOLS[0]: "fe53bb76c16ab0c0e376ebfaa52b745331f9f0f2cbcc9a75d9e284b6d2e4d914",
+    TOOLS[0]: "9e385c05e96e8bb85943de8b59fe8468404b0551558dd51c347905a9c2e98c4e",
     TOOLS[1]: "15d2e8f50898eba1f134db5b28f4c91e622a6445064c408fd263aed19c72824c",
     f"{PG}/{DIFFIDS}": "a07a704812da6def0876d42771477cc826340ea5e81ef3e8f08e75284b6a7a6e",
     f"{PG}/{CHAIN}": "db011a08d441d48ad1841d9d28dbd6671756dcdc6d56e549fce62fbb9715f605",
@@ -254,6 +254,23 @@ def native_artifact_name(lane, commit):
     return f"ctcc-linux-native-pg3{suffix}-{commit}"
 
 
+def validated_fault_trace(raw, *, lane=None):
+    if type(raw) is not bytes or len(raw) > 512:
+        return None
+    matched = re.fullmatch(
+        rb"PG3_NATIVE_FAULT_TRACE:([a-z0-9-]{1,40}):(admission|isolated_fault|readback):"
+        rb"((?:(?:driver|migration|stop|custody|owner|negative)@[1-9][0-9]{0,5},){0,5}"
+        rb"(?:driver|migration|stop|custody|owner|negative)@[1-9][0-9]{0,5}|none)",
+        raw,
+    )
+    if matched is None:
+        return None
+    observed = matched[1].decode("ascii")
+    if observed not in FAULT_EXPECTED or (lane is not None and observed != lane):
+        return None
+    return raw.decode("ascii")
+
+
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
@@ -308,17 +325,29 @@ def check_dir(path, uid):
     need(info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700)
 
 
-def execute(command, directory, timeout, *, capture=False):
+def execute(command, directory, timeout, *, capture=False, oci_diagnostics=False):
     completed = subprocess.run(
         command,
         cwd=directory,
         env=CLEAN_ENV,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE if oci_diagnostics else subprocess.DEVNULL,
         check=False,
         timeout=timeout,
     )
+    if oci_diagnostics and completed.returncode == 2:
+        refusal = re.fullmatch(
+            rb"PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_REFUSED:"
+            rb"((?:auth|registry|cdn)-(?:response|transport)|registry-redirect-policy|local-validation):"
+            rb"(none|[1-5][0-9]{2})\n",
+            completed.stderr,
+        )
+        if refusal:
+            stage, status = (item.decode("ascii") for item in refusal.groups())
+            raise _FetchRefused(
+                f"native_pg3_provision_refused:fetch:oci_downloader:{stage}:{status}"
+            ) from None
     need(completed.returncode == 0)
     return completed.stdout
 
@@ -367,6 +396,7 @@ def fetch(support, source_root):
             [PYTHON, "-I", "-S", "-B", str(support / TOOLS[0]), str(support)],
             support,
             900,
+            oci_diagnostics=True,
         )
 
         phase = "oci_receipt"
@@ -383,6 +413,8 @@ def fetch(support, source_root):
         phase = "wheel_receipt"
         need(sha(report) == WHEEL_SHA)
         write(support / WHEEL_RECEIPT, report)
+    except _FetchRefused:
+        raise
     except _PROVISION_ERRORS:
         raise _FetchRefused(f"native_pg3_provision_refused:fetch:{phase}") from None
 
@@ -839,10 +871,19 @@ def publish(path, output, source, run_id, attempt, *, lane="migration"):
 
 
 def worker_status(path, success):
-    marker = read(path, 128)
+    marker = read(path, 1024)
     if success:
         need(marker == b"PG3_NATIVE_FRESH_COMPONENT_PASS\n")
         return
+    lines = marker.splitlines()
+    if len(lines) == 2:
+        trace = validated_fault_trace(lines[0])
+        need(
+            trace is not None
+            and lines[1] == b"PG3_NATIVE_FRESH_COMPONENT_REFUSED:pytest_node"
+        )
+        print(trace)
+        marker = lines[1] + b"\n"
     for phase in WORKER_PHASES:
         status = f"PG3_NATIVE_FRESH_COMPONENT_REFUSED:{phase}"
         if marker == status.encode("ascii") + b"\n":

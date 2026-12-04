@@ -88,7 +88,7 @@ raise SystemExit(pytest.main([
     '-o', 'addopts=', '-o', 'junit_logging=no', '-o', 'junit_log_passing_tests=false',
     '-o', 'junit_family=xunit2', '--rootdir=/run/subject', '--no-header', '--maxfail=1',
     '--junitxml=/run/result/positive.xml', '--basetemp=/run/tmp/pytest-private',
-    '-q', sys.argv[1],
+    '-q', '-s', sys.argv[1],
 ]))
 """
 
@@ -546,6 +546,15 @@ def run_case(args, *, node, normal_stop):
         },
         1480 if normal_stop else 900,
     )
+    if result.returncode != 0 and len(result.stdout) <= 65536:
+        traces = [
+            trace
+            for line in result.stdout.splitlines()
+            if (trace := _protocol().validated_fault_trace(line, lane=args.lane))
+            is not None
+        ]
+        if len(traces) == 1:
+            print(traces[0], flush=True)
     need(
         result.returncode == 0 and len(result.stdout) <= 65536 and result.stderr == b""
     )

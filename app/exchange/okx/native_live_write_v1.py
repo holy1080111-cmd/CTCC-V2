@@ -916,7 +916,17 @@ class _PhysicalLiveWriteGateV1:
         record = _require_preparation_scope_v2(self, key=transport._TRANSPORT_KEY)
         _need(not record["tls_ready"])
         await _held_readback(record)
-        _require_physical_gate_v1(self, key=transport._TRANSPORT_KEY)
+        current = _require_preparation_scope_v2(self, key=transport._TRANSPORT_KEY)
+        _need(current is record and not record["tls_ready"])
+        facts = record["facts"]
+        now = _stamp()
+        _need(
+            now.monotonic_ns < facts.expiry_monotonic_ns
+            and utc_from_ns(now.utc_ns) < facts.deadline_utc,
+            "native_live_physical_expired",
+        )
+        # TLS readiness permits wire collection only. SSL and socket writes each
+        # perform a fresh full proof replay and final clock check before native I/O.
         record["tls_ready"] = True
 
     def ssl_write(self, native_ssl, data):

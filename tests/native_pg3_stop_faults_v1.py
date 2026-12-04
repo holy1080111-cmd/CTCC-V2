@@ -36,6 +36,13 @@ _JOURNAL = text("""SELECT pg_catalog.count(*)
  FROM public.audit_logs WHERE action=:action""")
 _OPERATION_JOURNAL = text("""SELECT pg_catalog.count(*)
  FROM public.audit_logs WHERE id=:operation AND action=:action""")
+_WITNESS_CLIENTS = text("""SELECT a.pid,a.usesysid::pg_catalog.int8,
+ pg_catalog.host(a.client_addr),s.ssl
+ FROM pg_catalog.pg_stat_activity a
+ LEFT JOIN pg_catalog.pg_stat_ssl s ON s.pid=a.pid
+ WHERE a.datid=:database_oid AND a.backend_type='client backend'
+   AND a.pid<>pg_catalog.pg_backend_pid()
+ ORDER BY a.pid""")
 _CANARY = "public.ctcc_test_stop_fault_canary"
 _CANARY_STATE = text(f"SELECT last_value,is_called FROM {_CANARY}")
 _TRIGGER_BODY = f"""BEGIN
@@ -88,28 +95,88 @@ async def _readback(
     revision,
     expected_control=None,
     canary=None,
-    full=True,
+    witness_writer_pid=None,
 ):
+    awaiting_commit = witness_writer_pid is not None
+    if awaiting_commit:
+        _need(
+            revision == 1
+            and canary is None
+            and type(witness_writer_pid) is int
+            and witness_writer_pid > 0
+            and record.origin is custody._Origin.FRESH_STOPPED55_NEGATIVE
+            and record.engine is engine
+            and record.pins is pins
+            and record.phase is custody._Phase.COMMIT_ATTEMPTED
+            and record.commit_attempts == 1
+            and type(operation) is UUID
+            and operation.hex == record.operation_id
+        )
+        custody._guard()
     async with engine.connect() as connection:
-        transaction = await stop._begin(connection, pins, stop._Phase.READ)
+        transaction = (
+            await connection.begin()
+            if awaiting_commit
+            else await stop._begin(connection, pins, stop._Phase.READ)
+        )
         try:
+            if awaiting_commit:
+                # The witness must coexist with the original paused writer.
+                # The production one-client admission stays in force elsewhere.
+                for statement in stop.canonical._READBACK_SETTINGS:
+                    await connection.exec_driver_sql(statement)
+                _need(
+                    await custody._read_maintenance_lock_profile_v1(connection)
+                    == record.maintenance_lock_profile_sha256
+                )
+                await stop.owner.rows.heap_am.require_native_owner_storage_v1(
+                    connection
+                )
             backend = await _fixture_identity(connection, record, read_only="on")
-            control = stop._control(
-                await connection.scalar(stop._CONTROL_SQL), revision=revision
-            )
+            if awaiting_commit:
+                clients = await connection.execute(
+                    _WITNESS_CLIENTS, {"database_oid": record.database_oid}
+                )
+                _need(
+                    backend[0] != witness_writer_pid
+                    and [tuple(row) for row in clients]
+                    == [(witness_writer_pid, record.owner_oid, "127.0.0.1", True)]
+                )
+            observed_control = await connection.scalar(stop._CONTROL_SQL)
+            # The writer's paused reader does not prove PostgreSQL has
+            # committed. Admit only the exact stopped pre-commit snapshot
+            # while waiting, within this independent read-only transaction.
+            pending = awaiting_commit and observed_control == before["control"]
+            observed_revision = 0 if pending else revision
+            control = stop._control(observed_control, revision=observed_revision)
             _need(
                 control["armed"] is False and control["restart_latch_required"] is True
             )
             _need(
-                await connection.scalar(_JOURNAL, {"action": stop.ACTION}) == revision
+                await connection.scalar(_JOURNAL, {"action": stop.ACTION})
+                == observed_revision
             )
             _need(
                 await connection.scalar(
                     _OPERATION_JOURNAL, {"operation": operation, "action": stop.ACTION}
                 )
-                == revision
+                == observed_revision
             )
+            if pending:
+                return None
+            if awaiting_commit:
+                original = stop._control(before["control"], revision=0)
+                _need(
+                    control
+                    == {
+                        **original,
+                        "control_revision": 1,
+                        "lock_reasons": [*original["lock_reasons"], stop.guard.REASON],
+                    }
+                )
+                return backend
             if canary is not None:
+                _need(observed_control == before["control"])
                 _need(
                     tuple((await connection.execute(_CANARY_STATE)).one()) == (1, False)
                 )
@@ -121,9 +188,13 @@ async def _readback(
                     )
                 except stop.guard.NegativeStopGuardRefused:
                     pass
+                except stop.guard.baseline.Retained0017CatalogRefused:
+                    # The raw SQL parser refuses the default's user function OID
+                    # before the canonical builtin default comparison.
+                    _need(expected_body == _DEFAULT_BODY)
                 else:
                     _need(False)
-            elif full:
+            else:
                 actual = await stop._observe(connection, pins, stop._Phase.READ)
                 if revision == 0:
                     _need(actual == before)
@@ -250,15 +321,29 @@ class _JournalFault:
         await self.paused.wait()
         try:
             async with asyncio.timeout(30):
-                witness = await _readback(
-                    engine, self.record, pins, operation, before, revision=1, full=False
-                )
-                _need(
-                    witness[0] != self.writer_pid
-                    and self.transport is not None
-                    and not self.transport.is_reading()
-                )
-                return witness
+                while True:
+                    _need(
+                        self.transport is not None
+                        and not self.transport.is_reading()
+                        and not self.transport.is_closing()
+                    )
+                    witness = await _readback(
+                        engine,
+                        self.record,
+                        pins,
+                        operation,
+                        before,
+                        revision=1,
+                        witness_writer_pid=self.writer_pid,
+                    )
+                    if witness is not None:
+                        _need(
+                            witness[0] != self.writer_pid
+                            and not self.transport.is_reading()
+                            and not self.transport.is_closing()
+                        )
+                        return witness
+                    await asyncio.sleep(0.05)
         finally:
             # Drop only the writer's paused TLS session, even on witness failure.
             self.transport.abort()

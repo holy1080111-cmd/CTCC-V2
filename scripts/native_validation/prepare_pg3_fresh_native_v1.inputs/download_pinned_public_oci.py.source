@@ -37,6 +37,11 @@ _RECEIPT = "PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_VERIFIED.json"
 class Refused(ValueError):
     """Fixed redacted admission failure."""
 
+    def __init__(self, stage="local-validation", status=None):
+        self.stage = stage
+        self.status = status
+        super().__init__("pinned_public_oci_refused")
+
 
 @dataclass(frozen=True, slots=True)
 class Image:
@@ -79,7 +84,7 @@ _IMAGES = (
 
 def _require(condition):
     if condition is not True:
-        raise Refused("pinned_public_oci_input_refused")
+        raise Refused()
 
 
 def _unique(pairs):
@@ -183,8 +188,17 @@ def _get(context, host, path, *, token=None):
         _require(host == _REGISTRY)
         headers["Authorization"] = "Bearer " + token
     try:
-        connection.request("GET", path, headers=headers)
-        with connection.getresponse() as response:
+        try:
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+        except (OSError, http.client.HTTPException):
+            stage = {
+                _AUTH: "auth-transport",
+                _REGISTRY: "registry-transport",
+                _CDN: "cdn-transport",
+            }[host]
+            raise Refused(stage) from None
+        with response:
             yield response
     finally:
         connection.close()
@@ -199,7 +213,9 @@ def _header(response, name):
 def _anonymous_pull_token(context, repository):
     query = urlencode({"service": "registry.docker.io", "scope": f"repository:{repository}:pull"})
     with _get(context, _AUTH, "/token?" + query) as response:
-        _require(response.status == 200 and _header(response, "Content-Encoding") in (None, "identity"))
+        if response.status != 200:
+            raise Refused("auth-response", response.status)
+        _require(_header(response, "Content-Encoding") in (None, "identity"))
         raw = response.read(32769)
         _require(0 < len(raw) <= 32768)
     token = _json(raw)["token"]
@@ -257,10 +273,16 @@ def _fetch_blob(context, repository, token, assets, layer):
         if response.status == 200:
             _write_blob(response, assets / name, digest, size)
             return
-        _require(response.status in (301, 302, 303, 307, 308))
-        target = _cloudfront_path(_header(response, "Location"), digest)
+        if response.status not in (301, 302, 303, 307, 308):
+            raise Refused("registry-response", response.status)
+        try:
+            target = _cloudfront_path(_header(response, "Location"), digest)
+        except ValueError:
+            raise Refused("registry-redirect-policy", response.status) from None
     # Independent TLS connection. The registry bearer is never forwarded.
     with _get(context, _CDN, target) as response:
+        if response.status != 200:
+            raise Refused("cdn-response", response.status)
         _write_blob(response, assets / name, digest, size)
 
 
@@ -335,6 +357,14 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except Refused as failure:
+        status = failure.status
+        code = str(status) if type(status) is int and 100 <= status <= 599 else "none"
+        print(
+            f"PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_REFUSED:{failure.stage}:{code}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2) from None
     except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError, RecursionError):
-        print("PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_REFUSED", file=sys.stderr)
+        print("PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_REFUSED:local-validation:none", file=sys.stderr)
         raise SystemExit(2) from None

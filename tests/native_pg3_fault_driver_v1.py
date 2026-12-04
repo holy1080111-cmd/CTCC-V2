@@ -11,6 +11,14 @@ from scripts import retained_pg_bootstrap_custody_v1 as custody
 from scripts.native_validation import prepare_pg3_fresh_native_v1 as protocol
 
 FAULT_LANE_ENV = "CTCC_PG3_FAULT_LANE"
+_TRACE_SOURCES = {
+    "source/tests/native_pg3_fault_driver_v1.py": "driver",
+    "source/tests/native_pg3_migration_faults_v1.py": "migration",
+    "source/tests/native_pg3_stop_faults_v1.py": "stop",
+    "source/scripts/retained_pg_bootstrap_custody_v1.py": "custody",
+    "source/scripts/retained0017_owner_upgrade_0055_v1.py": "owner",
+    "source/scripts/retained0055_negative_stop_reassert_v1.py": "negative",
+}
 
 
 def _need(condition):
@@ -59,6 +67,7 @@ async def _exercise(resources, source, lane):
 
 def supervisor_main():
     phase = "admission"
+    lane = None
     try:
         custody._linux()
         _need(
@@ -96,12 +105,23 @@ def supervisor_main():
         print(custody._canonical(result).decode("ascii"))
         return 0
     except BaseException as error:  # noqa: BLE001 -- never publish SQL, input, or private exception text.
+        diagnostic = custody._safe_exception_chain_v1(error)
         try:
             custody._write_private(
                 Path("/run/fresh-fault-exception-chain.private.json"),
-                custody._canonical(custody._safe_exception_chain_v1(error)),
+                custody._canonical(diagnostic),
             )
         except (OSError, ValueError):
             pass
-        print(f"pg3_fresh_fault_supervisor_refused:{phase}")
+        if type(lane) is str and lane in protocol.FAULT_EXPECTED:
+            frames = dict.fromkeys(
+                f"{_TRACE_SOURCES[frame['source']]}@{frame['line']}"
+                for node in diagnostic["nodes"]
+                for frame in node["frames"]
+                if frame["source"] in _TRACE_SOURCES
+                and frame["function"] not in {"_need", "_require"}
+                and 0 < frame["line"] <= 999999
+            )
+            detail = ",".join(tuple(frames)[-6:]) or "none"
+            print(f"PG3_NATIVE_FAULT_TRACE:{lane}:{phase}:{detail}")
         return 2
