@@ -50,7 +50,7 @@ _PROVISION_ERRORS = (
     KeyboardInterrupt,
 )
 PINS = {
-    TOOLS[0]: "9e385c05e96e8bb85943de8b59fe8468404b0551558dd51c347905a9c2e98c4e",
+    TOOLS[0]: "6383d03aff0748280177bfb37544e9b4ce2a838c8527dad07d2c83299a1e2585",
     TOOLS[1]: "15d2e8f50898eba1f134db5b28f4c91e622a6445064c408fd263aed19c72824c",
     f"{PG}/{DIFFIDS}": "a07a704812da6def0876d42771477cc826340ea5e81ef3e8f08e75284b6a7a6e",
     f"{PG}/{CHAIN}": "db011a08d441d48ad1841d9d28dbd6671756dcdc6d56e549fce62fbb9715f605",
@@ -339,7 +339,8 @@ def execute(command, directory, timeout, *, capture=False, oci_diagnostics=False
     if oci_diagnostics and completed.returncode == 2:
         refusal = re.fullmatch(
             rb"PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_REFUSED:"
-            rb"((?:auth|registry|cdn)-(?:response|transport)|registry-redirect-policy|local-validation):"
+            rb"((?:auth|registry|cdn|r2)-(?:response|transport)|"
+            rb"registry-redirect-policy(?:-cloudfront|-r2|-other)?|local-validation):"
             rb"(none|[1-5][0-9]{2})\n",
             completed.stderr,
         )

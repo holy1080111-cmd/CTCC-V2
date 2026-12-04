@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import io
 import re
+import runpy
 import tarfile
+from contextlib import contextmanager
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import pytest
 import yaml
 
 from scripts import hermetic_workflow_profile_v1 as topology
+from scripts.native_validation import prepare_pg3_fresh_native_v1 as native_provision
 
 WORKFLOW = (
     Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ctcc-v2-ci.yml"
@@ -117,6 +123,91 @@ def test_native_pg3_uses_exact_source_and_only_publishes_public_evidence():
         temp + "ctcc-native-validation/fresh-custody.json",
     ]
     assert publish["with"]["if-no-files-found"] == "error"
+
+
+def test_native_pg3_follows_only_pinned_docker_blob_redirects(monkeypatch, tmp_path):
+    downloader = native_provision.INPUTS / (native_provision.TOOLS[0] + ".source")
+    assert (
+        native_provision.sha(downloader.read_bytes())
+        == native_provision.PINS[native_provision.TOOLS[0]]
+    )
+    module = runpy.run_path(str(downloader))
+    fetch = module["_fetch_blob"]
+    registry = "registry-1.docker.io"
+    cloudfront = "production.cloudfront.docker.com"
+    r2 = "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"
+    blob = "a" * 64
+    digest = "sha256:" + blob
+    path = f"/registry-v2/docker/registry/v2/blobs/sha256/aa/{blob}/data"
+    cf_query = "Expires=1796371800&Signature=fixture&Key-Pair-Id=sample"
+    sigv4 = urlencode(
+        {
+            "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+            "X-Amz-Credential": ("1" * 32) + "/20261204/auto/s3/aws4_request",
+            "X-Amz-Date": "20261204T090000Z",
+            "X-Amz-Expires": "1200",
+            "X-Amz-SignedHeaders": "host",
+            "X-Amz-Signature": "2" * 64,
+        }
+    )
+    r2_location = f"https://{r2}{path}?{sigv4}"
+    calls = []
+    writes = []
+    location = None
+    cdn_status = 200
+
+    @contextmanager
+    def get(_context, host, target, *, token=None):
+        calls.append((host, target, token))
+        if host == registry:
+            headers = Message()
+            headers["Location"] = location
+            yield SimpleNamespace(status=307, headers=headers)
+        else:
+            yield SimpleNamespace(status=cdn_status)
+
+    def write(_response, destination, expected_digest, size):
+        writes.append((destination, expected_digest, size))
+
+    monkeypatch.setitem(fetch.__globals__, "_get", get)
+    monkeypatch.setitem(fetch.__globals__, "_write_blob", write)
+    request = f"/v2/library/postgres/blobs/{digest}"
+    layer = ("test-layer.tar.gz", digest, 13)
+    for host, query in ((cloudfront, cf_query), (r2, sigv4)):
+        location = f"https://{host}{path}?{query}"
+        fetch(None, "library/postgres", "fixture-token", tmp_path, layer)
+        assert calls == [
+            (registry, request, "fixture-token"),
+            (host, f"{path}?{query}", None),
+        ]
+        assert writes == [(tmp_path / layer[0], digest, 13)]
+        calls.clear()
+        writes.clear()
+
+    for location in (
+        r2_location.replace("https://", "http://", 1),
+        r2_location.replace(r2, r2 + ".invalid", 1),
+        r2_location.replace(r2, "reader@" + r2, 1),
+        r2_location.replace(blob, "b" * 64, 1),
+        r2_location + "&X-Amz-Expires=1200",
+        r2_location.replace("X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=other"),
+        r2_location + "#blob",
+    ):
+        with pytest.raises(module["Refused"]):
+            fetch(None, "library/postgres", "fixture-token", tmp_path, layer)
+        assert calls == [(registry, request, "fixture-token")]
+        assert writes == []
+        calls.clear()
+
+    location = r2_location
+    cdn_status = 307
+    with pytest.raises(module["Refused"]):
+        fetch(None, "library/postgres", "fixture-token", tmp_path, layer)
+    assert calls == [
+        (registry, request, "fixture-token"),
+        (r2, f"{path}?{sigv4}", None),
+    ]
+    assert writes == []
 
 
 def _native_lanes_from_members(members):

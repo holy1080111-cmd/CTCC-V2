@@ -16,6 +16,7 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -23,6 +24,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 _REGISTRY = "registry-1.docker.io"
 _AUTH = "auth.docker.io"
 _CDN = "production.cloudfront.docker.com"
+_R2 = "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"
 _DIGEST = re.compile(r"sha256:[a-f0-9]{64}", re.ASCII)
 _TOKEN = re.compile(r"[A-Za-z0-9._~+-]{1,16383}", re.ASCII)
 _CHUNK = 1024 * 1024
@@ -182,6 +184,7 @@ def _layer_inputs(root, image):
 @contextmanager
 def _get(context, host, path, *, token=None):
     # Direct TLS. http.client never consults proxy, netrc or cookie settings.
+    _require(host in (_AUTH, _REGISTRY, _CDN, _R2))
     connection = http.client.HTTPSConnection(host, port=443, timeout=30, context=context)
     headers = {"Accept-Encoding": "identity"}
     if token is not None:
@@ -196,6 +199,7 @@ def _get(context, host, path, *, token=None):
                 _AUTH: "auth-transport",
                 _REGISTRY: "registry-transport",
                 _CDN: "cdn-transport",
+                _R2: "r2-transport",
             }[host]
             raise Refused(stage) from None
         with response:
@@ -223,17 +227,26 @@ def _anonymous_pull_token(context, repository):
     return token
 
 
-def _cloudfront_path(location, digest):
+def _redirect_parts(location):
     _require(
         type(location) is str and 0 < len(location) <= 8192
         and all(33 <= ord(char) <= 126 for char in location)
     )
-    parts = urlsplit(location)
+    return urlsplit(location)
+
+
+def _blob_path(digest):
+    _require(type(digest) is str and _DIGEST.fullmatch(digest) is not None)
     blob = digest[7:]
+    return f"/registry-v2/docker/registry/v2/blobs/sha256/{blob[:2]}/{blob}/data"
+
+
+def _cloudfront_path(location, digest):
+    parts = _redirect_parts(location)
     _require(
         parts.scheme == "https" and parts.netloc in (_CDN, _CDN + ":443")
         and not parts.fragment
-        and parts.path == f"/registry-v2/docker/registry/v2/blobs/sha256/{blob[:2]}/{blob}/data"
+        and parts.path == _blob_path(digest)
     )
     pairs = parse_qsl(parts.query, strict_parsing=True, max_num_fields=3)
     _require(
@@ -243,6 +256,55 @@ def _cloudfront_path(location, digest):
         )
     )
     return parts.path + "?" + parts.query
+
+
+def _r2_path(parts, digest):
+    _require(
+        parts.scheme == "https" and parts.netloc == _R2
+        and not parts.fragment and parts.path == _blob_path(digest)
+    )
+    # Validate the exact SigV4 query shape and forward its original bytes.
+    fields = parts.query.split("&")
+    _require(len(fields) == 6 and all(field.count("=") == 1 for field in fields))
+    query = _unique(field.split("=", 1) for field in fields)
+    _require(set(query) == {
+        "X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date",
+        "X-Amz-Expires", "X-Amz-SignedHeaders", "X-Amz-Signature",
+    })
+    signed_at, expires = query["X-Amz-Date"], query["X-Amz-Expires"]
+    _require(
+        query["X-Amz-Algorithm"] == "AWS4-HMAC-SHA256"
+        and query["X-Amz-SignedHeaders"] == "host"
+        and re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", signed_at) is not None
+        and re.fullmatch(r"[1-9][0-9]{0,5}", expires) is not None
+        and int(expires) <= 604800
+        and re.fullmatch(r"[a-f0-9]{64}", query["X-Amz-Signature"]) is not None
+    )
+    datetime.strptime(signed_at, "%Y%m%dT%H%M%SZ")
+    _require(
+        re.fullmatch(
+            rf"[a-f0-9]{{32}}%2F{signed_at[:8]}%2Fauto%2Fs3%2Faws4_request",
+            query["X-Amz-Credential"],
+        ) is not None
+    )
+    return parts.path + "?" + parts.query
+
+
+def _redirect_target(response, digest):
+    origin = "other"
+    try:
+        location = _header(response, "Location")
+        parts = _redirect_parts(location)
+        if parts.netloc in (_CDN, _CDN + ":443"):
+            origin = "cloudfront"
+            return _CDN, _cloudfront_path(location, digest)
+        if parts.netloc == _R2:
+            origin = "r2"
+            _require("#" not in location)
+            return _R2, _r2_path(parts, digest)
+        _require(False)
+    except ValueError:
+        raise Refused("registry-redirect-policy-" + origin, response.status) from None
 
 
 def _verify_bytes(source, expected, size, *, output=None, deadline=None):
@@ -275,14 +337,11 @@ def _fetch_blob(context, repository, token, assets, layer):
             return
         if response.status not in (301, 302, 303, 307, 308):
             raise Refused("registry-response", response.status)
-        try:
-            target = _cloudfront_path(_header(response, "Location"), digest)
-        except ValueError:
-            raise Refused("registry-redirect-policy", response.status) from None
+        host, target = _redirect_target(response, digest)
     # Independent TLS connection. The registry bearer is never forwarded.
-    with _get(context, _CDN, target) as response:
+    with _get(context, host, target) as response:
         if response.status != 200:
-            raise Refused("cdn-response", response.status)
+            raise Refused("r2-response" if host == _R2 else "cdn-response", response.status)
         _write_blob(response, assets / name, digest, size)
 
 
