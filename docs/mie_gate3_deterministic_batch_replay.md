@@ -215,6 +215,8 @@ local regular file paths and separately retained SHA-256 digests.
 python -B -m scripts.inspect_offline_mie shadow --trace $TraceFile --trace-sha256 $TraceSha256
 python -B -m scripts.inspect_offline_mie economic --plan $ConcentrationPlan --plan-sha256 $ConcentrationPlanSha256 --cohort $CohortFile --cohort-sha256 $CohortSha256
 python -B -m scripts.inspect_offline_mie cost-stress --plan $CostPlan --plan-sha256 $CostPlanSha256 --path $ReturnPath --path-sha256 $ReturnPathSha256
+python -B -m scripts.inspect_offline_mie moving-block --plan $MovingBlockPlan --plan-sha256 $MovingBlockPlanSha256 --cost-plan $CostPlan --cost-plan-sha256 $CostPlanSha256 --path $ReturnPath --path-sha256 $ReturnPathSha256
+python -B -m scripts.inspect_offline_mie order-reshuffle --plan $ReshufflePlan --plan-sha256 $ReshufflePlanSha256 --cost-plan $CostPlan --cost-plan-sha256 $CostPlanSha256 --path $ReturnPath --path-sha256 $ReturnPathSha256
 ```
 
 - `shadow` checks a complete serialized `MieShadowTrace` up to 4 MiB. It prints
@@ -224,15 +226,17 @@ python -B -m scripts.inspect_offline_mie cost-stress --plan $CostPlan --plan-sha
   in one currency.
 - `cost-stress` requires canonical `CostStressPlanV1` and `CostStressPathV1`
   files. It applies the existing six scenarios to the supplied fixed path.
+- `moving-block` and `order-reshuffle` require their canonical `MovingBlockPlanV1`
+  or `OrderReshufflePlanV1` plan and the pinned cost plan and fixed path. Both
+  modes run deterministic replications using the seed recorded in the plan.
 
-The read-only command prints one JSON diagnostic. Economic and cost stress
-include the evaluator's report and the SHA-256 of its canonical report bytes.
+The read-only command prints one JSON diagnostic. Economic, cost stress and the
+resampling modes include the evaluator's report and its canonical SHA-256.
 Keep that output private if it contains trade identifiers or sensitive cohort
 details. The command leaves source authenticity, independent preregistration,
 Gate 3, Gate 4, predictive and economic OOS, real-trade verification, and
 execution authority unverified. Errors produce a fixed refusal and exit `1`.
 
-The moving-block and order reshuffle diagnostics below remain Python APIs.
 Run the separate [offline fault checker](windows_tool_physical0058_v1.md#offline-fault-checks)
 for the fixed component regression roster.
 

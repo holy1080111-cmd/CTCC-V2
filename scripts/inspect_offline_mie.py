@@ -11,7 +11,12 @@ from pathlib import Path
 
 from app.domain.source_primitives import sha
 from app.mie.contracts import MieShadowTrace
-from app.mie.validation import cash_pnl_concentration_v1, cost_stress_v1
+from app.mie.validation import (
+    cash_pnl_concentration_v1,
+    cost_stress_v1,
+    moving_block_net_outcomes_v1,
+    order_reshuffle_net_outcomes_v1,
+)
 from scripts.evidence_json import read_evidence_json
 from scripts.verify_gate3_development_validation_groups import SHA256_RE, _read_bounded
 
@@ -76,6 +81,31 @@ def _inspect_shadow(args: argparse.Namespace) -> dict[str, object]:
     return {"replay_sha256": replay_sha256, "trace_authority": trace.authority}
 
 
+def _resample(args: argparse.Namespace):
+    plan = _read_pinned(args.plan, args.plan_sha256, cost_stress_v1._MAX_PLAN_BYTES)
+    cost_plan = _read_pinned(
+        args.cost_plan, args.cost_plan_sha256, cost_stress_v1._MAX_PLAN_BYTES
+    )
+    path = _read_pinned(args.path, args.path_sha256, cost_stress_v1._MAX_PATH_BYTES)
+    pins = {
+        "expected_cost_plan_sha256": args.cost_plan_sha256,
+        "expected_cost_path_sha256": args.path_sha256,
+    }
+    if args.mode == "moving-block":
+        return moving_block_net_outcomes_v1.evaluate_moving_block_v1(
+            plan,
+            cost_plan,
+            path,
+            expected_bootstrap_plan_sha256=args.plan_sha256,
+            **pins,
+        )
+    if args.mode == "order-reshuffle":
+        return order_reshuffle_net_outcomes_v1.evaluate_order_reshuffle_v1(
+            plan, cost_plan, path, expected_plan_sha256=args.plan_sha256, **pins
+        )
+    raise ValueError("offline_mie_input_refused")
+
+
 def _evaluate(args: argparse.Namespace) -> dict[str, object]:
     if args.mode == "economic":
         report = cash_pnl_concentration_v1.evaluate_cash_pnl_concentration_v1(
@@ -88,13 +118,15 @@ def _evaluate(args: argparse.Namespace) -> dict[str, object]:
             expected_plan_sha256=args.plan_sha256,
             expected_cohort_sha256=args.cohort_sha256,
         )
-    else:
+    elif args.mode == "cost-stress":
         report = cost_stress_v1.evaluate_cost_stress_v1(
             _read_pinned(args.plan, args.plan_sha256, cost_stress_v1._MAX_PLAN_BYTES),
             _read_pinned(args.path, args.path_sha256, cost_stress_v1._MAX_PATH_BYTES),
             expected_plan_sha256=args.plan_sha256,
             expected_path_sha256=args.path_sha256,
         )
+    else:
+        report = _resample(args)
     return {
         "report_sha256": report.sha256,
         "report": read_evidence_json(report.payload),
@@ -108,6 +140,8 @@ def main(argv: list[str] | None = None) -> int:
         ("shadow", ("trace",)),
         ("economic", ("plan", "cohort")),
         ("cost-stress", ("plan", "path")),
+        ("moving-block", ("plan", "cost-plan", "path")),
+        ("order-reshuffle", ("plan", "cost-plan", "path")),
     ):
         command = modes.add_parser(mode, allow_abbrev=False)
         for name in inputs:
