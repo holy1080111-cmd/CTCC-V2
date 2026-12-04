@@ -1,6 +1,7 @@
 """Negative/pure DATA contracts only; no genuine owner, DB or remote credit."""
 
 import asyncio
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ import pytest
 from app.trade_evidence import delivery_source_authority as gate
 from app.trade_evidence import native_notion_delivery_source_v55 as source
 from app.trade_qualification import native_continuation_guard_v1 as guard
+from tests.unit.test_trade_evidence_notion_adapter import destination
 
 
 @pytest.mark.parametrize("value", (None, False, True, {}, object()))
@@ -118,6 +120,131 @@ async def test_native_notion_expiry_refuses_on_each_exact_clock_boundary(
         source._check(state)
     assert failure.value.expired_clock == clock
     assert str(failure.value) == "notion_native_historical_source_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("head", ("63", "64"))
+@pytest.mark.parametrize("admission_seconds", (29, 30))
+async def test_stopped_reporting_admission_and_read_have_separate_deadlines(
+    monkeypatch, tmp_path, head, admission_seconds
+):
+    # Exercise the issuing state machine only. No database or delivery source
+    # is opened, and the synthetic reader always refuses before returning data.
+    second = 1_000_000_000
+    start = {"utc_ns": 1_800_000_000 * second, "monotonic_ns": 10 * second}
+    elapsed = 0
+    events = []
+    budgets = []
+    timeout = asyncio.timeout
+    lease = object()
+    factory = SimpleNamespace(kw={"bind": object()})
+    selected = SimpleNamespace(writer_factory=factory)
+    settings = source.configured.Settings.model_construct(
+        **(
+            dict.fromkeys(source.current58.native_only_lifespan._MUST_BE_FALSE, False)
+            | {
+                "environment": "production",
+                "notion_outbox_enabled": True,
+                "submission_outbox_enabled": True,
+                "notion_outbox_root": str(tmp_path),
+                "submission_outbox_root": str(tmp_path),
+                "notion_outbox_destination_file": str(tmp_path / "unused"),
+                "notion_outbox_destination_sha256": "b" * 64,
+            }
+        ),
+    )
+
+    def stamp():
+        return {clock: value + elapsed * second for clock, value in start.items()}
+
+    def record_timeout(seconds):
+        budgets.append(seconds)
+        return timeout(seconds)
+
+    def load_destination(*_):
+        nonlocal elapsed
+        elapsed = 1
+        return destination()
+
+    async def admit():
+        nonlocal elapsed
+        assert not source._ISSUING
+        events.append("admit")
+        elapsed = admission_seconds
+        return lease
+
+    async def close(value):
+        assert value is lease
+        events.append("close")
+
+    async def read(binding, *, key):
+        nonlocal elapsed
+        assert key is source._REPOSITORY_KEY_V55
+        events.append("read")
+        state = source._ISSUING[binding]
+        elapsed = 31
+        source._check(state)
+        assert state["phase"] == "READING"
+        assert state["monotonic_deadline_ns"] == start["monotonic_ns"] + 59 * second
+        assert state["expires_at"] == source.utc_from_ns(start["utc_ns"] + 59 * second)
+        raise source.current_projection.Current58NotionProjectionRefused("lineage")
+
+    monkeypatch.setattr(source.configured, "get_settings", lambda: settings)
+    monkeypatch.setattr(source.native_clock, "native_stamp", stamp)
+    monkeypatch.setattr(source.asyncio, "timeout", record_timeout)
+    monkeypatch.setattr(guard, "save_native_guard_v1", lambda *_: None)
+    monkeypatch.setattr(guard, "check_saved_native_guard_v1", lambda _: None)
+    monkeypatch.setattr(
+        source.root_pin,
+        "pin_outbox_root_v1",
+        lambda _: nullcontext(SimpleNamespace(check=lambda: None)),
+    )
+    monkeypatch.setattr(source.notion_binding, "load_destination", load_destination)
+    monkeypatch.setattr(source.history, "_factory_pin", lambda _: "fixture")
+    monkeypatch.setattr(
+        source.account, "_database_connection_pin_v4", lambda _: "fixture"
+    )
+    # The wrapper pins the I/O replaced in this test. Keep its settings predicate.
+    monkeypatch.setattr(
+        source.current58,
+        f"require_retrospective{head}_reporting_settings_v1",
+        source.current58._require_retrospective_reporting_settings,
+    )
+    monkeypatch.setattr(
+        source.current58, f"acquire_retrospective{head}_reporting_v1", admit
+    )
+    monkeypatch.setattr(
+        source.current58, f"close_retrospective{head}_reporting_v1", close
+    )
+    monkeypatch.setattr(
+        source.current58,
+        f"retrospective{head}_reporting_context_v1",
+        lambda *_args, **_kwargs: (selected, None),
+    )
+    monkeypatch.setattr(
+        source.current_projection,
+        f"read_retrospective{head}_notion_projection_v1",
+        read,
+    )
+
+    with pytest.raises(source.NativeNotionSourceUnavailable) as denied:
+        await source._acquire_native_notion_delivery_source_v55(
+            root=tmp_path,
+            report_id="report",
+            expected_envelope_sha256="a" * 64,
+            retrospective_head=f"00{head}",
+        )
+    if admission_seconds == 29:
+        assert denied.value.stage == "lineage"
+        assert events == ["admit", "read", "close"]
+        assert budgets == [29, 30]
+    else:
+        cause = denied.value.__context__
+        assert isinstance(cause, source.NativeNotionSourceUnavailable)
+        assert cause.expired_clock == "utc"
+        assert events == ["admit", "close"]
+        assert budgets == [29]
+    assert not source._ISSUING and not source._CAPS and not source._UNKNOWN
 
 
 def test_callback_object_is_rejected_before_any_attribute_is_called():

@@ -229,9 +229,9 @@ report delivery requires DB0064. Report generation uses the reviewed DB0060
 flow. Run the isolated upgrade-and-readback integration case before activating
 the DB0064 worker.
 
-DB0064 role admission has its own 30-second deadline. The 30-second source
-lifetime starts after the destination, role, and factory checks succeed and
-before either report readback begins. Both deadlines are checked against UTC
+DB0063 and DB0064 role admission use a separate 30-second deadline. The
+30-second source lifetime starts after the destination, role, and factory
+checks succeed and before either report readback begins. Both deadlines are checked against UTC
 and a monotonic clock. A refusal leaves the report pending for the outbox.
 
 On Windows, use the verified package and its `Install-CTCC-0058.ps1` with

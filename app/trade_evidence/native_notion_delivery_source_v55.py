@@ -396,6 +396,7 @@ async def _acquire_native_notion_delivery_source_v55(
     outbox._name(report_id)
     expected = pin(expected_envelope_sha256)
     namespace = queue(settings.submission_outbox_queue_namespace)
+    stopped_report = retrospective_head in ("0063", "0064")
     stamp = native_clock.native_stamp()
     state = {
         "token": object(),
@@ -409,7 +410,7 @@ async def _acquire_native_notion_delivery_source_v55(
         "report_id": report_id,
         "namespace": namespace,
         "envelope_sha256": expected,
-        "phase": "PREPARING" if retrospective_head == "0064" else "READING",
+        "phase": "PREPARING" if stopped_report else "READING",
         "closed": False,
     }
     guard.save_native_guard_v1(state, _NATIVE_GUARD)
@@ -435,24 +436,20 @@ async def _acquire_native_notion_delivery_source_v55(
         # This worker owns this real engine on its own event loop. The issuer
         # cannot accept an injected sessionmaker, DB connection or mocked row.
         reader = reports.read_native_notion_projection_v55
-        head = None
+        head = acquire_stopped_reporting = None
         stage = "lease"
         if retrospective_head == "0064":
             head, state_slot = "0064", "retrospective64_lease"
             context = current58.retrospective64_reporting_context_v1
             close_reporting = current58.close_retrospective64_reporting_v1
             reader = current_projection.read_retrospective64_notion_projection_v1
-            remaining_ns = (
-                state["monotonic_deadline_ns"] - state["last"]["monotonic_ns"]
-            )
-            async with asyncio.timeout(remaining_ns / 1_000_000_000):
-                current_cap = await current58.acquire_retrospective64_reporting_v1()
+            acquire_stopped_reporting = current58.acquire_retrospective64_reporting_v1
         elif retrospective_head == "0063":
             head, state_slot = "0063", "retrospective63_lease"
             context = current58.retrospective63_reporting_context_v1
             close_reporting = current58.close_retrospective63_reporting_v1
             reader = current_projection.read_retrospective63_notion_projection_v1
-            current_cap = await current58.acquire_retrospective63_reporting_v1()
+            acquire_stopped_reporting = current58.acquire_retrospective63_reporting_v1
         elif retrospective_head == "0060":
             head, state_slot = "0060", "retrospective60_lease"
             context = current58.retrospective60_reporting_context_v1
@@ -465,6 +462,12 @@ async def _acquire_native_notion_delivery_source_v55(
             close_reporting = current58.close_current58_reporting_v1
             reader = current_projection.read_current58_notion_projection_v1
             current_cap = await current58.acquire_current58_reporting_v1()
+        if acquire_stopped_reporting is not None:
+            remaining_ns = (
+                state["monotonic_deadline_ns"] - state["last"]["monotonic_ns"]
+            )
+            async with asyncio.timeout(remaining_ns / 1_000_000_000):
+                current_cap = await acquire_stopped_reporting()
         if head is not None:
             if current_cap is None:
                 _deny(stage)
@@ -492,7 +495,7 @@ async def _acquire_native_notion_delivery_source_v55(
             factory_pin=history._factory_pin(factory),
             database_pin=account._database_connection_pin_v4(factory),
         )
-        if head == "0064":
+        if stopped_report:
             # Admission has not exposed this binding. Preserve the measured
             # clock sequence and start the source lifetime before either read.
             admitted_stamp = _check(state)
