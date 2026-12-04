@@ -474,14 +474,12 @@ class _WindowsAPI:
             wintypes.BOOL,
         )
 
-    def open_directory(self, path: Path, *, publisher=False):
-        # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES (+ FILE_ADD_FILE for lease).
-        # Attribute-only access is exempt from sharing checks and cannot pin a
-        # directory. LIST_DIRECTORY/ADD_FILE use the read/write data access bits.
-        # Omitting FILE_SHARE_WRITE on the root serializes cooperating publishers;
-        # no directory handle ever grants FILE_SHARE_DELETE to ancestor replacement.
+    def open_directory(self, path: Path, *, publisher=False, share_write=True):
+        # FILE_LIST_DIRECTORY and FILE_READ_ATTRIBUTES pin the directory.
+        # Only publishers request FILE_ADD_FILE. The root can exclude other
+        # writers independently of that permission. Never share deletion.
         access = 0x81 | (0x2 if publisher else 0)
-        share = 0x1 if publisher else 0x3
+        share = 0x1 if publisher or not share_write else 0x3
         return self._open(
             path, access, share, 3, 0x02000000 | 0x00200000, directory=True
         )
@@ -592,11 +590,14 @@ class _WindowsDirectory:
 
 
 @contextmanager
-def _windows_root(root: Path):
+def _windows_root(root: Path, *, read_only=False):
     api = _WindowsAPI()
     with ExitStack() as stack:
         for path in (*reversed(root.parents), root):
-            handle = api.open_directory(path, publisher=path == root)
+            if path == root and read_only:
+                handle = api.open_directory(path, share_write=False)
+            else:
+                handle = api.open_directory(path, publisher=path == root)
             stack.callback(api.close, handle)
         yield _WindowsDirectory(root, api)
 

@@ -861,8 +861,9 @@ class UnexpectedPublicationIO(BaseException):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows owned-directory primitive")
+@pytest.mark.parametrize("read_only", [False, True], ids=["publisher", "reader"])
 def test_native_windows_owned_root_handle_enforces_publisher_and_rename_exclusion(
-    storage_root, tmp_path
+    storage_root, tmp_path, monkeypatch, read_only
 ):
     source = storage_root
     destination = source.with_name(source.name + "-primitive-moved")
@@ -872,16 +873,25 @@ def test_native_windows_owned_root_handle_enforces_publisher_and_rename_exclusio
     # A positive baseline distinguishes handle exclusion from an unrelated ACL.
     source.rename(destination)
     destination.rename(source)
-    api = storage_module._WindowsAPI()
-    handle = api.open_directory(source, publisher=True)
-    second_handle = None
-    try:
-        try:
-            second_handle = api.open_directory(source, publisher=True)
-        except OSError as exc:
-            assert exc.winerror == 32, f"Expected sharing violation, got {exc!r}"
-        else:
+    (source / "receipt.json").write_bytes(b"committed")
+    directory_opens = []
+    native_open = storage_module._WindowsAPI._open
+
+    def observe_open(api, path, access, share, *args, **kwargs):
+        if path == source:
+            directory_opens.append((access, share))
+        return native_open(api, path, access, share, *args, **kwargs)
+
+    monkeypatch.setattr(storage_module._WindowsAPI, "_open", observe_open)
+    with storage_module._windows_root(source, read_only=read_only) as directory:
+        assert directory_opens == [(0x81 if read_only else 0x83, 0x1)]
+        assert directory.read("receipt.json", 1024) == b"committed"
+        with (
+            pytest.raises(PermissionError) as error,
+            storage_module._windows_root(source),
+        ):
             pytest.fail("a second publisher acquired the already-leased owned root")
+        assert error.value.winerror == 32
         try:
             source.rename(destination)
         except OSError as exc:
@@ -889,10 +899,6 @@ def test_native_windows_owned_root_handle_enforces_publisher_and_rename_exclusio
         else:
             destination.rename(source)
             pytest.fail("the owned root could be renamed while its handle was held")
-    finally:
-        if second_handle is not None:
-            api.close(second_handle)
-        api.close(handle)
     source.rename(destination)
     destination.rename(source)
     assert source.is_dir()

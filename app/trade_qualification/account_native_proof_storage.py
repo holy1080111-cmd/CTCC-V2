@@ -64,10 +64,13 @@ def _readback_schema(document):
     raise proof.NativeAccountProofError("native_account_proof_contract_invalid")
 
 
-def _root_context(root):
+def _root_context(root, *, read_only=False):
     if type(root) not in (PosixPath, WindowsPath):
         raise proof.NativeAccountProofError("native_path_required")
-    return (_windows_root if os.name == "nt" else _posix_root)(_root_path(root))
+    root = _root_path(root)
+    if os.name == "nt" and read_only:
+        return _windows_root(root, read_only=True)
+    return (_windows_root if os.name == "nt" else _posix_root)(root)
 
 
 def _root_identity(root):

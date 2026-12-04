@@ -189,7 +189,7 @@ def _read_file(path, maximum):
     if type(path) is not type(Path()) or not path.is_absolute():
         _deny("controlled_writer_coverage_native_path_required")
     before = os.stat(path, follow_symlinks=False)
-    with storage._root_context(path.parent) as directory:
+    with storage._root_context(path.parent, read_only=True) as directory:
         root_identity = storage._root_identity(path.parent)
         raw = directory.read(path.name, maximum)
     after = os.stat(path, follow_symlinks=False)
