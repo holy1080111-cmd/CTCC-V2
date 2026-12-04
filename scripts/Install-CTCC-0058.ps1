@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
+    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
     [string] $Mode = 'Plan',
     [Parameter(Mandatory = $true)] [string] $PackageRoot,
     [string] $PackageIdentitySha256,
@@ -55,6 +55,9 @@ try {
     } elseif ($PSBoundParameters.ContainsKey('ConfigurationIntentId') -or $ResolveConfiguration) {
         throw 'CTCC_STOP:CONFIGURATION_RECOVERY_MODE_REQUIRED'
     }
+    if ($Mode -eq 'CheckDemoConnection' -and ($Tool -ne 'demo' -or [string]::IsNullOrWhiteSpace($ProfileFile))) {
+        throw 'CTCC_STOP:DEMO_DIAGNOSTIC_PROFILE_REQUIRED'
+    }
     $IsStaging = $Mode -in @('Plan', 'Stage', 'Upgrade')
     if (-not $IsStaging -and $PackageIdentitySha256 -notmatch '^[a-f0-9]{64}$') {
         throw 'CTCC_STOP:PACKAGE_IDENTITY_REQUIRED'
@@ -101,7 +104,11 @@ try {
         if ($RecoveryExitCode -notin @(0, 1, 3)) { throw 'CTCC_STOP:CONFIGURATION_RECOVERY_UNEXPECTED_EXIT' }
         exit $RecoveryExitCode
     }
-    $Operation = if ($Mode -eq 'Check') { '--check' } else { '--serve' }
+    $Operation = switch ($Mode) {
+        'Check' { '--check' }
+        'CheckDemoConnection' { '--check-demo-connection' }
+        default { '--serve' }
+    }
     $ReportTools = @('report-0063', 'report-0064')
     $Launcher = switch ($Tool) {
         'paper' { 'scripts.run_paper58_owned_v1' }

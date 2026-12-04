@@ -8,7 +8,7 @@ import re
 import sys
 from collections.abc import Sequence
 
-from app.config.settings import get_settings
+from app.config.settings import Settings, get_settings
 from app.domain.source_primitives import canonical
 from app.exchange.okx.errors import OkxPrivateApiError
 from app.exchange.okx.private_rest import OkxDemoPrivateRestClient
@@ -43,9 +43,10 @@ _STOPPED = {
 
 
 async def check_demo_connection(
-    *, include_key_policy: bool = False
+    *, include_key_policy: bool = False, settings: Settings | None = None
 ) -> dict[str, object]:
-    settings = get_settings()
+    if settings is None:
+        settings = get_settings()
     if (
         settings.environment == "test"
         or not settings.okx_demo_enabled

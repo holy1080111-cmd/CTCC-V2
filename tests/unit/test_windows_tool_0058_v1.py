@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -1270,6 +1270,156 @@ def test_configuration_recovery_refuses_wrong_action_or_profile(
     monkeypatch.setattr(tool, "verify_dependencies", verify)
     assert launcher.main(["--profile", str(tmp_path / "private.json"), *arguments]) == 1
     verify.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["status"] == "REFUSED"
+
+
+@pytest.fixture
+def installed_demo_diagnostic(tmp_path, monkeypatch):
+    from scripts import check_okx_demo_connection as diagnostic
+
+    source = tmp_path / "source"
+    path = tmp_path / "tool-profile.json"
+    doc = document(
+        "demo",
+        schema=profile.SCHEMA,
+        package_root=str(tmp_path),
+        package_identity_sha256="a" * 64,
+    )
+    doc["settings"].update(
+        okx_demo_api_key="synthetic-selected-demo-key",
+        okx_demo_api_secret="synthetic-selected-demo-secret",
+        okx_demo_api_passphrase="synthetic-selected-demo-phrase",
+    )
+    path.write_bytes(tool.canonical(doc))
+    monkeypatch.setattr(tool, "_SOURCE", source)
+    monkeypatch.setattr(profile, "__file__", str(source / "app/config/profile.py"))
+    monkeypatch.setattr(profile, "_private", Path.read_bytes)
+    monkeypatch.setattr(
+        launcher.sys, "executable", str(tmp_path / "runtime/Scripts/python.exe")
+    )
+    monkeypatch.setattr(launcher.sys, "prefix", str(tmp_path / "runtime"))
+    monkeypatch.setenv(profile.ENVIRONMENT_NAME, str(tmp_path / "other.json"))
+    monkeypatch.setenv("OKX_DEMO_API_KEY", "synthetic-inherited-demo-key")
+    verify_source = Mock()
+    verify_dependencies = Mock()
+    build_app = Mock(side_effect=AssertionError("diagnostic must not build the app"))
+    signed_read = AsyncMock()
+    client = Mock(
+        return_value=SimpleNamespace(
+            pinned_read_session=nullcontext, account_config_selector_v2=signed_read
+        )
+    )
+    ambient_settings = Mock(
+        side_effect=AssertionError("diagnostic must use the selected profile")
+    )
+    monkeypatch.setattr(tool, "verify", verify_source)
+    monkeypatch.setattr(tool, "verify_dependencies", verify_dependencies)
+    monkeypatch.setattr(launcher, "build_tool", build_app)
+    monkeypatch.setattr(diagnostic, "OkxDemoPrivateRestClient", client)
+    monkeypatch.setattr(diagnostic, "get_settings", ambient_settings)
+    yield SimpleNamespace(
+        path=path,
+        doc=doc,
+        arguments=["--profile", str(path), "--check-demo-connection"],
+        verify_source=verify_source,
+        verify_dependencies=verify_dependencies,
+        client=client,
+        signed_read=signed_read,
+        auth_error=diagnostic.OkxPrivateApiError,
+    )
+    build_app.assert_not_called()
+    ambient_settings.assert_not_called()
+
+
+@pytest.mark.parametrize("okx_code", [None, "50110"])
+def test_installed_demo_diagnostic_is_bound_to_verified_profile_and_never_starts_app(
+    installed_demo_diagnostic, tmp_path, capsys, okx_code
+):
+    diagnostic = installed_demo_diagnostic
+
+    def read_config():
+        diagnostic.verify_source.assert_called_once_with(tmp_path, "a" * 64)
+        diagnostic.verify_dependencies.assert_called_once_with(tmp_path)
+        with pytest.raises(OSError), launcher.runtime_lock(tmp_path):
+            pytest.fail("diagnostic did not hold the runtime lock")
+        settings = diagnostic.client.call_args.kwargs["settings"]
+        assert settings.okx_demo_api_key.get_secret_value() == (
+            "synthetic-selected-demo-key"
+        )
+        assert settings.okx_demo_rest_base_url == "https://openapi.okx.com"
+        assert settings.okx_demo_read_max_retries == 0
+        assert not settings.okx_demo_allow_order_writes
+        assert not settings.okx_demo_auto_execution
+        assert settings.ctcc_native_pg_tls_ca_sha256 == ""
+        if okx_code:
+            raise diagnostic.auth_error("private provider IP 8.8.4.4", code=okx_code)
+        return SimpleNamespace(
+            data=(
+                {
+                    "uid": "414141",
+                    "mainUid": "818181",
+                    "ip": "8.8.4.4",
+                    "perm": "read_only,trade",
+                },
+            )
+        )
+
+    diagnostic.signed_read.side_effect = read_config
+    assert launcher.main(diagnostic.arguments) == (1 if okx_code else 0)
+    diagnostic.signed_read.assert_awaited_once_with()
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert all(
+        text not in output.out
+        for text in (
+            "8.8.4.4",
+            "414141",
+            "818181",
+            "synthetic-selected-demo",
+            str(tmp_path),
+        )
+    )
+    result = json.loads(output.out)
+    assert result["status"] == (
+        "IP_NOT_WHITELISTED" if okx_code else "SIGNED_CONFIG_OBSERVED"
+    )
+    assert result.get("okx_code") == okx_code
+    assert result["source_verified"] is result["registered_site_verified"] is False
+    assert result["account_complete"] is result["execution_authority"] is False
+    assert result["order_writes"] == 0
+    if okx_code:
+        assert "api_key_policy" not in result
+    else:
+        assert result["api_key_policy"]["current_egress_ip_verified"] is False
+
+
+@pytest.mark.parametrize("profile_mode", ["analysis", "demo-recovery", "live"])
+def test_installed_demo_diagnostic_refuses_other_profiles_before_network(
+    installed_demo_diagnostic, capsys, profile_mode
+):
+    diagnostic = installed_demo_diagnostic
+    diagnostic.doc["mode"] = profile_mode
+    diagnostic.doc["settings"] = document()["settings"]
+    diagnostic.path.write_bytes(tool.canonical(diagnostic.doc))
+    assert launcher.main(diagnostic.arguments) == 1
+    diagnostic.verify_dependencies.assert_not_called()
+    diagnostic.client.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["status"] == "REFUSED"
+
+
+def test_installed_demo_diagnostic_withholds_result_if_profile_changes_during_read(
+    installed_demo_diagnostic, capsys
+):
+    diagnostic = installed_demo_diagnostic
+
+    def replaced_profile():
+        diagnostic.doc["settings"]["okx_demo_api_key"] = "synthetic-replacement-key"
+        diagnostic.path.write_bytes(tool.canonical(diagnostic.doc))
+        raise diagnostic.auth_error("private provider IP", code="50110")
+
+    diagnostic.signed_read.side_effect = replaced_profile
+    assert launcher.main(diagnostic.arguments) == 1
+    diagnostic.signed_read.assert_awaited_once_with()
     assert json.loads(capsys.readouterr().out)["status"] == "REFUSED"
 
 

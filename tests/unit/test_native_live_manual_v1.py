@@ -27,7 +27,12 @@ CHALLENGE = "b" * 64
 _STOP_DASHBOARD_PROBE = r"""
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const script = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const watchdog = setTimeout(() => {
+  console.error('STOP_DASHBOARD_PROBE_DEADLINE');
+  process.exitCode = 1;
+}, Number(process.argv[3]));
+console.error('STOP_DASHBOARD_PROBE_LOADING');
+const script = require('node:fs').readFileSync(process.argv[2], 'utf8');
 const controls = new Map(), replies = [], calls = [];
 const get = id => {
   if (!controls.has(id)) controls.set(id, { value:'', checked:false, hidden:false, disabled:false, events:{},
@@ -83,6 +88,7 @@ function fillPhrases() {
   get('clearPhrase').value=challenge.clear_stop_phrase;
   get('armPhrase').events.input();
 }
+console.error('STOP_DASHBOARD_PROBE_RUNNING');
 (async()=>{
   assert.equal(calls.length,0);
   get('token').value=token;
@@ -188,26 +194,45 @@ function fillPhrases() {
   assert.equal(calls.filter(call=>call.route==='stop').length,3);
   assert.equal(replies.length,0);
   console.log('PASS');
-})().catch(error=>{console.error(error);process.exitCode=1;});
+})().catch(error=>{console.error(error);process.exitCode=1;})
+    .finally(()=>clearTimeout(watchdog));
 """
 
 
-def test_live_dashboard_can_stop_while_another_response_is_pending():
+def _run_dashboard_stop_probe(tmp_path, script, *, watchdog_ms=5000):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is unavailable for the browser-script regression")
-    page = render_live_manual_dashboard_v1().body.decode()
-    script = re.search(r"<script[^>]*>(.*?)</script>", page, re.DOTALL)[1]
-    result = subprocess.run(
-        [node, "-e", _STOP_DASHBOARD_PROBE],
-        input=json.dumps(script),
+    probe = tmp_path / "live-stop-probe.cjs"
+    dashboard = tmp_path / "live-dashboard.js"
+    probe.write_text(_STOP_DASHBOARD_PROBE, encoding="utf-8")
+    dashboard.write_text(script, encoding="utf-8")
+    return subprocess.run(
+        [node, str(probe), str(dashboard), str(watchdog_ms)],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         capture_output=True,
-        timeout=10,
+        timeout=45,
         check=False,
     )
+
+
+def test_live_dashboard_can_stop_while_another_response_is_pending(tmp_path):
+    page = render_live_manual_dashboard_v1().body.decode()
+    script = re.search(r"<script[^>]*>(.*?)</script>", page, re.DOTALL)[1]
+    result = _run_dashboard_stop_probe(tmp_path, script)
     assert result.returncode == 0 and result.stdout.strip() == "PASS", result.stderr
+
+
+def test_live_dashboard_probe_refuses_an_unsettled_response(tmp_path):
+    script = (
+        "document.getElementById('refresh').addEventListener("
+        "'click', () => new Promise(() => {}));"
+    )
+    result = _run_dashboard_stop_probe(tmp_path, script, watchdog_ms=100)
+    assert result.returncode == 1 and not result.stdout
+    assert result.stderr.splitlines()[-1:] == ["STOP_DASHBOARD_PROBE_DEADLINE"]
 
 
 def _data():

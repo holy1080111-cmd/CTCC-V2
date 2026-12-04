@@ -310,6 +310,52 @@ def configure_process(profile, *, expected_mode=None):
     return document
 
 
+def _require_installed_runtime(document):
+    root = Path(document["package_root"])
+    package.need(package._SOURCE == root / "source")
+    # Never substitute host packages for the separately installed Windows lock.
+    package.need(
+        Path(sys.executable).resolve() == root / "runtime/Scripts/python.exe"
+        and Path(sys.prefix).resolve() == root / "runtime"
+    )
+    package.verify_dependencies(root)
+    return root
+
+
+def _check_installed_demo_connection(profile):
+    from app.config.settings import Settings
+    from app.config.windows_tool_profile_0058_v1 import (
+        _private,
+        build_profile_settings,
+        read_profile,
+    )
+    from scripts.check_okx_demo_connection import check_demo_connection
+
+    selected = _private(profile)
+    document = read_profile(profile)
+    package.need(
+        document["mode"] == "demo"
+        and package.canonical(document)
+        == package.canonical(package.json.loads(selected))
+    )
+    root = _require_installed_runtime(document)
+    # Use an explicit settings instance from the selected bytes, with no API or DB startup.
+    settings = build_profile_settings(Settings, document).model_copy(
+        update={
+            "okx_demo_allow_order_writes": False,
+            "okx_demo_auto_execution": False,
+        }
+    )
+    with runtime_lock(root):
+        package.need(_private(profile) == selected)
+        result = asyncio.run(
+            check_demo_connection(settings=settings, include_key_policy=True)
+        )
+        package.need(_private(profile) == selected)
+    print(package.canonical(result).decode("ascii"), flush=True)
+    return 0 if result["status"] == "SIGNED_CONFIG_OBSERVED" else 1
+
+
 def main(arguments=None):
     parser = package.PrivateParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", type=Path, required=True)
@@ -318,6 +364,7 @@ def main(arguments=None):
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
+    mode.add_argument("--check-demo-connection", action="store_true")
     mode.add_argument("--serve", action="store_true")
     mode.add_argument("--configuration-intent-id")
     parser.add_argument("--resolve-configuration", action="store_true")
@@ -329,6 +376,10 @@ def main(arguments=None):
         package.need(not args.resolve_configuration or intent_id is not None)
         if intent_id is not None:
             package.need(re.fullmatch(r"[a-f0-9]{64}", intent_id) is not None)
+        profile = args.profile.absolute()
+        if args.check_demo_connection:
+            package.need(args.expected_mode in (None, "demo"))
+            return _check_installed_demo_connection(profile)
         # FileIO.readline does not read beyond the startup frame into the
         # control channel. Everything after that frame must be EOF.
         desktop_pipe = sys.stdin.buffer.raw if args.desktop_readiness_stdin else None
@@ -336,7 +387,6 @@ def main(arguments=None):
         if desktop_pipe is not None:
             package.need(stat.S_ISFIFO(os.fstat(desktop_pipe.fileno()).st_mode))
             startup = _desktop_startup(desktop_pipe)
-        profile = args.profile.absolute()
         if startup is not None:
             from app.config.windows_tool_profile_0058_v1 import _private
 
@@ -348,15 +398,7 @@ def main(arguments=None):
         package.need(intent_id is None or document["mode"] == "demo-recovery")
         if startup is not None:
             package.need(package.sha(_private(profile)) == startup["profile_sha256"])
-        root = Path(document["package_root"])
-        package.need(package._SOURCE == root / "source")
-        # The isolated interpreter is mandatory; host packages never silently
-        # substitute for the separately installed exact Windows lock.
-        package.need(
-            Path(sys.executable).resolve() == root / "runtime/Scripts/python.exe"
-            and Path(sys.prefix).resolve() == root / "runtime"
-        )
-        package.verify_dependencies(root)
+        root = _require_installed_runtime(document)
         with runtime_lock(root):
             if intent_id is not None:
                 from scripts.recover_native_demo_leverage_0061_v1 import (

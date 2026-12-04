@@ -150,6 +150,27 @@ provisioned. Live uses its distinct dedicated runtime configuration, never a
 Demo DSN/identity fallback. Its legacy write flags remain OFF even when the
 dedicated source credentials are configured.
 
+### Diagnose a Demo connection before starting the tool
+
+With the installed release and its private Demo profile, run:
+
+```powershell
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode CheckDemoConnection -Tool demo -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $DemoProfile
+```
+
+The launcher checks the installed source, dependencies and selected profile,
+then sends one signed Demo account configuration GET to the configured
+official endpoint. Run this while the tool is closed. It does not start the
+API, contact the database, retry the request or submit an order. Add
+`-DryRun` to verify the package without sending the request.
+
+Read the diagnostic JSON's `status`. `SIGNED_CONFIG_OBSERVED` confirms that
+the single read succeeded. `IP_NOT_WHITELISTED` (OKX `50110`) means the
+request was rejected by the key's IP restriction. The result contains no
+account ID, IP, credentials or raw exchange response. Account identity,
+complete reconciliation and execution eligibility still require their
+separate checks.
+
 ### Persistent Paper on Windows
 
 Use the installed package with a fresh, dedicated PostgreSQL 17.11 database at
