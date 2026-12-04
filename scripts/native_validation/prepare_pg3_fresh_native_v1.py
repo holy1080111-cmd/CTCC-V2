@@ -1,6 +1,7 @@
 """Admit the pinned public N537 inputs and publish a disposable PG3 proof."""
 
 import argparse
+import ast
 import base64
 import gzip
 import hashlib
@@ -15,6 +16,7 @@ import xml.etree.ElementTree as etree
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+SELECTOR = "scripts/current0058_collection_v1.py"
 INPUTS = HERE / "prepare_pg3_fresh_native_v1.inputs"
 PG = "N397-validation-wsl-pg-authenticity-20261121"
 PY = "N434-pinned-linux-python-runtime-20261121"
@@ -95,12 +97,22 @@ STOP_NODE = (
     "tests/integration/test_retained0055_negative_stop_v1_pg.py::"
     "test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
 )
-LANES = {
-    "migration": (NODE, "ctcc.retained_pg.fresh_acceptance_request.v1"),
-    "normal-stop": (
-        STOP_NODE,
-        "ctcc.retained_pg.fresh_stopped0055_negative_acceptance_request.v1",
-    ),
+MIGRATION_REQUEST = "ctcc.retained_pg.fresh_acceptance_request.v1"
+STOP_REQUEST = "ctcc.retained_pg.fresh_stopped0055_negative_acceptance_request.v1"
+FAULT_SCHEMA = "ctcc.retained_pg.fresh_fault_acceptance_result.v1"
+FAULT_STATUS = "FRESH_PG3_FAULT_VERIFIED"
+# Per-lane required post-fault head, terminal state, and real commit count.
+FAULT_EXPECTED = {
+    "migration-rehearsal-fault": ("0017", "rolled_back", 0),
+    "migration-final-fault": ("0017", "rolled_back", 0),
+    "migration-rehearsal-null": ("0017", "rolled_back", 0),
+    "migration-final-null": ("0017", "rolled_back", 0),
+    "migration-lost-commit": ("0055", "commit_unknown", 1),
+    "migration-lost-readback": ("0055", "readback_required", 1),
+    "stop-journal-rollback": ("0055", "rolled_back", 0),
+    "stop-lost-commit": ("0055", "commit_unknown", 1),
+    "stop-trigger-canary": ("0055", "callback_refused", 0),
+    "stop-default-canary": ("0055", "callback_refused", 0),
 }
 OUTPUTS = {"junit.xml": 32768, "fresh-custody.json": 8192, "identity.json": 8192}
 WORKER_PHASES = frozenset(
@@ -187,6 +199,59 @@ class _FetchRefused(ValueError):
 def need(value):
     if not value:
         raise ValueError("native_pg3_provision_refused") from None
+
+
+def native_slots(raw):
+    assignments = [
+        node.value
+        for node in ast.parse(raw).body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "PG3_NATIVE_SLOTS"
+            for target in node.targets
+        )
+    ]
+    need(len(assignments) == 1)
+    slots = ast.literal_eval(assignments[0])
+    need(type(slots) is tuple and len(slots) == 2 + len(FAULT_EXPECTED))
+    for slot in slots:
+        need(type(slot) is tuple and len(slot) == 2)
+        lane, node = slot
+        need(type(lane) is type(node) is str)
+        need(
+            re.fullmatch(
+                r"tests/integration/test_retained(?:0017_owner_upgrade_0055|0055_negative_stop)_v1_pg"
+                r"\.py::test_[a-zA-Z0-9_]+(?:\[[a-zA-Z0-9_]+\])?",
+                node,
+            )
+            is not None
+        )
+    need(slots[:2] == (("migration", NODE), ("normal-stop", STOP_NODE)))
+    need(tuple(lane for lane, _ in slots[2:]) == tuple(FAULT_EXPECTED))
+    need(len({node for _, node in slots}) == len(slots))
+    return slots
+
+
+def lane_contracts():
+    path = HERE.parents[1] / SELECTOR
+    need(path.resolve(strict=True) == path and path.is_file())
+    selector = path.read_bytes()
+    need(0 < len(selector) <= 256 * 1024)
+    return {
+        lane: (
+            node,
+            STOP_REQUEST
+            if lane == "normal-stop" or lane.startswith("stop-")
+            else MIGRATION_REQUEST,
+        )
+        for lane, node in native_slots(selector)
+    }
+
+
+def native_artifact_name(lane, commit):
+    need(lane in ("migration", "normal-stop", *FAULT_EXPECTED))
+    suffix = {"migration": "", "normal-stop": "-stop"}.get(lane, f"-{lane}")
+    return f"ctcc-linux-native-pg3{suffix}-{commit}"
 
 
 def sha(raw):
@@ -359,6 +424,12 @@ def verify_subject(raw, source, assets):
             name = "scripts/native_validation/" + relative
             need(manifest_entries[name] == sha(data))
             need(archive_member(archive, entries, name, 4 * 1024 * 1024) == data)
+        selector = archive_member(archive, entries, SELECTOR, 256 * 1024)
+        need(
+            selector
+            == read(HERE.parents[1] / SELECTOR, 256 * 1024, manifest_entries[SELECTOR])
+        )
+        native_slots(selector)
         for name, digest in lock_pins(inputs).items():
             data = archive_member(archive, entries, name, 4 * 1024 * 1024)
             need(sha(data) == digest)
@@ -529,8 +600,9 @@ def make_tls():
 
 
 def stage(archive, support, source, *, lane="migration"):
-    need(type(lane) is str and lane in LANES)
-    _, schema = LANES[lane]
+    lanes = lane_contracts()
+    need(type(lane) is str and lane in lanes)
+    _, schema = lanes[lane]
     need(os.geteuid() == 0)
     check_dir(WORK, 0)
     read(support / OCI_RECEIPT, 8192, OCI_SHA)
@@ -634,9 +706,37 @@ def verify_fresh_stop(fresh):
     need(is_digest(before) and is_digest(after) and before != after)
 
 
+def verify_fault_receipt(fresh, lane):
+    need(type(lane) is str and lane in FAULT_EXPECTED)
+    head, terminal, commits = FAULT_EXPECTED[lane]
+    expected = {
+        "schema": FAULT_SCHEMA,
+        "status": FAULT_STATUS,
+        "fault": lane,
+        "database_head": head,
+        "terminal": terminal,
+        "commit_attempts": commits,
+        "fault_injection_verified": True,
+        "persisted_state_verified": True,
+        "cold_source_unchanged_verified": True,
+        "distinct_working_copy_verified": True,
+        "owned_server_fast_shutdown_verified": True,
+        "repeat_write_refused": True,
+        "canary_invocations": 0 if terminal == "callback_refused" else None,
+        "execution_authority": False,
+    }
+    verify_fields(fresh, expected, {"origin_sha256", "system_identifier_sha256"})
+    need(
+        is_digest(fresh["origin_sha256"])
+        and is_digest(fresh["system_identifier_sha256"])
+        and fresh["origin_sha256"] != fresh["system_identifier_sha256"]
+    )
+
+
 def verify_result(files, source, run_id, attempt, *, lane="migration"):
-    need(type(lane) is str and lane in LANES)
-    node, _ = LANES[lane]
+    lanes = lane_contracts()
+    need(type(lane) is str and lane in lanes)
+    node, _ = lanes[lane]
     need(files.keys() == OUTPUTS.keys())
     need(all(0 < len(raw) <= OUTPUTS[name] for name, raw in files.items()))
     expected = {
@@ -662,8 +762,10 @@ def verify_result(files, source, run_id, attempt, *, lane="migration"):
     )
     if lane == "normal-stop":
         verify_fresh_stop(fresh)
-    else:
+    elif lane == "migration":
         verify_fresh_migration(fresh)
+    else:
+        verify_fault_receipt(fresh, lane)
 
     junit = files["junit.xml"]
     need(b"<!" not in junit and b"\x00" not in junit)
@@ -750,11 +852,15 @@ def worker_status(path, success):
 
 
 def main():
+    lanes = lane_contracts()
     parser = argparse.ArgumentParser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("fetch")
     command.add_argument("support", type=Path)
     command.add_argument("source_root", type=Path)
+    command = commands.add_parser("artifact-name")
+    command.add_argument("lane", choices=tuple(lanes))
+    command.add_argument("commit")
     command = commands.add_parser("worker-status")
     command.add_argument("path", type=Path)
     command.add_argument("outcome", choices=("pass", "refused"))
@@ -769,12 +875,16 @@ def main():
             command.add_argument("run_id")
             command.add_argument("attempt")
         command.add_argument(
-            "lane", nargs="?", choices=tuple(LANES), default="migration"
+            "lane", nargs="?", choices=tuple(lanes), default="migration"
         )
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "fetch":
         fetch(args.support, args.source_root)
+        return
+    if args.command == "artifact-name":
+        need(re.fullmatch(r"[a-f0-9]{40}", args.commit) is not None)
+        print(native_artifact_name(args.lane, args.commit))
         return
     if args.command == "worker-status":
         worker_status(args.path, args.outcome == "pass")

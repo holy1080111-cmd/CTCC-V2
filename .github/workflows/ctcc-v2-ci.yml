@@ -146,18 +146,18 @@ jobs:
             "$RUNNER_TEMP/ctcc-native-pg3-support" "$GITHUB_WORKSPACE"
 
       - name: Execute the measured native PG3 test once
+        id: native
         shell: bash
         env:
           CTCC_NATIVE_PG3_LANE: ${{ matrix.lane }}
         run: |
           set -euo pipefail
-          case "$CTCC_NATIVE_PG3_LANE" in
-            migration|normal-stop) ;;
-            *) exit 1 ;;
-          esac
           commit="$(git rev-parse HEAD)"
           test "$commit" = "$GITHUB_SHA"
           python3 scripts/manifest.py --check
+          artifact="$(python3 -I -S -B scripts/native_validation/prepare_pg3_fresh_native_v1.py \
+            artifact-name "$CTCC_NATIVE_PG3_LANE" "$GITHUB_SHA")"
+          printf 'artifact=%s\n' "$artifact" >> "$GITHUB_OUTPUT"
           tree="$(git rev-parse 'HEAD^{tree}')"
           archive="$RUNNER_TEMP/ctcc-source.tar"
           git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$archive" "$commit"
@@ -172,7 +172,7 @@ jobs:
       - name: Preserve exact-source native PostgreSQL evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ctcc-linux-native-pg3${{ matrix.lane == 'normal-stop' && '-stop' || '' }}-${{ github.sha }}
+          name: ${{ steps.native.outputs.artifact }}
           path: |
             ${{ runner.temp }}/ctcc-source.tar
             ${{ runner.temp }}/ctcc-native-validation/identity.json

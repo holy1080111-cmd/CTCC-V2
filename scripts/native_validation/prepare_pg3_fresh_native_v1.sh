@@ -14,7 +14,7 @@ inner() {
     [[ $# == 14 && $EUID == 0 && $$ == 1 ]]
     local archive=$1 digest=$2 commit=$3 tree=$4 manifest=$5 support=$6
     local run_id=$7 attempt=$8 lane=$9 ns previous
-    [[ $lane == migration || $lane == normal-stop ]]
+    [[ $lane =~ ^[a-z][a-z0-9-]{0,39}$ ]]
     shift 9
     for ns in net mnt ipc pid uts; do
         previous=$1
@@ -63,12 +63,13 @@ case ${1-} in
         [[ $# == 9 || $# == 10 ]]
         archive=$1 digest=$2 commit=$3 tree=$4 manifest=$5 support=$6 output=$7
         run_id=$8 attempt=$9 lane=${10-migration}
-        [[ $lane == migration || $lane == normal-stop ]]
         [[ $archive == /* && $support == /* && $output == /* ]]
         [[ -f $archive && ! -L $archive && -d $support && ! -L $support ]]
         [[ $digest =~ ^[a-f0-9]{64}$ && $manifest =~ ^[a-f0-9]{64}$ ]]
         [[ $commit =~ ^[a-f0-9]{40}$ && $tree =~ ^[a-f0-9]{40}$ ]]
         [[ $run_id =~ ^[1-9][0-9]{0,19}$ && $attempt =~ ^[1-9][0-9]{0,19}$ ]]
+        /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C LANG=C \
+            /usr/bin/python3 -I -S -B "$processor" artifact-name "$lane" "$commit" >/dev/null
         [[ $(/usr/bin/readlink -f -- "${output%/*}") == "${output%/*}" ]]
         # The exclusive output directory reserves this job's sole native attempt.
         /usr/bin/mkdir -m 0700 -- "$output"

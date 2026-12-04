@@ -13,15 +13,95 @@ SCHEMA = "ctcc.current0058.collection.v1"
 SOURCE_HEAD = "0058"
 POSTGRES_COMPONENT_COUNT = 5
 SHARD_COUNT = 8
-PG3_NATIVE_NODE = (
-    "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
-    "::test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks"
+# Native launchers also read this literal from the exact source archive.
+PG3_NATIVE_SLOTS = (
+    (
+        "migration",
+        (
+            "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
+            "::test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_readbacks"
+        ),
+    ),
+    (
+        "normal-stop",
+        (
+            "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+            "::test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
+        ),
+    ),
+    (
+        "migration-rehearsal-fault",
+        (
+            "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
+            "::test_actual0017_upgrade0055_rehearsal_or_final_fault_restores_rows_and_catalog[1]"
+        ),
+    ),
+    (
+        "migration-final-fault",
+        (
+            "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
+            "::test_actual0017_upgrade0055_rehearsal_or_final_fault_restores_rows_and_catalog[2]"
+        ),
+    ),
+    (
+        "migration-rehearsal-null",
+        (
+            "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
+            "::test_actual0017_upgrade0055_null_flip_has_json_only_zero_delta_but_refuses[1]"
+        ),
+    ),
+    (
+        "migration-final-null",
+        (
+            "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
+            "::test_actual0017_upgrade0055_null_flip_has_json_only_zero_delta_but_refuses[2]"
+        ),
+    ),
+    (
+        "migration-lost-commit",
+        (
+            "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
+            "::test_actual0017_upgrade0055_real_commit_then_lost_result_never_reapplies"
+        ),
+    ),
+    (
+        "migration-lost-readback",
+        (
+            "tests/integration/test_retained0017_owner_upgrade_0055_v1_pg.py"
+            "::test_actual0017_upgrade0055_lost_independent_readback_reports_committed_uncertain"
+        ),
+    ),
+    (
+        "stop-journal-rollback",
+        (
+            "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+            "::test_actual0055_negative_stop_failure_after_real_journal_insert_rolls_everything_back"
+        ),
+    ),
+    (
+        "stop-lost-commit",
+        (
+            "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+            "::test_actual0055_negative_stop_real_commit_lost_result_is_terminal_and_not_repeated"
+        ),
+    ),
+    (
+        "stop-trigger-canary",
+        (
+            "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+            "::test_actual0055_negative_stop_refuses_foreign_callback_without_invoking_it[control_trigger_body]"
+        ),
+    ),
+    (
+        "stop-default-canary",
+        (
+            "tests/integration/test_retained0055_negative_stop_v1_pg.py"
+            "::test_actual0055_negative_stop_refuses_foreign_callback_without_invoking_it[audit_default]"
+        ),
+    ),
 )
-PG3_NATIVE_STOP_NODE = (
-    "tests/integration/test_retained0055_negative_stop_v1_pg.py"
-    "::test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
-)
-PG3_NATIVE_NODES = (PG3_NATIVE_NODE, PG3_NATIVE_STOP_NODE)
+PG3_NATIVE_NODES = tuple(node for _, node in PG3_NATIVE_SLOTS)
+PG3_NATIVE_NODE, PG3_NATIVE_STOP_NODE = PG3_NATIVE_NODES[:2]
 SUCCESSOR_PATHS = frozenset(
     {
         "tests/integration/test_native_live_ledger_v1_pg.py",
@@ -132,7 +212,7 @@ def _native_nodes(nodes):
     _need(
         type(nodes) is tuple
         and all(type(node) is str for node in nodes)
-        and nodes in ((), (PG3_NATIVE_NODE,), PG3_NATIVE_NODES)
+        and nodes in ((), PG3_NATIVE_NODES[:1], PG3_NATIVE_NODES[:2], PG3_NATIVE_NODES)
     )
 
 
@@ -188,6 +268,7 @@ def _record(mode, index, full, selected, observed, exitstatus):
 
 def verify_collection(raw, *, mode, index, report, native_nodes=PG3_NATIVE_NODES):
     _mode(mode, index)
+    _native_nodes(native_nodes)
     _need(type(raw) is bytes and 0 < len(raw) <= 32 * 1024 * 1024)
     record = read_evidence_json(raw)
     _need(
@@ -200,6 +281,8 @@ def verify_collection(raw, *, mode, index, report, native_nodes=PG3_NATIVE_NODES
         and all(type(node) is str for node in full)
         and len(full) == len(set(full))
     )
+    if mode == "postgres" and index == 3:
+        _need(set(native_nodes).issubset(full))
     expected = [
         node
         for node in full
@@ -246,6 +329,8 @@ def pytest_collection_modifyitems(session, config, items):
     _need(type(target) is str and bool(target))
     full = [item.nodeid for item in items]
     _need(bool(full) and len(full) == len(set(full)))
+    if mode == "postgres" and index == 3:
+        _need(set(PG3_NATIVE_NODES).issubset(full))
     _need(
         all(
             item.nodeid.split("::", 1)[0]

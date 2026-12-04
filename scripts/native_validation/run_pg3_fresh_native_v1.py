@@ -112,6 +112,18 @@ def canonical(value):
     ).encode("ascii")
 
 
+def _protocol():
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from scripts.native_validation import prepare_pg3_fresh_native_v1 as protocol
+
+    need(
+        Path(protocol.__file__)
+        == ROOT / "scripts/native_validation/prepare_pg3_fresh_native_v1.py"
+    )
+    return protocol
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     for key in ("archive", "fresh-request", "output"):
@@ -126,7 +138,7 @@ def parse_args(argv):
     ):
         parser.add_argument("--" + key, required=True)
     parser.add_argument(
-        "--lane", choices=("migration", "normal-stop"), default="migration"
+        "--lane", choices=tuple(_protocol().lane_contracts()), default="migration"
     )
     args = parser.parse_args(argv)
     args.source = {
@@ -217,7 +229,7 @@ def alias(custody, source, rootfs, *, readonly):
     need(os.path.samestat(source.stat(), target.stat()))
 
 
-def verify_junit(raw, *, normal_stop=False):
+def verify_junit(raw, *, normal_stop=False, node=None):
     need(type(normal_stop) is bool)
     need(type(raw) is bytes and 0 < len(raw) <= MAX_JUNIT)
     need(b"<!DOCTYPE" not in raw.upper() and b"<!ENTITY" not in raw.upper())
@@ -266,7 +278,10 @@ def verify_junit(raw, *, normal_stop=False):
             for node in (root, suite, case)
         )
     )
-    test_file, test_name = (STOP_TEST, STOP_CASE) if normal_stop else (TEST, CASE)
+    if node is None:
+        node = STOP_NODE if normal_stop else NODE
+    need(type(node) is str and node.count("::") == 1)
+    test_file, test_name = node.split("::")
     need(
         case.get("name") == test_name
         and case.get("classname") == test_file.removesuffix(".py").replace("/", ".")
@@ -330,6 +345,8 @@ def extract_subject(custody, manifest, args, outer, *, normal_stop):
         MODULE,
         "scripts/retained_pg_bootstrap_custody_v1.py",
         "scripts/manifest.py",
+        _protocol().SELECTOR,
+        "scripts/native_validation/prepare_pg3_fresh_native_v1.py",
     ):
         need(members[name][0] == custody._bounded_regular(ROOT / name, 262144))
     need("tests/retained_custody_fresh_resource_v1.py" in members)
@@ -340,6 +357,13 @@ def extract_subject(custody, manifest, args, outer, *, normal_stop):
         )
     else:
         need(TEST in members)
+    if args.lane in _protocol().FAULT_EXPECTED:
+        module = (
+            "tests/native_pg3_stop_faults_v1.py"
+            if normal_stop
+            else "tests/native_pg3_migration_faults_v1.py"
+        )
+        need({"tests/native_pg3_fault_driver_v1.py", module} <= members.keys())
     entries = manifest.read_manifest(subject / "MANIFEST.sha256")
     need(set(entries) == set(members) - {"MANIFEST.sha256"})
     need(
@@ -414,7 +438,7 @@ def prepare_chroot(
     return rootfs, runtime
 
 
-def read_fresh_custody(custody, operations, *, normal_stop):
+def read_fresh_custody(custody, operations, *, normal_stop, lane):
     entries = list(operations.iterdir())
     need(len(entries) == 1 and not entries[0].is_symlink() and entries[0].is_dir())
     need(
@@ -425,7 +449,9 @@ def read_fresh_custody(custody, operations, *, normal_stop):
     need(custody._private_bytes(entries[0] / "supervisor.stderr.private", 8192) == b"")
     result = json.loads(raw)
     need(type(result) is dict and raw == canonical(result) + b"\n")
-    if normal_stop:
+    if lane in _protocol().FAULT_EXPECTED:
+        _protocol().verify_fault_receipt(result, lane)
+    elif normal_stop:
         from tests import retained_custody_fresh_stop_resource_v1 as fixture
 
         fixture.assert_fresh_stop_acceptance_data_v1(result)
@@ -438,7 +464,7 @@ def read_fresh_custody(custody, operations, *, normal_stop):
     return raw
 
 
-def publish(custody, args, junit, fresh, *, normal_stop=False):
+def publish(custody, args, junit, fresh, *, node):
     identity = {
         "schema": SCHEMA,
         "commit": args.commit,
@@ -447,7 +473,7 @@ def publish(custody, args, junit, fresh, *, normal_stop=False):
         "manifest_sha256": args.manifest_sha256,
         "github_run_id": args.run_id,
         "github_run_attempt": args.run_attempt,
-        "nodeid": STOP_NODE if normal_stop else NODE,
+        "nodeid": node,
         "pytest_exitstatus": 0,
         "junit_sha256": sha(junit),
         "fresh_custody_sha256": sha(fresh),
@@ -467,7 +493,7 @@ def publish(custody, args, junit, fresh, *, normal_stop=False):
         need(custody._private_bytes(path, 65536) == raw)
 
 
-def run_case(args, *, normal_stop=False):
+def run_case(args, *, node, normal_stop):
     """Exercise one fixed case and read back its JUnit and supervisor receipt."""
     global PHASE
     need(type(normal_stop) is bool)
@@ -500,7 +526,7 @@ def run_case(args, *, normal_stop=False):
             "-B",
             "-c",
             PYTEST_PROGRAM,
-            STOP_NODE if normal_stop else NODE,
+            node,
         ],
         {
             "preexec_fn": lambda: custody._supervisor_preexec(rootfs, parent),
@@ -509,7 +535,12 @@ def run_case(args, *, normal_stop=False):
                 request_environment: str(args.fresh_request),
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
                 "TMPDIR": "/run/tmp",
-            },
+            }
+            | (
+                {"CTCC_PG3_FAULT_LANE": args.lane}
+                if args.lane in _protocol().FAULT_EXPECTED
+                else {}
+            ),
             "stdin": subprocess.DEVNULL,
             "close_fds": True,
         },
@@ -520,20 +551,25 @@ def run_case(args, *, normal_stop=False):
     )
     PHASE = "same_run_readback"
     junit = custody._bounded_regular(runtime / "result/positive.xml", MAX_JUNIT)
-    verify_junit(junit, normal_stop=normal_stop)
-    fresh = read_fresh_custody(custody, operations, normal_stop=normal_stop)
+    verify_junit(junit, node=node)
+    fresh = read_fresh_custody(
+        custody, operations, normal_stop=normal_stop, lane=args.lane
+    )
     need(Path("/proc/self/task/1/children").read_bytes().strip() == b"")
     return junit, fresh
 
 
 def run_worker(args):
     global PHASE
-    normal_stop = args.lane == "normal-stop"
-    junit, fresh = run_case(args, normal_stop=normal_stop)
+    protocol = _protocol()
+    node, schema = protocol.lane_contracts()[args.lane]
+    junit, fresh = run_case(
+        args, node=node, normal_stop=schema == protocol.STOP_REQUEST
+    )
     from scripts import retained_pg_bootstrap_custody_v1 as custody
 
     PHASE = "publication"
-    publish(custody, args, junit, fresh, normal_stop=normal_stop)
+    publish(custody, args, junit, fresh, node=node)
     print("PG3_NATIVE_FRESH_COMPONENT_PASS", flush=True)
     return 0
 

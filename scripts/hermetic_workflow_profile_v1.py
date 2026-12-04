@@ -11,6 +11,7 @@ import re
 import tarfile
 from pathlib import Path
 
+from scripts import current0058_collection_v1 as collection
 from scripts.current_hermetic_contract_dispatch_v1 import _archive_head
 from scripts.verify_final_hermetic import archive_files, archive_tree
 
@@ -21,17 +22,23 @@ PG3_NATIVE_SOURCE_FILES = frozenset(
         "scripts/native_validation/run_pg3_fresh_native_v1.py",
     }
 )
-PG3_NATIVE_MIGRATION_LANE = "migration"
-PG3_NATIVE_STOP_LANE = "normal-stop"
-PG3_NATIVE_STOP_NODE = (
-    "tests/integration/test_retained0055_negative_stop_v1_pg.py"
-    "::test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
-)
+PG3_NATIVE_MIGRATION_LANE = collection.PG3_NATIVE_SLOTS[0][0]
+PG3_NATIVE_STOP_LANE, PG3_NATIVE_STOP_NODE = collection.PG3_NATIVE_SLOTS[1]
 PG3_NATIVE_STOP_SOURCE_FILES = frozenset(
     {
         PG3_NATIVE_STOP_NODE.partition("::")[0],
         "tests/retained_custody_fresh_stop_resource_v1.py",
     }
+)
+PG3_NATIVE_SLOT_SOURCE_FILES = (
+    PG3_NATIVE_STOP_SOURCE_FILES
+    | {
+        "tests/retained_custody_fresh_resource_v1.py",
+        "tests/native_pg3_fault_driver_v1.py",
+        "tests/native_pg3_migration_faults_v1.py",
+        "tests/native_pg3_stop_faults_v1.py",
+    }
+    | frozenset(node.partition("::")[0] for _, node in collection.PG3_NATIVE_SLOTS)
 )
 _SELECTOR = "scripts/current0058_collection_v1.py"
 _WORKFLOW = ".github/workflows/ctcc-v2-ci.yml"
@@ -52,37 +59,52 @@ def _read_source_member(stream, name):
     return content
 
 
-def _stop_declarations(stream, files):
+def _selector_literals(stream, files):
     if _SELECTOR not in files:
-        return []
-    selector = ast.parse(_read_source_member(stream, _SELECTOR))
-    return [
-        statement
-        for statement in selector.body
-        if isinstance(statement, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "PG3_NATIVE_STOP_NODE"
-            for target in statement.targets
-        )
-    ]
+        return {}
+    literals = {}
+    try:
+        selector = ast.parse(_read_source_member(stream, _SELECTOR))
+        for statement in selector.body:
+            if not isinstance(statement, ast.Assign):
+                continue
+            for target in statement.targets:
+                if not isinstance(target, ast.Name) or target.id not in {
+                    "PG3_NATIVE_STOP_NODE",
+                    "PG3_NATIVE_SLOTS",
+                }:
+                    continue
+                if len(statement.targets) != 1 or target.id in literals:
+                    raise ValueError
+                literals[target.id] = ast.literal_eval(statement.value)
+        if "PG3_NATIVE_SLOTS" not in literals and any(
+            isinstance(item, ast.Name) and item.id == "PG3_NATIVE_SLOTS"
+            for item in ast.walk(selector)
+        ):
+            raise ValueError
+    except (SyntaxError, ValueError, TypeError):
+        raise ValueError("hermetic_workflow_native_pg3_incomplete") from None
+    return literals
 
 
 def _native_pg3_lanes(stream, head, files):
     native_files = PG3_NATIVE_SOURCE_FILES.intersection(files)
     if native_files and (head != 58 or native_files != PG3_NATIVE_SOURCE_FILES):
         raise ValueError("hermetic_workflow_native_pg3_incomplete")
-    lanes = [PG3_NATIVE_MIGRATION_LANE] if native_files else []
-    declarations = _stop_declarations(stream, files)
+    declarations = _selector_literals(stream, files)
     if not declarations:
-        return lanes
-    if (
-        not native_files
-        or len(declarations) != 1
-        or not isinstance(declarations[0].value, ast.Constant)
-        or declarations[0].value.value != PG3_NATIVE_STOP_NODE
-        or not PG3_NATIVE_STOP_SOURCE_FILES <= files.keys()
-        or _WORKFLOW not in files
-    ):
+        return [PG3_NATIVE_MIGRATION_LANE] if native_files else []
+    if "PG3_NATIVE_SLOTS" in declarations:
+        if declarations != {"PG3_NATIVE_SLOTS": collection.PG3_NATIVE_SLOTS}:
+            raise ValueError("hermetic_workflow_native_pg3_incomplete")
+        required = PG3_NATIVE_SLOT_SOURCE_FILES
+        lanes = [lane for lane, _ in collection.PG3_NATIVE_SLOTS]
+    else:
+        if declarations != {"PG3_NATIVE_STOP_NODE": PG3_NATIVE_STOP_NODE}:
+            raise ValueError("hermetic_workflow_native_pg3_incomplete")
+        required = PG3_NATIVE_STOP_SOURCE_FILES
+        lanes = [PG3_NATIVE_MIGRATION_LANE, PG3_NATIVE_STOP_LANE]
+    if not native_files or not required <= files.keys() or _WORKFLOW not in files:
         raise ValueError("hermetic_workflow_native_pg3_incomplete")
     workflow = _read_source_member(stream, _WORKFLOW)
     jobs = list(_NATIVE_JOB.finditer(workflow))
@@ -91,7 +113,7 @@ def _native_pg3_lanes(stream, head, files):
     job_body = re.split(rb"(?m)^  \S", workflow[jobs[0].end() :], maxsplit=1)[0]
     if len(_LANE_MATRIX.findall(job_body)) != 1:
         raise ValueError("hermetic_workflow_native_pg3_incomplete")
-    return [*lanes, PG3_NATIVE_STOP_LANE]
+    return lanes
 
 
 def profile(raw, *, commit, tree, archive_sha256):

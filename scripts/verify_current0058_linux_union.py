@@ -15,6 +15,7 @@ from scripts import current0058_full_hermetic_contract_v1 as contract
 from scripts import hermetic_workflow_profile_v1 as topology
 from scripts import verify_final_hermetic as shared
 from scripts.evidence_json import read_evidence_json
+from scripts.native_validation import prepare_pg3_fresh_native_v1 as native_protocol
 from scripts.native_validation import run_pg3_fresh_native_v1 as native_worker
 from scripts.versioned_hermetic_engine_v1 import HermeticProfileV1
 from scripts.versioned_hermetic_union_v1 import verify_union as verify_versioned_union
@@ -31,10 +32,7 @@ _NATIVE_STOP_NODE = (
     "tests/integration/test_retained0055_negative_stop_v1_pg.py"
     "::test_actual0055_negative_stop_preserves_rows_reasons_counters_and_one_uuid_journal"
 )
-_NATIVE_ROUTES = {
-    "migration": _NATIVE_NODE,
-    "normal-stop": _NATIVE_STOP_NODE,
-}
+_NATIVE_ROUTES = dict(contract.collection.PG3_NATIVE_SLOTS)
 _NATIVE_SCHEMA = "ctcc.current0058.pg3_native_component.v1"
 _PYTHON_ELF = "0e6475dfda68a9b2d93501449fc47593ca169010e8f4881577b97463fd0c1263"
 _VENDOR_TREE = "f2864cee254e795416117789eda90fd97d6d3c9492fde7090737d08f34a3ae28"
@@ -121,13 +119,30 @@ def _native_nodes(archive_path, *, commit, tree, manifest_sha256):
         manifest = _archive_member(archive, "MANIFEST.sha256", maximum=16 * 1024 * 1024)
         contract._need(contract.digest(manifest) == manifest_sha256)
         members = set(archive.getnames())
-        selector = ast.parse(
-            _archive_member(archive, "scripts/current0058_collection_v1.py")
-        )
+        selector_bytes = _archive_member(archive, native_protocol.SELECTOR)
+        selector = ast.parse(selector_bytes)
         workflow = _archive_member(archive, ".github/workflows/ctcc-v2-ci.yml")
     migration = _has_native_selector(selector, "PG3_NATIVE_NODE", _NATIVE_NODE)
     stop = _has_native_selector(selector, "PG3_NATIVE_STOP_NODE", _NATIVE_STOP_NODE)
     lanes = profile["postgres_native_pg3_lanes"]
+    has_fault_slots = any(
+        isinstance(statement, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "PG3_NATIVE_SLOTS"
+            for target in statement.targets
+        )
+        for statement in selector.body
+    )
+    if has_fault_slots:
+        slots = native_protocol.native_slots(selector_bytes)
+        contract._need(
+            tuple(lanes) == tuple(lane for lane, _ in slots)
+            and dict(slots) == _NATIVE_ROUTES
+            and profile["postgres_native_pg3"] is True
+            and topology.PG3_NATIVE_SOURCE_FILES <= members
+            and topology.PG3_NATIVE_STOP_SOURCE_FILES <= members
+        )
+        return tuple(node for _, node in slots)
     contract._need(
         type(lanes) is list
         and lanes in ([], ["migration"], ["migration", "normal-stop"])
@@ -159,8 +174,10 @@ def _native_component(
     node=_NATIVE_NODE,
 ):
     need = contract._need
-    need(node in (_NATIVE_NODE, _NATIVE_STOP_NODE))
-    normal_stop = node == _NATIVE_STOP_NODE
+    lanes_by_node = {value: lane for lane, value in _NATIVE_ROUTES.items()}
+    need(node in lanes_by_node)
+    lane = lanes_by_node[node]
+    normal_stop = lane == "normal-stop"
     need(
         all(
             type(value) is str and _GITHUB_NUMBER.fullmatch(value) is not None
@@ -194,8 +211,18 @@ def _native_component(
         "tests/retained_custody_fresh_resource_v1.py",
         *topology.PG3_NATIVE_SOURCE_FILES,
     }
-    if normal_stop:
+    if normal_stop or lane.startswith("stop-"):
         reviewed.update(topology.PG3_NATIVE_STOP_SOURCE_FILES)
+    if lane in native_protocol.FAULT_EXPECTED:
+        reviewed.update(
+            {
+                native_protocol.SELECTOR,
+                "tests/native_pg3_fault_driver_v1.py",
+                "tests/native_pg3_stop_faults_v1.py"
+                if lane.startswith("stop-")
+                else "tests/native_pg3_migration_faults_v1.py",
+            }
+        )
     manifest_lines = manifest.splitlines()
     need(reviewed <= files.keys())
     for name in reviewed:
@@ -227,7 +254,10 @@ def _native_component(
     )
     stock = read_evidence_json(stock_raw)
     need(type(stock) is dict and stock_raw == contract.canonical(stock) + b"\n")
-    if normal_stop:
+    if lane in native_protocol.FAULT_EXPECTED:
+        native_protocol.verify_fault_receipt(stock, lane)
+        migration = stock
+    elif normal_stop:
         assert_fresh_stop_acceptance_data_v1(stock)
         migration = stock["fresh_migration"]
     else:
@@ -235,8 +265,7 @@ def _native_component(
         assert_fresh_acceptance_data_v1(stock)
         need(stock["before_sha256"] != stock["after_sha256"])
         migration = stock
-    need((native_worker.STOP_NODE if normal_stop else native_worker.NODE) == node)
-    native_worker.verify_junit(junit_raw, normal_stop=normal_stop)
+    native_worker.verify_junit(junit_raw, node=node)
     return (
         node,
         (

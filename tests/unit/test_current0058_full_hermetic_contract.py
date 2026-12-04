@@ -237,13 +237,23 @@ def test_retained_report_delivery_is_required_only_in_successor_postgres_lane():
 
 def test_source58_rejects_unrecognized_native_routes():
     collection = full.collection
-    with pytest.raises(ValueError, match="current58_collection_invalid"):
-        collection.selected_for(
-            "postgres",
-            3,
-            collection.PG3_NATIVE_STOP_NODE,
-            native_nodes=(collection.PG3_NATIVE_STOP_NODE,),
+    native = collection.PG3_NATIVE_NODES
+    for unrecognized in ((collection.PG3_NATIVE_STOP_NODE,), native[:3], native[::-1]):
+        with pytest.raises(ValueError, match="current58_collection_invalid"):
+            collection.selected_for(
+                "postgres",
+                3,
+                collection.PG3_NATIVE_STOP_NODE,
+                native_nodes=unrecognized,
+            )
+    ordinary = native[1].partition("::")[0] + "::test_other_stop_case"
+    raw = contract.canonical(
+        collection._record(
+            "postgres", 3, [*native[:-1], ordinary], [ordinary], [ordinary], 0
         )
+    )
+    with pytest.raises(ValueError, match="current58_collection_invalid"):
+        collection.verify_collection(raw, mode="postgres", index=3, report={"tests": 1})
 
 
 def test_source58_selection_executes_every_old_and_new_required_case_exactly_once():
@@ -278,10 +288,11 @@ def test_source58_selection_executes_every_old_and_new_required_case_exactly_onc
             == selected
         )
     native = full.collection.PG3_NATIVE_NODES
-    assert native == (
+    assert native[:2] == (
         full.collection.PG3_NATIVE_NODE,
         full.collection.PG3_NATIVE_STOP_NODE,
     )
+    assert len(native) == len(set(native)) == 12
     assert set(native) <= set(nodes) and not set(native) & set(owned)
     assert all(full.collection.selected_for("full", None, node) for node in native)
     assert all(

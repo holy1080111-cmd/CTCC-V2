@@ -100,12 +100,15 @@ def test_native_pg3_uses_exact_source_and_only_publishes_public_evidence():
     assert "git show HEAD:MANIFEST.sha256" in execute["run"]
     assert '"$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"' in execute["run"]
     assert execute["env"] == {"CTCC_NATIVE_PG3_LANE": "${{ matrix.lane }}"}
-    assert "migration|normal-stop)" in execute["run"]
-    assert execute["run"].splitlines()[-1].strip() == '"$CTCC_NATIVE_PG3_LANE"'
-    assert publish["with"]["name"] == (
-        "ctcc-linux-native-pg3${{ matrix.lane == 'normal-stop' && '-stop' || '' }}"
-        "-${{ github.sha }}"
+    assert execute["id"] == "native"
+    assert (
+        "python3 -I -S -B scripts/native_validation/prepare_pg3_fresh_native_v1.py"
+        in execute["run"]
     )
+    assert 'artifact-name "$CTCC_NATIVE_PG3_LANE" "$GITHUB_SHA"' in execute["run"]
+    assert '"$GITHUB_OUTPUT"' in execute["run"]
+    assert execute["run"].splitlines()[-1].strip() == '"$CTCC_NATIVE_PG3_LANE"'
+    assert publish["with"]["name"] == "${{ steps.native.outputs.artifact }}"
     temp = "${{ runner.temp }}/"
     assert publish["with"]["path"].splitlines() == [
         temp + "ctcc-source.tar",
@@ -150,7 +153,52 @@ def test_archive_topology_requires_closed_stop_adoption():
             b"  linux-postgres-native:", b"  unrelated-job:", 1
         )
     }
-    for incomplete in (missing_stop_resource, foreign_selector, malformed_workflow):
+    native_slots = topology.collection.PG3_NATIVE_SLOTS
+    native_selector = topology._SELECTOR
+    current = (
+        migration
+        | dict.fromkeys(topology.PG3_NATIVE_SLOT_SOURCE_FILES, b"fixture\n")
+        | workflow
+        | {native_selector: f"PG3_NATIVE_SLOTS = {native_slots!r}\n".encode()}
+    )
+    assert _native_lanes_from_members(current) == [
+        "migration",
+        "normal-stop",
+        "migration-rehearsal-fault",
+        "migration-final-fault",
+        "migration-rehearsal-null",
+        "migration-final-null",
+        "migration-lost-commit",
+        "migration-lost-readback",
+        "stop-journal-rollback",
+        "stop-lost-commit",
+        "stop-trigger-canary",
+        "stop-default-canary",
+    ]
+    missing_migration_resource = current.copy()
+    del missing_migration_resource["tests/retained_custody_fresh_resource_v1.py"]
+    missing_fault_driver = current.copy()
+    del missing_fault_driver["tests/native_pg3_fault_driver_v1.py"]
+    incomplete_slots = current | {
+        native_selector: f"PG3_NATIVE_SLOTS = {native_slots[:-1]!r}\n".encode(),
+    }
+    changed_node = (*native_slots[:-1], ("stop-default-canary", native_slots[-2][1]))
+    duplicated_native_case = current | {
+        native_selector: f"PG3_NATIVE_SLOTS = {changed_node!r}\n".encode(),
+    }
+    dropped_slots = current | {
+        native_selector: b"PG3_NATIVE_NODES = tuple(node for _, node in PG3_NATIVE_SLOTS)\n",
+    }
+    for incomplete in (
+        missing_stop_resource,
+        foreign_selector,
+        malformed_workflow,
+        missing_migration_resource,
+        missing_fault_driver,
+        incomplete_slots,
+        duplicated_native_case,
+        dropped_slots,
+    ):
         with pytest.raises(ValueError, match="hermetic_workflow_native_pg3_incomplete"):
             _native_lanes_from_members(incomplete)
 

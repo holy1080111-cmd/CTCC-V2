@@ -20,7 +20,7 @@ from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncTransaction, create_async_engine
+from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from scripts import current0056_fitted_catalog_measurement_v1 as measurement
@@ -245,119 +245,40 @@ async def test_actual0017_upgrade0055_genuine_outer_rehearsal_commit_and_two_rea
 
 @pytest.mark.parametrize("phase", (1, 2))
 async def test_actual0017_upgrade0055_rehearsal_or_final_fault_restores_rows_and_catalog(
-    _canonical_upgrade17_lab, monkeypatch, phase
+    phase, request
 ):
-    owner, pins, prepared, _args, _audit, _private = _canonical_upgrade17_lab
-    before = await subject._readonly_before(owner, pins)
-    real, calls = subject._migrate, []
+    from tests.native_pg3_fault_driver_v1 import run_case
 
-    def fail(connection, script):
-        real(connection, script)
-        calls.append(1)
-        if len(calls) == phase:
-            raise RuntimeError("declared isolated migration fault")
-
-    monkeypatch.setattr(subject, "_migrate", fail)
-    with pytest.raises(subject.Retained0017UpgradeRefused):
-        await subject._commit_once(owner, pins, prepared, before)
-    assert len(calls) == phase and await subject._readonly_before(owner, pins) == before
+    lane = "migration-rehearsal-fault" if phase == 1 else "migration-final-fault"
+    run_case(lane, request.node.nodeid)
 
 
 @pytest.mark.parametrize("phase", (1, 2))
 async def test_actual0017_upgrade0055_null_flip_has_json_only_zero_delta_but_refuses(
-    _canonical_upgrade17_lab, monkeypatch, phase
+    phase, request
 ):
-    owner, pins, prepared, _args, audit_id, _private = _canonical_upgrade17_lab
-    before = await subject._readonly_before(owner, pins)
-    real, calls, old_equal = subject._migrate, [], []
+    from tests.native_pg3_fault_driver_v1 import run_case
 
-    def corrupt(connection, script):
-        real(connection, script)
-        calls.append(1)
-        if len(calls) == phase:
-            old = connection.scalar(
-                text(
-                    "SELECT pg_catalog.to_jsonb(a)::pg_catalog.text FROM public.audit_logs a WHERE id=:id"
-                ),
-                {"id": audit_id},
-            )
-            connection.execute(
-                text(
-                    "UPDATE public.audit_logs SET \"before\"='null'::pg_catalog.jsonb WHERE id=:id"
-                ),
-                {"id": audit_id},
-            )
-            old_equal.append(
-                old
-                == connection.scalar(
-                    text(
-                        "SELECT pg_catalog.to_jsonb(a)::pg_catalog.text FROM public.audit_logs a WHERE id=:id"
-                    ),
-                    {"id": audit_id},
-                )
-            )
-
-    monkeypatch.setattr(subject, "_migrate", corrupt)
-    with pytest.raises(subject.Retained0017UpgradeRefused):
-        await subject._commit_once(owner, pins, prepared, before)
-    assert old_equal == [True] and len(calls) == phase
-    assert await subject._readonly_before(owner, pins) == before
+    lane = "migration-rehearsal-null" if phase == 1 else "migration-final-null"
+    run_case(lane, request.node.nodeid)
 
 
 async def test_actual0017_upgrade0055_real_commit_then_lost_result_never_reapplies(
-    _canonical_upgrade17_lab, monkeypatch
+    request,
 ):
-    owner, pins, prepared, _args, _audit, _private = _canonical_upgrade17_lab
-    before = await subject._readonly_before(owner, pins)
-    real_commit, commits = AsyncTransaction.commit, []
+    from tests.native_pg3_fault_driver_v1 import run_case
 
-    async def lost(transaction):
-        await real_commit(transaction)
-        commits.append(1)
-        raise OSError("declared lost commit acknowledgement")
-
-    monkeypatch.setattr(AsyncTransaction, "commit", lost)
-    with pytest.raises(subject.Retained0017UpgradeCommitUnknown):
-        await subject._commit_once(owner, pins, prepared, before)
-    assert commits == [1]
-    monkeypatch.setattr(AsyncTransaction, "commit", real_commit)
-    async with owner.connect() as connection:
-        assert (
-            await connection.scalar(
-                text("SELECT version_num FROM public.alembic_version")
-            )
-            == "0055"
-        )
-    with pytest.raises(subject.Retained0017UpgradeRefused):
-        await subject._commit_once(owner, pins, prepared, before)
-    assert commits == [1]
+    lane = "migration-lost-commit"
+    run_case(lane, request.node.nodeid)
 
 
 async def test_actual0017_upgrade0055_lost_independent_readback_reports_committed_uncertain(
-    _canonical_upgrade17_lab, monkeypatch
+    request,
 ):
-    owner, pins, _prepared, arguments, _audit, _private = _canonical_upgrade17_lab
-    real, reads = subject._after, []
+    from tests.native_pg3_fault_driver_v1 import run_case
 
-    async def unavailable(*args, **kwargs):
-        if kwargs["read_only"]:
-            reads.append(1)
-            raise OSError("declared independent readback failure")
-        return await real(*args, **kwargs)
-
-    monkeypatch.setattr(subject, "_after", unavailable)
-    with pytest.raises(subject.Retained0017UpgradeReadbackRequired):
-        await subject.upgrade_preserved_owner_0017_to_0055_v1(
-            pins, confirmation=subject.CONFIRMATION, **arguments
-        )
-    assert reads == [1]
-    async with owner.connect() as connection:
-        assert (
-            await connection.scalar(
-                text("SELECT version_num FROM public.alembic_version")
-            )
-            == "0055"
-        )
+    lane = "migration-lost-readback"
+    run_case(lane, request.node.nodeid)
 
 
 async def test_actual0017_upgrade0055_unresolved_legacy_intent_is_retained_and_no_ddl_runs(

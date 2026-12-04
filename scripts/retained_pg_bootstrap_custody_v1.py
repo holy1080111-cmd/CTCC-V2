@@ -3411,7 +3411,7 @@ def _reserve_stopped55_negative_launch_v1(request, snapshot):
     )
 
 
-def _run_fixed_supervisor_v1(request, files, source, origin):
+def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None):
     """One fixed genuine-runtime launcher, no external proof/listener adapter.
 
     Its child executes this same archived module using the verified real venv.
@@ -3420,6 +3420,19 @@ def _run_fixed_supervisor_v1(request, files, source, origin):
     """
     _linux()
     _need(type(origin) is _Origin)
+    if fault_lane is not None:
+        from scripts.native_validation import prepare_pg3_fresh_native_v1 as protocol
+
+        _need(type(fault_lane) is str and fault_lane in protocol.FAULT_EXPECTED)
+        _need(
+            origin
+            is (
+                _Origin.FRESH_STOPPED55_NEGATIVE
+                if fault_lane.startswith("stop-")
+                else _Origin.FRESH_FIXTURE
+            )
+            and request.get("schema") == protocol.lane_contracts()[fault_lane][1]
+        )
     has_cold_input = origin not in (
         _Origin.FRESH_FIXTURE,
         _Origin.FRESH_STOPPED55_NEGATIVE,
@@ -3534,6 +3547,8 @@ def _run_fixed_supervisor_v1(request, files, source, origin):
             "file": "/run/resources/negative-stop-eligibility.json",
         }
     _write_private(runtime / "request.json", _canonical(inner_request))
+    if fault_lane is not None:
+        _write_private(runtime / "fault-lane.json", _canonical({"lane": fault_lane}))
     _readonly_bind(Path(files.python_rootfs), python_mount)
     # runtime already contains source/image/vendor bind-submounts. A plain
     # bind would expose their empty underlying directories inside the chroot.
@@ -3559,6 +3574,12 @@ def _run_fixed_supervisor_v1(request, files, source, origin):
         f"from scripts.retained_pg_bootstrap_custody_v1 import {entry};"
         f"raise SystemExit({entry}())"
     )
+    if fault_lane is not None:
+        program = (
+            "import sys;sys.path.insert(0,'/run/resources/source');"
+            "from tests.native_pg3_fault_driver_v1 import supervisor_main;"
+            "raise SystemExit(supervisor_main())"
+        )
     controller_pid = os.getpid()
     common = {
         "preexec_fn": lambda: _supervisor_preexec(python_mount, controller_pid),
@@ -3591,6 +3612,9 @@ def _run_fixed_supervisor_v1(request, files, source, origin):
     )
     result = json.loads(outcome.stdout)
     _need(type(result) is dict and result.get("execution_authority") is False)
+    if fault_lane is not None:
+        protocol.verify_fault_receipt(result, fault_lane)
+        return result
     expected_status = (
         (
             _PRESERVED_PLAN_STATUS
@@ -3886,7 +3910,9 @@ async def _execute_fresh_stop_acceptance_v1(resources, source):
     }
 
 
-async def _execute_stopped55_v1(request, files, *, negative_stop, fresh_stopped=None):
+async def _execute_stopped55_v1(
+    request, files, *, negative_stop, fresh_stopped=None, fault_lane=None
+):
     from sqlalchemy.engine import URL
     from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy.pool import NullPool
@@ -3894,6 +3920,15 @@ async def _execute_stopped55_v1(request, files, *, negative_stop, fresh_stopped=
     from scripts import retained0017_owner_upgrade_0055_v1 as owner_api
     from scripts import retained0055_negative_stop_reassert_v1 as negative
 
+    if fault_lane is not None:
+        from scripts.native_validation import prepare_pg3_fresh_native_v1 as protocol
+
+        _need(
+            fresh_stopped is not None
+            and type(fault_lane) is str
+            and fault_lane in protocol.FAULT_EXPECTED
+            and fault_lane.startswith("stop-")
+        )
     route = negative.canonical.OwnerRoutePinsV1(**request["route"])
     source = request["source"]
     if fresh_stopped is not None:
@@ -4106,16 +4141,28 @@ async def _execute_stopped55_v1(request, files, *, negative_stop, fresh_stopped=
             options = {"expected_after_sha256": expected_after_sha256}
             if fresh_stopped is not None:
                 options["verify_fresh_fixture_journal"] = True
-            result = await negative._run_owned_stopped55_negative_v1(
-                lease, engine, pins, archive, **options
-            )
-            committed = True
-            final = _record(lease)
-            _need(
-                final.phase is _Phase.READBACK_ONLY
-                and final.commit_attempts == 1
-                and final.journal_step == 4
-            )
+            if fault_lane is None:
+                result = await negative._run_owned_stopped55_negative_v1(
+                    lease, engine, pins, archive, **options
+                )
+                committed = True
+                final = _record(lease)
+                _need(
+                    final.phase is _Phase.READBACK_ONLY
+                    and final.commit_attempts == 1
+                    and final.journal_step == 4
+                )
+            else:
+                from tests.native_pg3_stop_faults_v1 import exercise_armed_fixture
+
+                result = await exercise_armed_fixture(
+                    lease, engine, pins, archive, expected_after_sha256, fault_lane
+                )
+                _need(
+                    type(result) is dict
+                    and result["commit_attempts"] == record.commit_attempts
+                )
+                committed = record.commit_attempts == 1
             if fresh_stopped is None:
                 result["negative_eligibility_sha256"] = request["eligibility"]["sha256"]
         else:
@@ -4132,6 +4179,15 @@ async def _execute_stopped55_v1(request, files, *, negative_stop, fresh_stopped=
         _need(stopped_status == "FAST_SHUTDOWN_0")
         _need(_control_state(_run_image(control, common, 5)) == system)
         _verify_cold_tree(cold_fd, parsed)
+        if fault_lane is not None:
+            return {
+                **result,
+                "origin_sha256": record.origin_sha256,
+                "system_identifier_sha256": record.system_identifier_sha256,
+                "cold_source_unchanged_verified": True,
+                "distinct_working_copy_verified": True,
+                "owned_server_fast_shutdown_verified": True,
+            }
         if fresh_stopped is not None:
             return {
                 "normal_stop": result,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from scripts import verify_final_hermetic as shared
 from scripts.evidence_json import read_evidence_json
+from scripts.native_validation import prepare_pg3_fresh_native_v1 as native_protocol
 from scripts.verify_current0055_linux_union import (
     _archive_identity,
     _selected_passed_cases,
@@ -50,17 +51,12 @@ def verify_union(
     selection_options = {}
     if profile is HermeticProfileV1.CURRENT0058:
         supported = contract.collection.PG3_NATIVE_NODES
-        need(native_nodes in ((), supported[:1], supported))
+        need(native_nodes in ((), supported[:1], supported[:2], supported))
         selection_options = {"native_nodes": native_nodes}
+        by_node = {node: lane for lane, node in contract.collection.PG3_NATIVE_SLOTS}
         native_specs = tuple(
-            zip(
-                native_nodes,
-                (
-                    f"ctcc-linux-native-pg3-{commit}",
-                    f"ctcc-linux-native-pg3-stop-{commit}",
-                )[: len(native_nodes)],
-                strict=True,
-            )
+            (node, native_protocol.native_artifact_name(by_node[node], commit))
+            for node in native_nodes
         )
     else:
         need(not native_nodes)

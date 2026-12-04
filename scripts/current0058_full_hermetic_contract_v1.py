@@ -557,11 +557,13 @@ def required_cases(mode, index, *, native_nodes=collection.PG3_NATIVE_NODES):
     collection._native_nodes(native_nodes)
     if mode == "shard":
         return ()
-    cases = REQUIRED_CASES
-    if native_nodes != collection.PG3_NATIVE_NODES:
-        # The archived required roster grew with each separate native route.
-        absent = PG3_NATIVE_CASES[len(native_nodes) :]
-        cases = tuple(case for case in cases if case not in absent)
+    # For historical archives, retain the required-case contract for their
+    # own native lane profile. Their full collection still includes the
+    # existing cases that the archive assigned to Docker.
+    not_required_by_archive = frozenset(PG3_NATIVE_CASES[len(native_nodes) :])
+    cases = tuple(
+        case for case in REQUIRED_CASES if case not in not_required_by_archive
+    )
     if mode == "full":
         return cases
     return tuple(
