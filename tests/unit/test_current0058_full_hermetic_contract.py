@@ -313,7 +313,7 @@ def test_source58_selection_executes_every_old_and_new_required_case_exactly_onc
     assert len(full.LIVE_CONTROLLED_CLOSE_CASES) == 43
     assert set(full.LIVE_CONTROLLED_CLOSE_CASES) <= set(full.REQUIRED_CASES)
     assert set(full.LIVE_CONTROLLED_CLOSE_CASES) <= set(full.SUCCESSOR_CASES)
-    assert len(full.STOPPED_SETUP_CASES) == 2
+    assert len(full.STOPPED_SETUP_CASES) == 4
     assert set(full.STOPPED_SETUP_CASES) <= set(full.REQUIRED_CASES)
     assert set(full.LIVE_LIFECYCLE_CASES) <= set(full.REQUIRED_CASES)
     assert set(full.LIVE_OPERATOR_CASES) <= set(full.REQUIRED_CASES)

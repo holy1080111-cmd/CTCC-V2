@@ -8,15 +8,22 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+import time
 
+import httpx
 import pytest
 
+from app.config.settings import Settings
+from app.exchange.okx.private_rest import OkxDemoPrivateRestClient
+from app.trade_qualification import account_time_probe
 from tests.original_account_tls_fixture import (
     shared_history_original_tls_contexts as shared_history_original_tls_contexts,  # noqa: PLC0414 - explicit reviewed fixture.
 )
 from tests.original_account_tls_fixture import (
     shared_history_original_tls_harness,
 )
+from tests.unit.test_qualification_account_capture import config
+from tests.unit.test_qualification_account_collector import credentials
 
 pytestmark = pytest.mark.asyncio
 
@@ -60,6 +67,124 @@ async def _close_test_peer(writer):
         await asyncio.wait_for(writer.wait_closed(), timeout=2)
     except (ConnectionError, ssl.SSLError, TimeoutError):
         writer.transport.abort()
+
+
+async def test_native_current_loopback_authenticates_selector_and_public_time(
+    monkeypatch, shared_history_original_tls_contexts
+):
+    # Keep this TLS and HMAC test independent of the Windows precision probe.
+    # Client and synthetic venue use the same monotonic test timeline.
+    wall_start, monotonic_start = time.time_ns(), time.monotonic_ns()
+
+    def stamp():
+        now = time.monotonic_ns()
+        return {"utc_ns": wall_start + now - monotonic_start, "monotonic_ns": now}
+
+    monkeypatch.setattr(account_time_probe, "native_stamp", stamp)
+    demo = credentials()
+    client = OkxDemoPrivateRestClient(
+        settings=Settings(
+            _env_file=None,
+            environment="production",
+            okx_demo_enabled=True,
+            okx_demo_api_key=demo.api_key,
+            okx_demo_api_secret=demo.api_secret,
+            okx_demo_api_passphrase=demo.passphrase,
+            okx_demo_rest_base_url=account_time_probe.ORIGIN,
+            okx_demo_read_max_retries=0,
+        )
+    )
+    async with shared_history_original_tls_harness(
+        monkeypatch,
+        shared_history_original_tls_contexts,
+        change=lambda stream, index, data: None,
+        native_current=True,
+    ) as state:
+        state.public_time_ns = lambda: stamp()["utc_ns"]
+        state.script = [("account_config", [config()]), ("exchange_time", None)]
+        with client.pinned_read_session():
+            observed = await client.account_config_selector_v2()
+        assert observed.data == (config(),)
+        assert observed.account_complete is observed.execution_authority is False
+
+        plan = account_time_probe.AccountTimeProbePlanV1(created_ns=stamp()["utc_ns"])
+        async with account_time_probe._new_client() as public:
+            receipt, payload = await account_time_probe._fetch_time(public, plan)
+        assert receipt.transport_origin == "owned_native_tls"
+        measured = account_time_probe.verify_account_time(plan, receipt, payload)
+        assert state.request_timing[0][1] is not None
+        assert state.request_timing[1][1] is None
+        assert state.request_timing[1][0] <= measured
+        assert state.requests == [
+            ("account_config", "/api/v5/account/config"),
+            ("exchange_time", "/api/v5/public/time"),
+        ]
+        state.assert_closed()
+    assert state.cleanup_checked and state.cleanup_assertions_passed
+
+
+async def test_native_current_loopback_refuses_unexpected_destinations_before_network(
+    monkeypatch, shared_history_original_tls_contexts
+):
+    async with shared_history_original_tls_harness(
+        monkeypatch,
+        shared_history_original_tls_contexts,
+        change=lambda stream, index, data: None,
+        native_current=True,
+    ) as state:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            with pytest.raises(AssertionError):
+                await client.get("https://exchange.invalid/api/v5/public/time")
+            with pytest.raises(AssertionError):
+                await client.get(
+                    f"https://127.0.0.1:{state.loopback_port}/api/v5/public/time"
+                )
+        assert not state.accepted.is_set()
+        state.assert_closed()
+
+
+@pytest.mark.parametrize(
+    ("method", "target", "stream", "headers"),
+    [
+        ("POST", "/api/v5/trade/order", "account_config", {}),
+        ("GET", "/api/v5/public/time", "exchange_time", {"x-simulated-trading": "1"}),
+        (
+            "GET",
+            "/api/v5/account/config",
+            "account_config",
+            {"ok-access-sign": "bad-signature"},
+        ),
+    ],
+)
+async def test_native_current_loopback_refuses_unexpected_write_or_auth_headers(
+    monkeypatch, shared_history_original_tls_contexts, method, target, stream, headers
+):
+    with pytest.raises(
+        AssertionError, match="^controlled_local_TLS_cleanup_incomplete$"
+    ):
+        async with shared_history_original_tls_harness(
+            monkeypatch,
+            shared_history_original_tls_contexts,
+            change=lambda stream, index, data: None,
+            native_current=True,
+        ) as state:
+            state.script = [(stream, None)]
+            if "ok-access-sign" in headers:
+                demo = credentials()
+                headers = {
+                    **headers,
+                    "ok-access-key": demo.api_key,
+                    "ok-access-passphrase": demo.passphrase,
+                    "ok-access-timestamp": "2026-01-01T00:00:00.000Z",
+                    "x-simulated-trading": "1",
+                }
+            async with httpx.AsyncClient(trust_env=False) as client:
+                with pytest.raises(httpx.TransportError):
+                    await client.request(
+                        method, account_time_probe.ORIGIN + target, headers=headers
+                    )
+            assert not state.requests and not state.request_timing
+    assert state.cleanup_errors == ("controlled_local_TLS_cleanup_assertion_failed",)
 
 
 async def test_stalled_accepted_tls_handler_is_cancelled_joined_and_peer_closed(

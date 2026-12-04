@@ -293,6 +293,8 @@ STOPPED_SETUP_CASES = tuple(
     for name in (
         "test_actual0058_stopped_genesis_and_owner_legacy_seed_replay_same_real_incarnation",
         "test_actual0058_wrong_owner_incarnation_refuses_without_legacy_write",
+        "test_actual0058_current_source_control_endpoints_require_stop_and_reject_epoch_change",
+        "test_actual0058_installed_current_source_replays_original_chain_and_stays_stopped",
     )
 )
 LIVE_CONTROLLED_CLOSE_CASES = tuple(

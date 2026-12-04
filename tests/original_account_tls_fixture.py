@@ -16,13 +16,16 @@ import re
 import shutil
 import ssl
 import subprocess
+import time
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from httpcore._backends.auto import AutoBackend
+from httpx._transports import default as httpx_transport
 
 from app.trade_qualification import account_capture as capture
 from app.trade_qualification import account_collector as collector
@@ -34,6 +37,30 @@ WINDOWS_OPENSSL_PATHS = (
     Path("C:/Program Files/Git/usr/bin/openssl.exe"),
 )
 WINDOWS_OPENSSL_SHA = "822034da8a01558c17cbe53f42f33985a6eaf7c89e21273779f9c6560d8c4d78"
+_CURRENT_EXTRA_ENDPOINTS = {
+    "account_config": "/api/v5/account/config",
+    "exchange_time": "/api/v5/public/time",
+}
+_PLAIN_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "accept",
+        "accept-encoding",
+        "connection",
+        "user-agent",
+        "content-type",
+    }
+)
+_DEMO_HEADERS = frozenset(
+    {
+        "ok-access-key",
+        "ok-access-sign",
+        "ok-access-timestamp",
+        "ok-access-passphrase",
+        "x-simulated-trading",
+    }
+)
 
 
 @pytest.fixture(scope="module")
@@ -135,13 +162,20 @@ def shared_history_original_tls_contexts(tmp_path_factory, record_testsuite_prop
 
 
 @asynccontextmanager
-async def shared_history_original_tls_harness(monkeypatch, contexts, *, change):
+async def shared_history_original_tls_harness(
+    monkeypatch, contexts, *, change, native_current=False
+):
     """Real TCP/TLS; scripted account rows remain explicitly synthetic.
 
     Production client/source guards and the selected plan/origin are untouched.
     The test-only network cut refuses every destination other than its one exact
     openapi host/port and delegates real TCP only to this loopback listener.
+    Native CURRENT additionally admits the signed selector and the unauthenticated
+    public time probe. An exchange_time entry with None returns a live local clock
+    sample. request_timing contains listener UTC nanoseconds and parsed signed UTC
+    timestamps (None for public reads), available to the change callback.
     """
+    assert type(native_current) is bool
     server_context, public_ca = contexts
     client_context = ssl.create_default_context(cadata=public_ca.decode("ascii"))
     client_context.set_alpn_protocols(["http/1.1"])
@@ -149,11 +183,15 @@ async def shared_history_original_tls_harness(monkeypatch, contexts, *, change):
     assert client_context.check_hostname is True
     guard = collector._client_guard
     connect = AutoBackend.connect_tcp
+    connect_unix_socket = AutoBackend.connect_unix_socket
+    create_ssl_context = httpx_transport.create_ssl_context
     handlers, writers, errors = set(), set(), []
     state = SimpleNamespace(
         script=[],
+        public_time_ns=time.time_ns,
         clients=[],
         requests=[],
+        request_timing=[],
         clock=None,
         classification="controlled_local_TLS_synthetic_account",
         native_acceptance=False,
@@ -172,6 +210,7 @@ async def shared_history_original_tls_harness(monkeypatch, contexts, *, change):
         state.accepted.set()
         try:
             raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+            received_ns = time.time_ns()
             assert len(raw) <= 8192
             lines = raw[:-4].split(b"\r\n")
             method, target, version = lines[0].decode("ascii").split()
@@ -186,22 +225,47 @@ async def shared_history_original_tls_harness(monkeypatch, contexts, *, change):
             )
             assert headers.get("host") == "openapi.okx.com"
             assert headers.get("content-length", "0") == "0"
-            assert headers.get("x-simulated-trading") == "1"
-            assert headers.get("ok-access-key") == secret.api_key
-            assert headers.get("ok-access-passphrase") == secret.passphrase
-            prehash = headers["ok-access-timestamp"].encode() + b"GET" + target.encode()
-            expected = base64.b64encode(
-                hmac.new(secret.api_secret.encode(), prehash, hashlib.sha256).digest()
-            ).decode()
-            assert hmac.compare_digest(headers["ok-access-sign"], expected)
             index = len(state.requests)
             assert index < len(state.script), "unexpected_extra_account_GET"
             stream, data = state.script[index]
-            assert target.partition("?")[0] == capture._ENDPOINTS[stream]
+            extra = _CURRENT_EXTRA_ENDPOINTS.get(stream) if native_current else None
+            if extra is None:
+                assert not native_current or stream in capture.V7_CURRENT_STREAMS
+                assert target.partition("?")[0] == capture._ENDPOINTS[stream]
+            else:
+                assert target == extra
+            public_time = extra == _CURRENT_EXTRA_ENDPOINTS["exchange_time"]
+            if native_current:
+                allowed_headers = (
+                    _PLAIN_HEADERS if public_time else _PLAIN_HEADERS | _DEMO_HEADERS
+                )
+                names = set(headers)
+                assert names <= allowed_headers and len(names) == len(headers)
+            signed_at = None
+            if not public_time:
+                assert headers.get("x-simulated-trading") == "1"
+                assert headers.get("ok-access-key") == secret.api_key
+                assert headers.get("ok-access-passphrase") == secret.passphrase
+                timestamp = headers["ok-access-timestamp"]
+                prehash = timestamp.encode("ascii") + b"GET" + target.encode("ascii")
+                expected = base64.b64encode(
+                    hmac.new(
+                        secret.api_secret.encode("ascii"), prehash, hashlib.sha256
+                    ).digest()
+                ).decode("ascii")
+                assert hmac.compare_digest(headers["ok-access-sign"], expected)
+                if native_current:
+                    signed_at = datetime.fromisoformat(timestamp)
+                    assert signed_at.utcoffset() == UTC.utcoffset(signed_at)
             # Persist neither auth headers nor their synthetic private values.
             state.requests.append((stream, target))
+            state.request_timing.append((received_ns, signed_at))
             replacement = change(stream, index, data)
             payload = data if replacement is None else replacement
+            if public_time and payload is None:
+                # Ensure millisecond rounding cannot place the value before the request.
+                await asyncio.sleep(0.002)
+                payload = [{"ts": str(state.public_time_ns() // 1_000_000)}]
             body = payload if type(payload) is bytes else wire(payload)
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -292,11 +356,24 @@ async def shared_history_original_tls_harness(monkeypatch, contexts, *, change):
             socket_options=None,
         )
 
+    async def refuse_unix_socket(*_args, **_kwargs):
+        raise AssertionError("controlled_local_TLS_unix_socket_refused")
+
+    def local_ssl_context(verify=True, cert=None, trust_env=True):
+        # Keep the real AsyncClient/transport and the actual TLS context identity
+        # checked by the source collectors; only the isolated trust root changes.
+        assert cert is None and trust_env is False
+        assert verify is True or verify is client_context
+        return client_context
+
     body_error = None
     try:
         with monkeypatch.context() as patch:
             patch.setattr(AutoBackend, "connect_tcp", local_connect)
             patch.setattr(collector, "_new_client", client_factory)
+            if native_current:
+                patch.setattr(AutoBackend, "connect_unix_socket", refuse_unix_socket)
+                patch.setattr(httpx_transport, "create_ssl_context", local_ssl_context)
             yield state
     except BaseException as error:
         # Keep the original body failure/cancellation in memory only. Cleanup
@@ -365,6 +442,12 @@ async def shared_history_original_tls_harness(monkeypatch, contexts, *, change):
                             assert not server.is_serving()
                             assert collector._client_guard is guard
                             assert AutoBackend.connect_tcp is connect
+                            assert (
+                                AutoBackend.connect_unix_socket is connect_unix_socket
+                            )
+                            assert (
+                                httpx_transport.create_ssl_context is create_ssl_context
+                            )
                             assert not errors
                             assert all(client.is_closed for client in state.clients)
                             state.cleanup_assertions_passed = True

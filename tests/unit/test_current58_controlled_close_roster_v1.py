@@ -100,7 +100,7 @@ def test_all43_real_source_case_identities_are_mandatory_in_both_closed_rosters(
             full.collection.selected_for("shard", index, node) for index in range(8)
         )
     assert full.collection.POSTGRES_COMPONENT_COUNT == 5
-    assert len(full.STOPPED_SETUP_CASES) == 2
+    assert len(full.STOPPED_SETUP_CASES) == 4
 
 
 def test_close_pg_is_explicitly_classified_once_and_never_as_windows_non_db():
