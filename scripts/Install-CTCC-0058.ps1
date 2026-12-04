@@ -17,8 +17,29 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Bridge = 'import runpy,sys;root,module=sys.argv[1:3];sys.path.insert(0,root);sys.argv=[module,*sys.argv[3:]];runpy.run_module(module,run_name=''__main__'')'
+$BootstrapProbe = @(
+    'import platform,sys'
+    'from pathlib import Path'
+    'version=sys.version_info[:2]'
+    'has_junction_check=version>=(3,12) and hasattr(Path,''is_junction'')'
+    'is_install=sys.argv[1]==''install'''
+    'is_windows_cpython=version==(3,12) and sys.platform==''win32'' and sys.implementation.name==''cpython'''
+    'install_allowed=not is_install or (is_windows_cpython and sys.maxsize>2**32 and platform.machine().lower() in (''amd64'',''x86_64''))'
+    'raise SystemExit(0 if has_junction_check and install_allowed else 1)'
+) -join ';'
 $SourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $PackageRoot = [IO.Path]::GetFullPath($PackageRoot)
+
+function Test-CTCCBootstrapPython {
+    param([string] $Interpreter, [string] $Requirement)
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $Interpreter '-I' '-B' '-c' $BootstrapProbe $Requirement *> $null
+        return $LASTEXITCODE -eq 0
+    } catch {
+        return $false
+    }
+}
 
 function Invoke-CTCCPython {
     param([string] $Interpreter, [string] $Source, [string] $Module, [string[]] $Arguments)
@@ -34,14 +55,23 @@ try {
     } elseif ($PSBoundParameters.ContainsKey('ConfigurationIntentId') -or $ResolveConfiguration) {
         throw 'CTCC_STOP:CONFIGURATION_RECOVERY_MODE_REQUIRED'
     }
-    if ($Mode -in @('Plan', 'Stage', 'Upgrade')) {
+    $IsStaging = $Mode -in @('Plan', 'Stage', 'Upgrade')
+    if (-not $IsStaging -and $PackageIdentitySha256 -notmatch '^[a-f0-9]{64}$') {
+        throw 'CTCC_STOP:PACKAGE_IDENTITY_REQUIRED'
+    }
+    $BootstrapRequirement = if ($Mode -in @('Install', 'Reinstall')) { 'install' } else { 'verify' }
+    if (-not (Test-CTCCBootstrapPython $Python $BootstrapRequirement)) {
+        $Code = if ($BootstrapRequirement -eq 'install') { 'PYTHON_312_X64_REQUIRED' } else { 'PYTHON_312_OR_NEWER_REQUIRED' }
+        Write-Output ('CTCC_STOP:{0}:{1}' -f $Mode, $Code)
+        exit 1
+    }
+    if ($IsStaging) {
         # Upgrade stages a DIFFERENT directory. It never activates a profile,
         # migrates a DB, touches old files, rolls policy out or restores Arm.
         $Operation = if ($Mode -eq 'Plan' -or $DryRun) { 'plan' } else { 'stage' }
         Invoke-CTCCPython $Python $SourceRoot 'scripts.windows_tool_0058_v1' @($Operation, '--package', $PackageRoot)
         exit 0
     }
-    if ($PackageIdentitySha256 -notmatch '^[a-f0-9]{64}$') { throw 'CTCC_STOP:PACKAGE_IDENTITY_REQUIRED' }
     Invoke-CTCCPython $Python $SourceRoot 'scripts.windows_tool_0058_v1' @('verify', '--package', $PackageRoot, '--identity-sha256', $PackageIdentitySha256)
     if ($Mode -in @('Verify', 'Rollback') -or ($DryRun -and $Mode -notin @('Install', 'Reinstall'))) {
         # Rollback only verifies a preserved release. Its matching PRIVATE

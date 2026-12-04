@@ -45,10 +45,11 @@ when the original intent is expired, prepared and has neither an attempt nor
 a result, and the immutable Control journal proves a subsequent Stop.
 
 The recovery command takes the full intent ID shown in the journal. On Windows,
-use the installed release and its private `demo-recovery` profile.
+use the installed release, its private `demo-recovery` profile, and the trusted
+`$Python312` executable from the [Windows setup](windows_tool_physical0058_v1.md#prepare-and-install).
 
 ```powershell
-.\scripts\Install-CTCC-0058.ps1 -Mode RecoverConfiguration -Tool demo-recovery -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $DemoRecoveryProfile -ConfigurationIntentId $IntentId
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode RecoverConfiguration -Tool demo-recovery -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $DemoRecoveryProfile -ConfigurationIntentId $IntentId
 ```
 
 This reads back an already committed result. Add `-ResolveConfiguration` to

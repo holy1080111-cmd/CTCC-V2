@@ -234,8 +234,10 @@ lifetime starts after the destination, role, and factory checks succeed and
 before either report readback begins. Both deadlines are checked against UTC
 and a monotonic clock. A refusal leaves the report pending for the outbox.
 
-On Windows, use the verified installed package and its `Install-CTCC-0058.ps1`
-to configure `-Tool report-0064`. Supply the three existing restricted DB0064
+On Windows, use the verified package and its `Install-CTCC-0058.ps1` with
+`-Python $Python312` for Configure, Check, and Launch. Use the trusted executable
+from the [Windows setup](windows_tool_physical0058_v1.md#prepare-and-install).
+To configure `-Tool report-0064`, supply the three existing restricted DB0064
 role connections, the independently identified PostgreSQL CA and its SHA256,
 the retained private queue directory, and the existing private Notion
 destination and token file paths. The wizard hides the role connection values

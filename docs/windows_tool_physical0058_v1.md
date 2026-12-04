@@ -26,6 +26,11 @@ No old descriptor or head projection is used.
 ## Prepare and install
 
 Run the source-owned `scripts/Install-CTCC-0058.ps1`. `Plan` is the default.
+Set `$Python312` to the full path of a trusted Windows CPython 3.12 x64
+installation outside the candidate release. Supply `-Python` explicitly when
+the Windows PATH selects a different Python. Source staging and verification
+also accept Python 3.12 or later with `Path.is_junction` support. `Install` and
+`Reinstall` require Windows CPython 3.12 x64 to match the pinned wheel inventory.
 Use a clean final checkout and a NEW release directory outside it. `Stage`
 checks the full manifest, exact Git blobs/tree, Git archive commit and tar
 tree, Windows dependency lock/metadata, and all59 migration-source files with
@@ -34,8 +39,9 @@ owner maintenance tools) and `source.zip` are retained with independent hashes.
 The application version comes from the archived `pyproject.toml`.
 
 ```powershell
-.\scripts\Install-CTCC-0058.ps1 -Mode Plan -PackageRoot C:\CTCC-Releases\reviewed-final
-.\scripts\Install-CTCC-0058.ps1 -Mode Stage -PackageRoot C:\CTCC-Releases\reviewed-final
+$Python312 = 'C:\Program Files\Python312\python.exe'
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Plan -PackageRoot C:\CTCC-Releases\reviewed-final
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Stage -PackageRoot C:\CTCC-Releases\reviewed-final
 ```
 
 Retain the printed public `package_identity_sha256` with final CI/release
@@ -48,8 +54,8 @@ byte lock excludes installation/reinstallation while its tool is running.
 Process exit/crash releases the lock without deleting safety records.
 
 ```powershell
-.\scripts\Install-CTCC-0058.ps1 -Mode Install -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -Wheelhouse C:\CTCC-Wheels -DryRun
-.\scripts\Install-CTCC-0058.ps1 -Mode Install -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -Wheelhouse C:\CTCC-Wheels
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Install -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -Wheelhouse C:\CTCC-Wheels -DryRun
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Install -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -Wheelhouse C:\CTCC-Wheels
 ```
 
 `Reinstall` repeats the same locked offline operation. It never deletes a
@@ -100,9 +106,9 @@ The post-publication check verifies that this binding is still the same before
 creating an order intent. [OKX WebSocket port update](https://www.okx.com/docs-v5/log_en/#websocket-port-8443-discontinuation)
 
 ```powershell
-.\scripts\Install-CTCC-0058.ps1 -Mode Configure -Tool analysis -Port 8128 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
-.\scripts\Install-CTCC-0058.ps1 -Mode Configure -Tool demo -Port 8129 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
-.\scripts\Install-CTCC-0058.ps1 -Mode Configure -Tool live -Port 8130 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Configure -Tool analysis -Port 8128 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Configure -Tool demo -Port 8129 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Configure -Tool live -Port 8130 -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest>
 ```
 
 The wizard prints the resulting private file locations and nonsecret setup
@@ -126,8 +132,8 @@ working-directory `.env` nor ambient secret/risk/Live flags override it.
 Without this variable, the existing Settings behavior is unchanged.
 
 ```powershell
-.\scripts\Install-CTCC-0058.ps1 -Mode Check -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -ProfileFile <private profile path>
-.\scripts\Install-CTCC-0058.ps1 -Mode Launch -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -ProfileFile <private profile path>
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Check -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -ProfileFile <private profile path>
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Launch -PackageRoot C:\CTCC-Releases\reviewed-final -PackageIdentitySha256 <reviewed digest> -ProfileFile <private profile path>
 ```
 
 For `Check` and `Launch`, an explicit `-Tool` must match the private profile's
@@ -154,9 +160,9 @@ and the SHA256 of the independently verified CA. The retained bootstrap-owner
 ledger has a separate continuation. [Paper database and role requirements](paper58_owned_startup_design_v1.md)
 
 ```powershell
-.\scripts\Install-CTCC-0058.ps1 -Mode Configure -Tool paper -Port 8131 -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity
-.\scripts\Install-CTCC-0058.ps1 -Mode Check -Tool paper -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $PaperProfile
-.\scripts\Install-CTCC-0058.ps1 -Mode Launch -Tool paper -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $PaperProfile
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Configure -Tool paper -Port 8131 -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Check -Tool paper -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $PaperProfile
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode Launch -Tool paper -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $PaperProfile
 ```
 
 `Configure` prompts for the two database URLs without displaying them. It
