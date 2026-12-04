@@ -14,9 +14,11 @@ DIRECTORY = ".notion-runtime"
 
 
 @contextmanager
-def reporting_lease(root):
+def reporting_lease(root, *, create=True):
     with outbox._root_context(root) as directory:
         if DIRECTORY not in directory.names():
+            if not create:
+                raise ValueError("notion_reporting_control_missing")
             directory.mkdir(DIRECTORY)
     # Separate directory lock serializes cooperating runtime processes across
     # awaited HTTP, while the report queue remains usable by durable publishers.

@@ -244,6 +244,28 @@ async def test_opt_in_live_get_lease_pins_signature_and_has_no_demo_header() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("demo_key", ["live-key", " live-key "])
+async def test_opt_in_live_get_lease_rejects_local_demo_key_reuse(
+    demo_key: str,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("a reused key must be rejected before dispatch")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://openapi.okx.com"
+    ) as http:
+        client = OkxLivePinnedGetClientV1(
+            http, settings=_lease_settings(okx_demo_api_key=demo_key)
+        )
+        with pytest.raises(OkxPrivateApiError) as caught, client.pinned_get_lease():
+            pytest.fail("a reused key must not acquire a Live lease")
+
+    assert caught.value.code == "live_read_key_reused"
+    assert "live-key" not in str(caught.value)
+    assert caught.value.data is None
+
+
+@pytest.mark.asyncio
 async def test_opt_in_live_get_lease_rejects_setting_change_after_response() -> None:
     settings = _lease_settings()
     calls = 0
@@ -265,8 +287,14 @@ async def test_opt_in_live_get_lease_rejects_setting_change_after_response() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [("okx_live_expected_uid", "7654321"), ("okx_demo_api_key", "live-key")],
+)
 async def test_opt_in_live_get_lease_rechecks_after_signing_before_http(
     monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    value: str,
 ) -> None:
     settings = _lease_settings()
     calls = 0
@@ -284,7 +312,7 @@ async def test_opt_in_live_get_lease_rechecks_after_signing_before_http(
 
         def change_after_signing(**kwargs):
             headers = original_headers(**kwargs)
-            settings.okx_live_expected_uid = SecretStr("7654321")
+            setattr(settings, setting, SecretStr(value))
             return headers
 
         monkeypatch.setattr(client, "_headers", change_after_signing)

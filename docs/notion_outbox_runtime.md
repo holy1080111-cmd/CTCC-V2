@@ -170,6 +170,39 @@ files before printing a redacted result. It leaves the files, queue, Notion
 database and worker unchanged. `EXISTING_BINDING_VERIFIED` records read-only
 schema access at that observation time. A failure returns a fixed refusal.
 
+### Check or reconcile an uncertain delivery
+
+Use the report ID, the envelope SHA256 and the current uncertain event SHA256
+from the existing outbox job. Both operations take the same process lease as
+the reporting worker and honor the stored provider cooldown. Inspection
+performs two schema GETs and an exact-title data-source query. It verifies the
+active page's parent and all four pinned values, then rereads the local job
+and destination configuration.
+
+```powershell
+python -B -m scripts.setup_notion_outbox --inspect-uncertain '<report ID>' `
+  --outbox-root '<absolute private outbox root>' `
+  --envelope-sha256 '<recorded envelope SHA256>' `
+  --uncertain-event-sha256 '<current uncertain event SHA256>' `
+  --token-file '<existing owner-private token file>' `
+  --destination-file '<existing owner-private destination file>' `
+  --destination-sha256 '<recorded destination SHA256>'
+```
+
+An empty query leaves the job uncertain. Duplicate pages, incomplete results,
+a content mismatch or a changed local job also leave the job uncertain. Query
+absence never authorizes a retry after an ambiguous create. The
+[Notion query contract](https://developers.notion.com/reference/query-a-data-source)
+defines the read-only POST endpoint.
+
+To record an exact match, replace `--inspect-uncertain` with
+`--reconcile-delivered` and add `--receipt-file '<new absolute private file>'`.
+The command verifies the match again. It writes and rereads the new private
+receipt before appending a delivered event referencing that receipt's SHA256.
+An existing receipt is preserved. A late local failure can leave the receipt
+saved, so verify the current journal before running the command again. Both
+operations leave Notion pages unchanged and grant zero order authority.
+
 Setup defaults to `%LOCALAPPDATA%\CTCC\private-notion` on Windows and
 `~/.local/share/CTCC/private-notion` on POSIX. Token files are created exclusively,
 with a protected current-user-only Windows DACL or POSIX mode `0600`, before

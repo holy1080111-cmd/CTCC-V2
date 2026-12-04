@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import subprocess
 import threading
@@ -17,6 +18,7 @@ from app.trade_evidence import (
     delivery_source_authority,
     notion_adapter,
     outbox,
+    reporting_control,
     runtime,
     storage,
 )
@@ -25,8 +27,10 @@ from app.trade_evidence.runtime import NotionOutboxRuntime, discover_jobs
 from scripts import setup_notion_outbox as setup
 from scripts.setup_notion_outbox import discover_destination
 from tests.unit.notion_delivery_data_harness import SyntheticReportingDataRuntime
+from tests.unit.test_native_live_lifecycle_custody_v1 import _private_root_path
 from tests.unit.test_trade_evidence_notion_adapter import (
     DB,
+    PAGE,
     SOURCE,
     TOKEN,
     client_for,
@@ -35,7 +39,7 @@ from tests.unit.test_trade_evidence_notion_adapter import (
     page,
     schema,
 )
-from tests.unit.test_trade_evidence_outbox import REPORT, Clock, payload
+from tests.unit.test_trade_evidence_outbox import REPORT, Clock, outcome, payload
 
 
 def database():
@@ -817,6 +821,171 @@ def _existing_binding_arguments(root):
         "--destination-sha256",
         hashlib.sha256(raw).hexdigest(),
     ]
+
+
+def _uncertain_job(tmp_path):
+    root = _private_root_path(tmp_path)
+    clock = Clock()
+    outbox.enqueue(root, payload(), clock=clock)
+    claim = outbox.claim_job(root, REPORT, worker_id="synthetic-review", clock=clock)
+    dispatch = outbox.begin_dispatch(root, claim, clock=clock)
+    with reporting_control.reporting_lease(root):
+        view = outbox.finish_dispatch(
+            root, dispatch, outcome(dispatch, "uncertain"), clock=clock
+        )
+    return (
+        root,
+        dispatch,
+        [
+            "--outbox-root",
+            str(root),
+            "--envelope-sha256",
+            view.envelope.envelope_sha256,
+            "--uncertain-event-sha256",
+            view.head.event_sha256,
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario", ["inspect", "delivered", "absent", "duplicate", "cursor", "changed"]
+)
+def test_uncertain_review_checks_remote_identity_and_never_writes_to_notion(
+    tmp_path, monkeypatch, capsys, scenario
+):
+    root, dispatch, pins = _uncertain_job(tmp_path)
+    config = _existing_binding_arguments(tmp_path)[1:]
+    initial_journal = _journal_bytes(root, REPORT)
+    saved = tmp_path / "verified-delivery.json"
+    remote_page = page(token=dispatch)
+    response = listing(remote_page)
+    if scenario == "absent":
+        response = listing()
+    elif scenario == "duplicate":
+        response = listing(remote_page, remote_page)
+    elif scenario == "cursor":
+        response.update(has_more=True, next_cursor="another-page")
+    elif scenario == "changed":
+        remote_page["properties"]["Metadata"]["rich_text"][0]["plain_text"] = "changed"
+    client, calls = client_for([database(), schema(), response])
+    monkeypatch.setattr(setup, "isolated_client", lambda: client)
+    record = scenario != "inspect"
+    command = (
+        ["--reconcile-delivered", REPORT, "--receipt-file", str(saved)]
+        if record
+        else ["--inspect-uncertain", REPORT]
+    )
+    failed = scenario in {"absent", "duplicate", "cursor", "changed"}
+    if failed:
+        with pytest.raises(SystemExit) as refused:
+            setup.main([*command, *config, *pins])
+        assert refused.value.code == 1
+    else:
+        setup.main([*command, *config, *pins])
+    stdout = capsys.readouterr().out
+    assert all(
+        private not in stdout
+        for private in (TOKEN.get_secret_value(), REPORT, PAGE, str(tmp_path))
+    )
+    assert [(call.method, call.url.path) for call in calls] == [
+        ("GET", f"/v1/databases/{DB}"),
+        ("GET", f"/v1/data_sources/{SOURCE}"),
+        ("POST", f"/v1/data_sources/{SOURCE}/query"),
+    ]
+    assert json.loads(calls[2].content) == {
+        "filter": {"property": "title", "title": {"equals": REPORT}},
+        "page_size": 2,
+        "result_type": "page",
+        "in_trash": False,
+    }
+    if scenario in {"duplicate", "cursor", "changed"}:
+        assert stdout == "NOTION_UNCERTAIN_DELIVERY_UNCONFIRMED\n"
+    else:
+        result = json.loads(stdout)
+        assert result["observation"]["status"] == (
+            "NO_ACTIVE_PAGE_FOUND"
+            if scenario == "absent"
+            else "EXACT_ACTIVE_PAGE_FOUND"
+        )
+        assert result["observation"]["retry_authorized"] is False
+        assert result["observation"]["execution_authority"] is False
+        assert result["observation"]["notion_writes"] == 0
+    view = outbox.read_job(root, REPORT)
+    current_journal = _journal_bytes(root, REPORT)
+    assert {name: current_journal[name] for name in initial_journal} == initial_journal
+    if scenario == "delivered":
+        assert view.status == result["outbox_status"] == "delivered"
+        assert len(current_journal) == len(initial_journal) + 1
+        assert view.head.reconciliation.remote_page_id == PAGE
+        assert view.head.reconciliation.receipt_sha256 == result["receipt_sha256"]
+        assert (
+            hashlib.sha256(saved.read_bytes()).hexdigest() == result["receipt_sha256"]
+        )
+        assert json.loads(saved.read_bytes()) == result["observation"]
+    else:
+        assert view.status == "uncertain" and current_journal == initial_journal
+        assert not saved.exists()
+
+
+@pytest.mark.parametrize("denial", ["wrong-pin", "busy"])
+def test_uncertain_review_denials_precede_remote_requests(
+    tmp_path, monkeypatch, capsys, denial
+):
+    root, _, pins = _uncertain_job(tmp_path)
+    config = _existing_binding_arguments(tmp_path)[1:]
+    before = _journal_bytes(root, REPORT)
+    monkeypatch.setattr(
+        setup, "isolated_client", lambda: pytest.fail("unexpected HTTP")
+    )
+    if denial == "wrong-pin":
+        pins[-1] = "f" * 64
+        with pytest.raises(SystemExit):
+            setup.main(["--inspect-uncertain", REPORT, *config, *pins])
+    else:
+        with (
+            reporting_control.reporting_lease(root),
+            pytest.raises(SystemExit),
+        ):
+            setup.main(["--inspect-uncertain", REPORT, *config, *pins])
+    assert capsys.readouterr().out == "NOTION_UNCERTAIN_DELIVERY_UNCONFIRMED\n"
+    assert _journal_bytes(root, REPORT) == before
+
+
+def test_uncertain_delivery_preserves_receipt_if_local_journal_append_fails(
+    tmp_path, monkeypatch, capsys
+):
+    root, dispatch, pins = _uncertain_job(tmp_path)
+    config = _existing_binding_arguments(tmp_path)[1:]
+    initial_journal = _journal_bytes(root, REPORT)
+    saved = tmp_path / "verified-delivery.json"
+    client, calls = client_for([database(), schema(), listing(page(token=dispatch))])
+    monkeypatch.setattr(setup, "isolated_client", lambda: client)
+
+    def refuse_append(incoming_root, reconciliation):
+        assert incoming_root == root
+        assert (
+            hashlib.sha256(saved.read_bytes()).hexdigest()
+            == reconciliation.receipt_sha256
+        )
+        raise OSError("synthetic late journal denial")
+
+    monkeypatch.setattr(outbox, "reconcile_job", refuse_append)
+    with pytest.raises(SystemExit) as refused:
+        setup.main(
+            [
+                "--reconcile-delivered",
+                REPORT,
+                "--receipt-file",
+                str(saved),
+                *config,
+                *pins,
+            ]
+        )
+    assert refused.value.code == 1
+    assert capsys.readouterr().out == "NOTION_UNCERTAIN_DELIVERY_UNCONFIRMED\n"
+    assert len(calls) == 3
+    assert json.loads(saved.read_bytes())["status"] == "EXACT_ACTIVE_PAGE_FOUND"
+    assert _journal_bytes(root, REPORT) == initial_journal
 
 
 def test_verify_existing_command_uses_two_gets_preserves_files_and_redacts(

@@ -99,7 +99,7 @@ def schema():
 
 
 def page(value=None, token=None):
-    texts = module._texts(value or payload(), token or claim())
+    texts = module._texts(value or payload(), (token or claim()).envelope_sha256)
     return {
         "object": "page",
         "id": PAGE,

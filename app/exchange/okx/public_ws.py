@@ -6,9 +6,10 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 
 from app.config.settings import Settings
 from app.domain.realtime import RealtimeStatus
@@ -16,6 +17,27 @@ from app.exchange.okx.ws_parser import OkxWsParseError, parse_public_message
 
 logger = logging.getLogger(__name__)
 EventHandler = Callable[[dict], Awaitable[object]]
+
+
+class _DirectConnect(connect):
+    def process_redirect(self, exc):
+        return exc
+
+
+def _is_current_ticker(
+    event: dict, *, connected_at: datetime, received_at: datetime
+) -> bool:
+    timestamp = event["exchange_timestamp"]
+    if timestamp is None or not connected_at <= timestamp <= received_at:
+        return False
+    prices = (event["last"], event["bid"], event["ask"])
+    return (
+        all(
+            isinstance(price, Decimal) and price.is_finite() and price > 0
+            for price in prices
+        )
+        and event["bid"] <= event["ask"]
+    )
 
 
 class OkxPublicWebSocket:
@@ -91,15 +113,20 @@ class OkxPublicWebSocket:
         self._connected = False
 
     async def _run(self) -> None:
-        delay = self.settings.okx_ws_reconnect_initial_seconds
+        maximum_delay = self.settings.okx_ws_reconnect_max_seconds
+        initial_delay = min(
+            self.settings.okx_ws_reconnect_initial_seconds, maximum_delay
+        )
+        delay = initial_delay
         first_attempt = True
         while not self._stop.is_set():
             try:
                 async with asyncio.timeout(
                     self.settings.okx_ws_connect_timeout_seconds
                 ):
-                    websocket_context = connect(
+                    websocket_context = _DirectConnect(
                         self.settings.okx_ws_public_url,
+                        proxy=None,
                         ping_interval=20,
                         ping_timeout=self.settings.okx_ws_ping_timeout_seconds,
                         close_timeout=5,
@@ -107,38 +134,44 @@ class OkxPublicWebSocket:
                     )
                     websocket = await websocket_context.__aenter__()
                 try:
-                    self._connected = True
                     self._connection_count += 1
                     if not first_attempt:
                         self._reconnect_count += 1
                     first_attempt = False
-                    self._last_connected_at = datetime.now(UTC)
-                    self._last_error = None
-                    delay = self.settings.okx_ws_reconnect_initial_seconds
+                    connected_at = datetime.now(UTC)
+                    self._last_connected_at = connected_at
+                    subscriptions = self.subscription_args()
                     await websocket.send(
-                        json.dumps(
-                            {"op": "subscribe", "args": self.subscription_args()}
-                        )
+                        json.dumps({"op": "subscribe", "args": subscriptions})
                     )
-                    await self._consume(websocket)
+                    await self._consume(
+                        websocket,
+                        connected_at=connected_at,
+                        requested={
+                            (argument["channel"], argument["instId"])
+                            for argument in subscriptions
+                        },
+                    )
                 finally:
+                    if self._connected:
+                        delay = initial_delay
                     self._connected = False
                     await websocket_context.__aexit__(None, None, None)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - IO safety boundary retains failure status; arbitrary adapter errors must not grant authority.
+            except Exception:  # noqa: BLE001 - Remote transport errors stay redacted.
                 self._connected = False
-                self._last_error = f"{exc.__class__.__name__}: {exc}"
-                logger.warning(
-                    "okx_ws_disconnected error=%s retry_in=%s", self._last_error, delay
-                )
+                self._last_error = "websocket_disconnected"
+                logger.warning("okx_ws_disconnected retry_in=%s", delay)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=delay)
                 except TimeoutError:
                     pass
-                delay = min(delay * 2, self.settings.okx_ws_reconnect_max_seconds)
+                delay = min(delay * 2, maximum_delay)
 
-    async def _consume(self, websocket) -> None:
+    async def _consume(
+        self, websocket, *, connected_at: datetime, requested: set[tuple[str, str]]
+    ) -> None:
         while not self._stop.is_set():
             try:
                 raw = await asyncio.wait_for(
@@ -150,23 +183,33 @@ class OkxPublicWebSocket:
                 raw = await asyncio.wait_for(
                     websocket.recv(), timeout=self.settings.okx_ws_ping_timeout_seconds
                 )
-            except ConnectionClosed:
-                return
-
             if raw == "pong":
                 continue
-            self._last_message_at = datetime.now(UTC)
+            received_at = datetime.now(UTC)
+            self._last_message_at = received_at
             self._message_count += 1
             try:
                 payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    raise OkxWsParseError("invalid public message")
                 for event in parse_public_message(payload):
+                    if (event["channel"], event["symbol"]) not in requested:
+                        continue
+                    is_ticker = event["channel"] == "tickers"
+                    if is_ticker and not _is_current_ticker(
+                        event, connected_at=connected_at, received_at=received_at
+                    ):
+                        continue
                     await self.handler(event)
+                    if is_ticker and websocket.state is State.OPEN:
+                        self._connected = True
+                        self._last_error = None
             except (
                 json.JSONDecodeError,
                 OkxWsParseError,
                 TypeError,
                 ValueError,
-            ) as exc:
+            ):
                 self._parse_error_count += 1
-                self._last_error = f"{exc.__class__.__name__}: {exc}"
-                logger.exception("okx_ws_parse_error raw=%r", raw[:1000])
+                self._last_error = "websocket_invalid_message"
+                logger.warning("okx_ws_parse_error")

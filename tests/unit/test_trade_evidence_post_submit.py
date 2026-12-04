@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from datetime import timedelta, timezone
 from decimal import Decimal, Inexact, Rounded, localcontext
 
@@ -17,7 +18,7 @@ import pytest
 from pydantic import ValidationError, create_model
 
 from app.domain.okx_demo import OkxDemoOrderAcknowledgement, OkxDemoWriteResult
-from app.trade_evidence import delivery_source_authority, outbox
+from app.trade_evidence import delivery_source_authority, outbox, reporting_control
 from app.trade_evidence import post_submit as module
 from app.trade_evidence.forensics import candidate_sha256
 from app.trade_evidence.notion_adapter import NotionDeliveryAdapter
@@ -54,7 +55,20 @@ EVENT = "3" * 64
 @pytest.fixture
 def memory(monkeypatch):
     backend = MemoryBackend()
-    monkeypatch.setattr(outbox, "_root_context", backend.context)
+
+    @contextmanager
+    def reporting_aware_context(root):
+        if root == backend.root / reporting_control.DIRECTORY:
+            with (
+                backend.context(backend.root) as directory,
+                directory.child(reporting_control.DIRECTORY) as control,
+            ):
+                yield control
+        else:
+            with backend.context(root) as directory:
+                yield directory
+
+    monkeypatch.setattr(outbox, "_root_context", reporting_aware_context)
     return backend
 
 
@@ -905,6 +919,32 @@ async def test_real_memory_post_submit_worker_and_notion_adapter_are_separate_fr
         queued.notion_delivery_verified is False and result.execution_authority is False
     )
     assert TOKEN.get_secret_value() not in b"".join(memory.files.values()).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("synthetic_downstream_source")
+async def test_standalone_reporting_respects_persisted_cooldown(memory, clock):
+    source = report()
+    module.enqueue_post_submit(memory.root, source, clock=clock)
+    with reporting_control.reporting_lease(memory.root) as control:
+        reporting_control.record_rate_limit(control, clock(), 60)
+    client, calls = notion_client_for_root(memory.root, clock)
+    async with client:
+        with pytest.raises(
+            module.PostSubmitError, match="post_submit_notion_cooldown_pending"
+        ):
+            await module.run_post_submit_pass(
+                memory.root,
+                report_ids=(source.report_id,),
+                worker_id="reporter",
+                adapter=notion_adapter(client, clock=clock),
+                policy=OutboxWorkerPolicy(),
+                clock=clock,
+            )
+    assert calls == []
+    assert (
+        outbox.read_job(memory.root, source.report_id, clock=clock).status == "queued"
+    )
 
 
 @pytest.mark.asyncio

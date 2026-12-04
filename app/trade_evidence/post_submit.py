@@ -21,6 +21,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import UTC, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -43,6 +44,7 @@ from app.trade_evidence import (
     forensics,
     outbox,
     outbox_worker,
+    reporting_control,
     storage,
 )
 from app.trade_evidence.notion_adapter import NotionDeliveryAdapter
@@ -674,11 +676,21 @@ async def run_post_submit_pass(
             )
     except delivery_source_authority.DeliverySourceAuthorityUnavailable:
         raise PostSubmitError("post_submit_source_authority_unavailable") from None
-    return await outbox_worker.run_outbox_pass(
-        root,
-        report_ids=report_ids,
-        worker_id=worker_id,
-        adapter=adapter,
-        policy=policy,
-        clock=clock,
-    )
+    with ExitStack() as stack:
+        try:
+            control = stack.enter_context(
+                reporting_control.reporting_lease(storage._root_path(root))
+            )
+            cooldown = reporting_control.retry_delay(control, outbox._now(clock))
+        except (OSError, ValueError, storage.EvidencePublicationError):
+            raise PostSubmitError("post_submit_notion_control_unavailable") from None
+        if cooldown != 0:
+            raise PostSubmitError("post_submit_notion_cooldown_pending")
+        return await outbox_worker.run_outbox_pass(
+            root,
+            report_ids=report_ids,
+            worker_id=worker_id,
+            adapter=adapter,
+            policy=policy,
+            clock=clock,
+        )

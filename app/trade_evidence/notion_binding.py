@@ -165,6 +165,8 @@ def private_file(path: Path, *, create=False):
             private_permissions(path, fd=fd)
             yield fd
             private_permissions(path, fd=fd)
+            if create and os.name != "nt":
+                os.fsync(directory.fd)
         finally:
             os.close(fd)
 
@@ -201,16 +203,36 @@ async def read_notion_resource(client, token, *, kind: str, identity: str):
     if kind not in {"databases", "data_sources"}:
         raise NotionBindingError("notion_binding_endpoint_invalid")
     identity = notion._uuid(identity)
+    return await _read_notion_json(client, token, "GET", f"/v1/{kind}/{identity}")
+
+
+async def read_notion_report_list(client, token, *, destination, report_id: str):
+    """Search for one report in its pinned data source without sending any mutation."""
+    destination = notion._copy(destination, notion.NotionDestination)
+    return await _read_notion_json(
+        client,
+        token,
+        "POST",
+        f"/v1/data_sources/{destination.data_source_id}/query",
+        body=notion._report_query(destination, report_id),
+    )
+
+
+async def _read_notion_json(client, token, method, path, *, body=None):
     notion._client(client, initial=True)
+    headers = {
+        "Authorization": "Bearer " + notion._secret(token),
+        "Notion-Version": notion.API_VERSION,
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     request = httpx.Request(
-        "GET",
-        f"{notion.ORIGIN}/v1/{kind}/{identity}",
-        headers={
-            "Authorization": "Bearer " + notion._secret(token),
-            "Notion-Version": notion.API_VERSION,
-            "Accept": "application/json",
-            "Accept-Encoding": "identity",
-        },
+        method,
+        notion.ORIGIN + path,
+        headers=headers,
+        content=None if body is None else notion._json(body),
         extensions={"timeout": httpx.Timeout(3).as_dict()},
     )
     response = None
@@ -277,7 +299,7 @@ async def read_notion_resource(client, token, *, kind: str, identity: str):
         finally:
             # Notion may set a response cookie even though explicit Request
             # objects never send it. Leave the owned client empty for the next
-            # independently validated GET; pre-existing cookies are still
+            # independently validated read; pre-existing cookies are still
             # rejected above before any network IO.
             client.cookies.clear()
 

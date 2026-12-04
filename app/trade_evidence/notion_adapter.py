@@ -298,13 +298,13 @@ def _schema(data, target):
             raise NotionAdapterError("notion_schema_alias")
 
 
-def _texts(payload, claim):
+def _texts(payload, envelope_sha256):
     metadata = outbox._wire(payload).decode("utf-8")
     if len(metadata) > 2000:
         raise NotionAdapterError("notion_metadata_too_large")
     return {
         "report_id": payload.report_id,
-        "envelope_sha256": claim.envelope_sha256,
+        "envelope_sha256": envelope_sha256,
         "payload_sha256": _sha(metadata.encode("utf-8")),
         "metadata_json": metadata,
     }
@@ -375,6 +375,19 @@ def _results(data):
     ):
         raise NotionAdapterError("notion_report_collision_or_incomplete")
     return data["results"]
+
+
+def _report_query(target, report_id):
+    outbox._name(report_id)
+    return {
+        "filter": {
+            "property": target.properties[0].property_id,
+            "title": {"equals": report_id},
+        },
+        "page_size": 2,
+        "result_type": "page",
+        "in_trash": False,
+    }
 
 
 class NotionDeliveryAdapter:
@@ -574,17 +587,9 @@ class NotionDeliveryAdapter:
         created = False
         proofs = []
         status, page_id = "uncertain", None
-        texts = _texts(payload, claim)
+        texts = _texts(payload, claim.envelope_sha256)
         path = "/v1/data_sources/" + target.data_source_id
-        query = {
-            "filter": {
-                "property": target.properties[0].property_id,
-                "title": {"equals": payload.report_id},
-            },
-            "page_size": 2,
-            "result_type": "page",
-            "in_trash": False,
-        }
+        query = _report_query(target, payload.report_id)
         self._busy = True
         try:
             async with asyncio.timeout(policy.total_timeout_seconds) as deadline:

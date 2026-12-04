@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from hmac import compare_digest
 from typing import Any
 
 from app.config.settings import Settings
@@ -155,6 +156,15 @@ class OkxLivePinnedGetClientV1(OkxLivePrivateRestClient):
             raise OkxPrivateApiError(
                 "OKX Live credentials are not configured", code="credentials_missing"
             )
+        live_key = settings.okx_live_api_key.get_secret_value()
+        demo_key = settings.okx_demo_api_key.get_secret_value().strip()
+        if demo_key and compare_digest(
+            live_key.strip().encode("utf-8"), demo_key.encode("utf-8")
+        ):
+            raise OkxPrivateApiError(
+                "Live GET requires separate local credentials",
+                code="live_read_key_reused",
+            )
         expected_uid = settings.okx_live_expected_uid.get_secret_value()
         expected_main_uid = settings.okx_live_expected_main_uid.get_secret_value()
         if (
@@ -167,7 +177,7 @@ class OkxLivePinnedGetClientV1(OkxLivePrivateRestClient):
             )
         return _LiveGetPin(
             credentials=(
-                settings.okx_live_api_key.get_secret_value(),
+                live_key,
                 settings.okx_live_api_secret.get_secret_value(),
                 settings.okx_live_api_passphrase.get_secret_value(),
             ),

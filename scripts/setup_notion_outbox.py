@@ -1,5 +1,6 @@
-"""Set up or verify the existing private Notion binding using GET only.
+"""Set up the private Notion binding or check an uncertain delivery.
 
+The delivery check only reads Notion, with an optional verified local journal append.
 Creates no Notion pages/database/properties and never enables a worker or trades.
 Token files are written outside Git/evidence roots with user-only permissions.
 """
@@ -21,13 +22,15 @@ from pathlib import Path
 from pydantic import SecretStr
 
 from app.trade_evidence import notion_adapter as notion
-from app.trade_evidence import storage
+from app.trade_evidence import outbox, reporting_control, storage
+from app.trade_evidence.native_outbox_root_pin_v1 import pin_outbox_root_v1
 from app.trade_evidence.notion_binding import (
     database_sources,
     external_secret_path,
     load_destination,
     load_private_token,
     private_file,
+    read_notion_report_list,
     read_notion_resource,
     save_private_token,
     verify_binding,
@@ -119,6 +122,17 @@ def _read_existing_destination(path: Path, expected_sha256: str):
     return load_destination(path, expected_sha256)
 
 
+def _check_configuration(
+    token_file, destination_file, destination_sha256, token, target
+):
+    after = _read_existing_destination(destination_file, destination_sha256)
+    token_after = load_private_token(token_file)
+    if after != target or not hmac.compare_digest(
+        token.get_secret_value(), token_after.get_secret_value()
+    ):
+        raise ValueError("notion_existing_configuration_changed")
+
+
 async def verify_existing(
     token_file: Path, destination_file: Path, destination_sha256: str
 ):
@@ -129,12 +143,9 @@ async def verify_existing(
     token = load_private_token(token_file)
     async with isolated_client() as client:
         proof = await verify_binding(client, token, destination)
-    after = _read_existing_destination(destination_file, destination_sha256)
-    token_after = load_private_token(token_file)
-    if after != destination or not hmac.compare_digest(
-        token.get_secret_value(), token_after.get_secret_value()
-    ):
-        raise ValueError("notion_existing_configuration_changed")
+    _check_configuration(
+        token_file, destination_file, destination_sha256, token, destination
+    )
     return {
         "schema": "ctcc.notion_existing_binding_readback.v1",
         "status": "EXISTING_BINDING_VERIFIED",
@@ -147,6 +158,109 @@ async def verify_existing(
         "delivery_acceptance": False,
         "execution_authority": False,
     }
+
+
+async def review_uncertain_delivery(
+    token_file: Path,
+    destination_file: Path,
+    destination_sha256: str,
+    *,
+    outbox_root: Path,
+    report_id: str,
+    envelope_sha256: str,
+    event_sha256: str,
+    receipt_file: Path | None = None,
+):
+    """Inspect one sealed job, or append only an independently verified delivery."""
+    if token_file == destination_file:
+        raise ValueError("notion_existing_paths_must_differ")
+    with (
+        pin_outbox_root_v1(outbox_root) as pin,
+        reporting_control.reporting_lease(pin.root, create=False) as control,
+    ):
+        before = outbox.read_job(pin.root, report_id)
+        if (
+            before.status != "uncertain"
+            or before.envelope.envelope_sha256 != envelope_sha256
+            or before.head.event_sha256 != event_sha256
+        ):
+            raise ValueError("notion_uncertain_identity_mismatch")
+        if reporting_control.retry_delay(control, before.verified_at) != 0:
+            raise ValueError("notion_uncertain_cooldown_pending")
+        if receipt_file is not None:
+            receipt_file = external_secret_path(receipt_file)
+            if receipt_file.is_relative_to(pin.root) or receipt_file.exists():
+                raise ValueError("notion_uncertain_receipt_path_refused")
+        destination = _read_existing_destination(destination_file, destination_sha256)
+        token = load_private_token(token_file)
+        texts = notion._texts(before.envelope.payload, envelope_sha256)
+        async with isolated_client() as client, asyncio.timeout(12) as deadline:
+            proof = await verify_binding(client, token, destination)
+            query = await read_notion_report_list(
+                client, token, destination=destination, report_id=report_id
+            )
+        if deadline.expired():
+            raise TimeoutError("notion_uncertain_readback_expired")
+        found = notion._results(query)
+        page_id = notion._page(found[0], destination, texts) if found else None
+        _check_configuration(
+            token_file, destination_file, destination_sha256, token, destination
+        )
+        pin.check()
+        after = outbox.read_job(pin.root, report_id)
+        if (
+            after.envelope != before.envelope
+            or after.events != before.events
+            or after.verified_at < before.verified_at
+        ):
+            raise ValueError("notion_uncertain_job_changed")
+        observation = {
+            "schema": "ctcc.notion_uncertain_delivery_readback.v1",
+            "status": "EXACT_ACTIVE_PAGE_FOUND" if page_id else "NO_ACTIVE_PAGE_FOUND",
+            "envelope_sha256": envelope_sha256,
+            "uncertain_event_sha256": event_sha256,
+            "destination_file_sha256": destination_sha256,
+            "readback": proof,
+            "notion_query_response_sha256": notion._sha(notion._json(query)),
+            "notion_page_id_sha256": notion._sha(page_id.encode("ascii"))
+            if page_id
+            else None,
+            "started_at": before.verified_at.isoformat(),
+            "completed_at": after.verified_at.isoformat(),
+            "notion_writes": 0,
+            "notion_worker_started": False,
+            "retry_authorized": False,
+            "execution_authority": False,
+        }
+        raw = notion._json(observation)
+        receipt_sha256 = notion._sha(raw)
+        local_status = "uncertain"
+        if receipt_file is not None and page_id is not None:
+            write_local_record(receipt_file, raw)
+            with private_file(receipt_file) as descriptor:
+                if storage._read_fd(descriptor, len(raw)) != raw:
+                    raise ValueError("notion_uncertain_receipt_readback_failed")
+            pin.check()
+            result = outbox.reconcile_job(
+                pin.root,
+                outbox.Reconciliation(
+                    report_id=report_id,
+                    envelope_sha256=envelope_sha256,
+                    uncertain_event_sha256=event_sha256,
+                    resolution="delivered",
+                    worker_quiesced=True,
+                    receipt_sha256=receipt_sha256,
+                    remote_page_id=page_id,
+                ),
+            )
+            if result.status != "delivered":
+                raise ValueError("notion_uncertain_reconciliation_unverified")
+            local_status = result.status
+        return {
+            "observation": observation,
+            "receipt_sha256": receipt_sha256,
+            "outbox_status": local_status,
+        }
 
 
 async def configure(args):
@@ -216,10 +330,16 @@ class _PrivateArgumentParser(argparse.ArgumentParser):
 
 def main(argv=None):
     parser = _PrivateArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--verify-existing", action="store_true")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--verify-existing", action="store_true")
+    action.add_argument("--inspect-uncertain", metavar="REPORT_ID")
+    action.add_argument("--reconcile-delivered", metavar="REPORT_ID")
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--destination-file", type=Path)
     parser.add_argument("--destination-sha256")
+    parser.add_argument("--envelope-sha256")
+    parser.add_argument("--uncertain-event-sha256")
+    parser.add_argument("--receipt-file", type=Path)
     parser.add_argument("--outbox-root", type=Path)
     parser.add_argument("--database-id")
     parser.add_argument("--data-source-id")
@@ -231,18 +351,48 @@ def main(argv=None):
     )
     parser.add_argument("--private-directory", type=Path)
     args = parser.parse_args(argv)
-    setup_arguments = (
-        args.outbox_root,
+    setup_options = (
         args.private_directory,
         args.database_id,
         args.data_source_id,
         *(getattr(args, role + "_property_name") for role in notion.ROLES),
     )
     verify_arguments = (args.token_file, args.destination_file, args.destination_sha256)
-    if args.verify_existing:
-        if any(value is not None for value in setup_arguments) or not all(
-            verify_arguments
+    delivery_pins = (args.envelope_sha256, args.uncertain_event_sha256)
+    review_id = args.inspect_uncertain or args.reconcile_delivered
+    if review_id is not None:
+        if (
+            any(value is not None for value in setup_options)
+            or not all((*verify_arguments, args.outbox_root, *delivery_pins))
+            or (args.receipt_file is None) != (args.reconcile_delivered is None)
         ):
+            parser.error(
+                "uncertain review requires the private configuration and job pins"
+            )
+        try:
+            result = asyncio.run(
+                review_uncertain_delivery(
+                    *verify_arguments,
+                    outbox_root=args.outbox_root,
+                    report_id=review_id,
+                    envelope_sha256=args.envelope_sha256,
+                    event_sha256=args.uncertain_event_sha256,
+                    receipt_file=args.receipt_file,
+                )
+            )
+        except (Exception, KeyboardInterrupt):  # noqa: BLE001 -- Private paths and provider data must stay local.
+            print("NOTION_UNCERTAIN_DELIVERY_UNCONFIRMED")
+            raise SystemExit(1) from None
+        print(json.dumps(result, sort_keys=True))
+        if args.reconcile_delivered and result["outbox_status"] != "delivered":
+            raise SystemExit(1)
+        return
+    if any(value is not None for value in (*delivery_pins, args.receipt_file)):
+        parser.error("delivery pins require an uncertain delivery operation")
+    if args.verify_existing:
+        if any(
+            value is not None for value in (args.outbox_root, *setup_options)
+        ) or not all(verify_arguments):
             parser.error("existing verification requires only the three private inputs")
         try:
             result = asyncio.run(verify_existing(*verify_arguments))
