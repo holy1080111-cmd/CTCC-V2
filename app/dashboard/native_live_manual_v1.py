@@ -65,6 +65,7 @@ padding:18px 0}dl{display:grid;grid-template-columns:140px 1fr;gap:10px}dd{margi
 <option value="structure_reversal">結構反轉</option><option value="volatility_expansion">波動擴張</option>
 </select></div><div><label for="direction">方向</label><select id="direction">
 <option value="long">做多</option><option value="short">做空</option></select></div></div>
+<label><input type="checkbox" id="includeFinancial">同時查核近七日成交與帳單</label>
 <button id="preflight" disabled>啟用前唯讀檢查</button>
 <p id="preflightState" aria-live="polite">尚未檢查。報告依選定合約及方向顯示。</p>
 <dl id="preflightChecks" hidden></dl>
@@ -114,7 +115,7 @@ const preflightLabels={database_roles:'資料庫角色',stopped_control:'持久�
  no_local_holds:'本機無曝險或未決操作',account_identity:'帳戶身分',
  key_permissions:'金鑰權限及 IP 綁定',exchange_flat:'交易所無倉位或掛單',
  fresh_account_source:'帳戶資料新鮮度',risk_caps:'風控上限',
- dedicated_credential:'Live 專用金鑰',financial_epoch:'完整的帳戶風險資料'};
+ dedicated_credential:'Live 專用金鑰',financial_epoch:'財務來源及紀錄驗證'};
 function clearPreflight(){
   preflightGeneration++;
   el('preflightState').textContent='尚未檢查。報告依選定合約及方向顯示。';
@@ -133,8 +134,9 @@ function renderPreflight(value,scope){
     !checks||typeof checks!=='object'||Object.keys(checks).length!==keys.length||
     !keys.every(key=>Object.hasOwn(checks,key)&&
       (checks[key]===null||typeof checks[key]==='boolean'))||
-    checks.dedicated_credential!==null||checks.financial_epoch!==null||
-    value.status!==(keys.slice(0,-2).every(key=>checks[key]===true)?'OBSERVED_STOPPED':'BLOCKED'))
+    checks.dedicated_credential!==null||(!scope.include_financial&&checks.financial_epoch!==null)||
+    value.status!==((keys.slice(0,-2).every(key=>checks[key]===true)&&
+      (!scope.include_financial||checks.financial_epoch===true))?'OBSERVED_STOPPED':'BLOCKED'))
     throw new Error('唯讀檢查結果尚未確認。');
  const rows=[];
  for(const key of keys){
@@ -247,7 +249,8 @@ function refreshButtons(){
  el('refresh').addEventListener('click',poll);
  el('preflight').addEventListener('click',()=>action(async revision=>{
   clearPreflight();const generation=preflightGeneration;
-  const scope={instrument_id:el('instrument').value,direction:el('direction').value};
+  const scope={instrument_id:el('instrument').value,direction:el('direction').value,
+    include_financial:el('includeFinancial').checked};
   el('preflightState').textContent='正在讀取啟用前檢查資料。';
   try{
    const value=await api('preflight',scope);
@@ -271,7 +274,7 @@ function refreshButtons(){
   arm_phrase:el('armPhrase').value,clear_stop_phrase:el('clearPhrase').value,
    controlled_exit_phrase:el('exitPhrase').value};clearPhrases();render(await api('approve',body),revision);}));
  el('stop').addEventListener('click',stop);
-for(const id of ['instrument','direction'])el(id).addEventListener('change',clearPreflight);
+for(const id of ['instrument','direction','includeFinancial'])el(id).addEventListener('change',clearPreflight);
 el('token').addEventListener('input',clearPreflight);
 for(const id of ['armPhrase','clearPhrase','exitPhrase'])el(id).addEventListener('input',refreshButtons);
 el('readJournal').addEventListener('click',()=>action(async()=>{

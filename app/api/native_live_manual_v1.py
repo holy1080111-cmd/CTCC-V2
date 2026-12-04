@@ -30,12 +30,16 @@ class _Request(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
 
 
-class PreflightRequest(_Request):
+class _InstrumentDirection(_Request):
     instrument_id: Literal["BTC-USDT-SWAP", "ETH-USDT-SWAP"]
     direction: Literal["long", "short"]
 
 
-class PrepareRequest(PreflightRequest):
+class PreflightRequest(_InstrumentDirection):
+    include_financial: bool = False
+
+
+class PrepareRequest(_InstrumentDirection):
     strategy: StrategyName
     controlled_exit_requested: bool
 
@@ -83,7 +87,10 @@ async def _observe_preflight(owner, request):
     from app.okx_live.pre_arm_readback_v1 import observe_native_live_pre_arm_v1
 
     return await observe_native_live_pre_arm_v1(
-        owner, instrument_id=request.instrument_id, direction=request.direction
+        owner,
+        instrument_id=request.instrument_id,
+        direction=request.direction,
+        include_financial=request.include_financial,
     )
 
 
@@ -128,15 +135,17 @@ def _preflight_data(value, request):
         and all(
             checks[name] is None or type(checks[name]) is bool for name in observable
         )
-        and all(checks[name] is None for name in deferred)
+        and checks["dedicated_credential"] is None
+        and (
+            checks["financial_epoch"] is None
+            or (request.include_financial and type(checks["financial_epoch"]) is bool)
+        )
+    )
+    stopped = all(checks[name] is True for name in observable) and (
+        not request.include_financial or checks["financial_epoch"] is True
     )
     _need(
-        value["status"]
-        == (
-            "OBSERVED_STOPPED"
-            if all(checks[name] is True for name in observable)
-            else "BLOCKED"
-        )
+        value["status"] == ("OBSERVED_STOPPED" if stopped else "BLOCKED")
         and type(value["observed_at"]) is str
         and re.fullmatch(
             r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"

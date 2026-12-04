@@ -30,7 +30,7 @@ const vm = require('node:vm');
 const script = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const controls = new Map(), replies = [], calls = [];
 const get = id => {
-  if (!controls.has(id)) controls.set(id, { value:'', hidden:false, disabled:false, events:{},
+  if (!controls.has(id)) controls.set(id, { value:'', checked:false, hidden:false, disabled:false, events:{},
     addEventListener(name, listener) { this.events[name] = listener; },
     replaceChildren(...children) { this.children=children; } });
   return controls.get(id);
@@ -90,7 +90,7 @@ function fillPhrases() {
   get('direction').value='long';
   await click('refresh', 'status', result(snapshot(null,true)));
   await click('preflight','preflight',result(preflight()));
-  assert.deepEqual(calls.at(-1).body,{instrument_id:'BTC-USDT-SWAP',direction:'long'});
+  assert.deepEqual(calls.at(-1).body,{instrument_id:'BTC-USDT-SWAP',direction:'long',include_financial:false});
   assert.match(get('preflightState').textContent,/已讀取，Live 保持停止/);
   assert.equal(get('preflightChecks').hidden,false);
   assert.equal(get('preflightChecks').children.filter(child=>child.textContent==='尚未驗證').length,2);
@@ -108,7 +108,7 @@ function fillPhrases() {
   const blocked=preflight('short');
   blocked.status='BLOCKED';blocked.checks.no_local_holds=false;
   await click('preflight','preflight',result(blocked));
-  assert.deepEqual(calls.at(-1).body,{instrument_id:'BTC-USDT-SWAP',direction:'short'});
+  assert.deepEqual(calls.at(-1).body,{instrument_id:'BTC-USDT-SWAP',direction:'short',include_financial:false});
   assert.match(get('preflightState').textContent,/讀取受阻/);
   assert.ok(get('preflightChecks').children.some(child=>child.textContent==='未符合'));
   assert.equal(get('prepare').disabled,false);
@@ -117,6 +117,19 @@ function fillPhrases() {
   assert.equal(get('preflightChecks').hidden,true);
   assert.match(get('preflightState').textContent,/尚未確認/);
   assert.equal(get('approve').disabled,true);
+  get('includeFinancial').checked=true;get('includeFinancial').events.change();
+  const missingFinancial=preflight('short');
+  missingFinancial.status='BLOCKED';
+  await click('preflight','preflight',result(missingFinancial));
+  assert.equal(calls.at(-1).body.include_financial,true);
+  assert.match(get('preflightState').textContent,/讀取受阻/);
+  const verifiedFinancial=preflight('short');
+  verifiedFinancial.checks.financial_epoch=true;
+  await click('preflight','preflight',result(verifiedFinancial));
+  assert.match(get('preflightState').textContent,/已讀取，Live 保持停止/);
+  assert.equal(get('preflightChecks').children.filter(child=>child.textContent==='尚未驗證').length,1);
+  get('includeFinancial').checked=false;get('includeFinancial').events.change();
+  assert.equal(get('preflightChecks').hidden,true);
   await click('preflight','preflight',result(blocked));
   assert.equal(get('preflightChecks').hidden,false);
   const pendingPrepare=deferred();
@@ -910,10 +923,14 @@ async def test_late_cleanup_failure_does_not_relabel_wait_as_a_confirmed_safe_st
     assert worker.job["status"] == "UNCERTAIN" and worker.job["result"] is None
 
 
-def _preflight_observation(request, *, blocked=False):
+def _preflight_observation(request, *, blocked=False, financial=None):
     return {
         "schema": "ctcc.native_live.pre_arm_preflight.v1",
-        "status": "BLOCKED" if blocked else "OBSERVED_STOPPED",
+        "status": (
+            "BLOCKED"
+            if blocked or (request.include_financial and financial is not True)
+            else "OBSERVED_STOPPED"
+        ),
         "instrument_id": request.instrument_id,
         "direction": request.direction,
         "checks": {
@@ -926,7 +943,7 @@ def _preflight_observation(request, *, blocked=False):
             "fresh_account_source": True,
             "risk_caps": None if blocked else True,
             "dedicated_credential": None,
-            "financial_epoch": None,
+            "financial_epoch": financial,
         },
         "observed_at": "2026-12-05T00:00:00+00:00",
         "execution_authority": False,
@@ -936,22 +953,34 @@ def _preflight_observation(request, *, blocked=False):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked", [False, True])
+@pytest.mark.parametrize(
+    ("blocked", "include_financial", "financial"),
+    [
+        (False, False, None),
+        (True, False, None),
+        (False, True, None),
+        (False, True, True),
+    ],
+)
 async def test_authenticated_preflight_observes_exact_scope_without_opening_arm(
-    monkeypatch, blocked
+    monkeypatch, blocked, include_financial, financial
 ):
     core = FakeCore()
     _install(monkeypatch, core)
     worker = subject.LiveToolWorker()
     application = subject._build_app(worker)
     headers = {"X-CTCC-Token": TOKEN}
-    submitted = {"instrument_id": "ETH-USDT-SWAP", "direction": "short"}
+    submitted = {
+        "instrument_id": "ETH-USDT-SWAP",
+        "direction": "short",
+        "include_financial": include_financial,
+    }
     path = "/api/live-tool/preflight"
 
     async def observe(_owner, request):
         assert request.model_dump() == submitted
         core.events.append("preflight_observed")
-        return _preflight_observation(request, blocked=blocked)
+        return _preflight_observation(request, blocked=blocked, financial=financial)
 
     monkeypatch.setattr(subject, "_observe_preflight", observe)
     async with (
@@ -970,7 +999,7 @@ async def test_authenticated_preflight_observes_exact_scope_without_opening_arm(
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
         assert response.json() == _preflight_observation(
-            subject.PreflightRequest(**submitted), blocked=blocked
+            subject.PreflightRequest(**submitted), blocked=blocked, financial=financial
         )
         status = await client.get("/api/live-tool/status", headers=headers)
         assert status.json()["micro_live_acceptance"] == "NOT_PERFORMED"
@@ -994,6 +1023,7 @@ async def test_authenticated_preflight_observes_exact_scope_without_opening_arm(
         {"observed_at": "2026-12-05T00:00:00"},
         {"order_writes": False},
         {"micro_live_ready_awaiting_operator_arm": True},
+        {"checks": {"financial_epoch": True}},
         {"private_provider": "do-not-disclose"},
     ],
 )
@@ -1004,7 +1034,11 @@ async def test_preflight_refuses_unbound_or_authorizing_projection(monkeypatch, 
     await worker.initialize()
 
     async def observe(_owner, request):
-        return _preflight_observation(request) | change
+        observation = _preflight_observation(request)
+        if "checks" in change:
+            observation["checks"].update(change["checks"])
+            return observation
+        return observation | change
 
     monkeypatch.setattr(subject, "_observe_preflight", observe)
     with pytest.raises(HTTPException, match="live_tool_preflight_unavailable"):

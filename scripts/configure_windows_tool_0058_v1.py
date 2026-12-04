@@ -241,16 +241,19 @@ def configure(package_root, identity, mode, port):
 
     from app.config.settings import NATIVE_DEMO_RISK_PRESET_V1, Settings
     from app.config.windows_tool_profile_0058_v1 import (
+        _LIVE_ORIGINS,
         DEMO_RISK_PRESET_KEY,
         SCHEMA,
+        _private,
         build_profile_settings,
+        verify_live_profile_binding,
     )
 
     if mode in REPORT_MODES:
         values = _stopped_report_settings(mode)
         root = None
     else:
-        root = create_private_root()
+        root = None if mode == "live" else create_private_root()
         values = {"api_token": secrets.token_urlsafe(48)}
     runtime = None
     if mode in ("demo", "demo-recovery"):
@@ -286,12 +289,13 @@ def configure(package_root, identity, mode, port):
             _link_existing_notion(values, root)
     if mode == "live":
         print("Live 預設關閉。尚未配置專用 Live 角色及金鑰時，直接按 Enter。")
+        print("原生開倉及啟用前檢查目前支援 Global。EEA 設定可用於受控復原。")
         filename = input("已審核的 Live 私人 runtime 設定檔路徑（可空白）：")
+        runtime_raw = None
         if filename:
-            from app.config.windows_tool_profile_0058_v1 import _private
-
             path = Path(filename).absolute()
-            runtime = {"path": str(path), "sha256": package.sha(_private(path))}
+            runtime_raw = _private(path)
+            runtime = {"path": str(path), "sha256": package.sha(runtime_raw)}
             for name, label in (
                 ("okx_live_api_key", "Live API key"),
                 ("okx_live_api_secret", "Live API secret"),
@@ -301,11 +305,9 @@ def configure(package_root, identity, mode, port):
             ):
                 values[name] = _secret(label)
             region = input("Live 註冊區域 global / eea：")
-            package.need(region in ("global", "eea"))
-            values["okx_live_rest_base_url"] = {
-                "global": "https://openapi.okx.com",
-                "eea": "https://eea.okx.com",
-            }[region]
+            package.need(region in _LIVE_ORIGINS)
+            values["okx_live_rest_base_url"] = _LIVE_ORIGINS[region]
+        verify_live_profile_binding(values, runtime_raw)
     document = {
         "schema": SCHEMA,
         "package_root": str(package_root),
@@ -322,6 +324,7 @@ def configure(package_root, identity, mode, port):
         from app.config.windows_tool_profile_0058_v1 import verify_report63_paths
 
         verify_report63_paths(settings)
+    if mode in (*REPORT_MODES, "live"):
         root = create_private_root()
     profile = root / "tool-profile.json"
     package._new(profile, package.canonical(document))

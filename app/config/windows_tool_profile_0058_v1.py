@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from app.config.settings import NATIVE_DEMO_RISK_PRESET_V1
-from app.domain.source_primitives import demo_public_v2_route
+from app.domain.source_primitives import decode, demo_public_v2_route
 from scripts import windows_tool_0058_v1 as package
 
 ENVIRONMENT_NAME = "CTCC_WINDOWS_TOOL_CONFIG_FILE"
@@ -72,6 +72,11 @@ _LIVE = frozenset(
         "okx_live_rest_base_url",
     }
 )
+_LIVE_RUNTIME_SCHEMA = "ctcc.native_live.private_runtime.v1"
+_LIVE_ORIGINS = {
+    "global": "https://openapi.okx.com",
+    "eea": "https://eea.okx.com",
+}
 
 
 def _demo_risk_preset(mode, settings):
@@ -100,6 +105,36 @@ def _private(path):
             path.stat().st_uid == os.geteuid() and not path.stat().st_mode & 0o077
         )
     return package.regular(path, 65536)
+
+
+def verify_live_profile_binding(settings, runtime_raw):
+    """Check the local Live account pins and the route selected by the runtime."""
+    if runtime_raw is None:
+        package.need(not _LIVE.intersection(settings))
+        return
+    from app.exchange.okx.live_read_lease_v1 import _UID
+
+    package.need(
+        _LIVE.issubset(settings) and all(type(settings[name]) is str for name in _LIVE)
+    )
+    package.need(
+        all(
+            _UID.fullmatch(settings[name]) is not None
+            for name in ("okx_live_expected_uid", "okx_live_expected_main_uid")
+        )
+    )
+    try:
+        runtime = decode(runtime_raw, maximum=65536)
+    except Exception:  # noqa: BLE001 -- do not disclose malformed private values.
+        raise package.WindowsToolRefused(
+            "windows_tool_0058_live_binding_refused"
+        ) from None
+    package.need(
+        type(runtime) is dict
+        and runtime.get("schema") == _LIVE_RUNTIME_SCHEMA
+        and type(runtime.get("region")) is str
+        and settings["okx_live_rest_base_url"] == _LIVE_ORIGINS.get(runtime["region"])
+    )
 
 
 def read_profile(path):
@@ -153,9 +188,13 @@ def read_profile(path):
         )
     runtime = document["live_runtime"]
     package.need(runtime is None or document["mode"] == "live")
+    runtime_raw = None
     if runtime is not None:
         package.need(type(runtime) is dict and set(runtime) == {"path", "sha256"})
-        package.need(package.sha(_private(Path(runtime["path"]))) == runtime["sha256"])
+        runtime_raw = _private(Path(runtime["path"]))
+        package.need(package.sha(runtime_raw) == runtime["sha256"])
+    if document["mode"] == "live":
+        verify_live_profile_binding(settings, runtime_raw)
     package.need(_private(path) == raw)
     return document
 

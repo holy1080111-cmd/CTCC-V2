@@ -204,11 +204,70 @@ async def test_live_epoch_two_workers_create_one_immutable_genesis_and_original_
 
 async def test_live_epoch_is_append_only_and_collector_cannot_arm_clear_stop_or_delete(
     financial_lab,
+    monkeypatch,
 ):
     owner, factory, pins, source_owner = financial_lab
+    assert (
+        await subject.inspect_owned_live_financial_window_v1(
+            source_owner, factory=factory, role_pins=pins
+        )
+        is None
+    )
+    assert await _counts(owner) == (0, 0)
     await subject.observe_owned_live_financial_epoch_v1(
         source_owner, factory=factory, role_pins=pins
     )
+    fingerprints = text(
+        "SELECT epoch_sha256,sample_sha256 FROM public.native_live_financial_epochs_v1 "
+        "JOIN public.native_live_financial_samples_v1 USING(epoch_id)"
+    )
+    async with owner.connect() as connection:
+        before = (await connection.execute(fingerprints)).one()
+    # The lab owns real SQL transactions and a declared synthetic exchange seam.
+    view = subject.source._replay_owned_live_source_v1(
+        source_owner, key=subject.source._SOURCE_KEY
+    )
+    original = subject.rows_source.read_owned_live_financial_rows_data_v1(source_owner)
+    next_time = original.observed_at + timedelta(seconds=1)
+    bridge = canonical(
+        {
+            **decode(view["receipt_json"], maximum=65536),
+            "fixture_readonly_observed_at": next_time.isoformat(),
+        }
+    )
+    fresh = replace(
+        original,
+        observed_at=next_time,
+        available_at=original.available_at + timedelta(seconds=1),
+        source_revision_sha256=sha(bridge),
+        receipt_json=canonical(
+            {
+                **decode(original.receipt_json, maximum=65536),
+                "observed_at": next_time.isoformat(),
+                "source_revision_sha256": sha(bridge),
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        subject.source,
+        "_replay_owned_live_source_v1",
+        lambda *_a, **_kw: {
+            **view,
+            "receipt_json": bridge,
+            "source_revision_sha256": sha(bridge),
+        },
+    )
+    monkeypatch.setattr(
+        subject.rows_source, "read_owned_live_financial_rows_data_v1", lambda _: fresh
+    )
+    assert (
+        await subject.inspect_owned_live_financial_window_v1(
+            source_owner, factory=factory, role_pins=pins
+        )
+        is True
+    )
+    async with owner.connect() as connection:
+        assert (await connection.execute(fingerprints)).one() == before
     for statement in (
         "UPDATE public.native_live_financial_samples_v1 SET equity=1",
         "DELETE FROM public.native_live_financial_epochs_v1",

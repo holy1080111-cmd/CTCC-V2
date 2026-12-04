@@ -1,7 +1,7 @@
 """Synthetic current preflight orchestration. No exchange or PostgreSQL connections."""
 
-from contextlib import nullcontext
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -21,7 +21,19 @@ def _stamp(offset=0):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["current", "hold", "row_changed", "stale", "exposure", "no_control"]
+    "case",
+    [
+        "current",
+        "hold",
+        "row_changed",
+        "stale",
+        "exposure",
+        "no_control",
+        "financial_valid",
+        "financial_missing",
+        "financial_invalid",
+        "financial_stale",
+    ],
 )
 async def test_current_readback_stays_advisory_and_checks_freshness_and_local_state(
     monkeypatch, case
@@ -59,7 +71,8 @@ async def test_current_readback_stays_advisory_and_checks_freshness_and_local_st
     }
     monkeypatch.setattr(module.qualification, "_NATIVE_GUARD", lambda: None)
     monkeypatch.setattr(module.qualification, "_settings_pin_v1", lambda *_: b"test")
-    end = _stamp(6_000_000_000 if case == "stale" else 3_000_000)
+    stale = case in ("stale", "financial_stale")
+    end = _stamp(6_000_000_000 if stale else 3_000_000)
     stamps = iter((_stamp(), end))
     monkeypatch.setattr(module.qualification, "_stamp", lambda: next(stamps))
     monkeypatch.setattr(
@@ -127,16 +140,59 @@ async def test_current_readback_stays_advisory_and_checks_freshness_and_local_st
         module.risk_adapter, "live_instrument_data_v1", lambda *_a, **_k: None
     )
     monkeypatch.setattr(module.qualification, "_caps", lambda *_: (Decimal("0.1"),) * 4)
-    result = await module.observe_native_live_pre_arm_v1(
-        object(), instrument_id="BTC-USDT-SWAP", direction="long"
+    include_financial = case.startswith("financial_")
+    source_owner = object()
+    completed = _stamp(2_000_000)
+
+    @asynccontextmanager
+    async def acquire(plan, *, private_root):
+        assert include_financial
+        assert plan.history_end - plan.history_start == timedelta(days=8)
+        assert plan.region == "global" and plan.publication_barrier == _stamp()
+        yield source_owner
+
+    owned_view = {
+        "uid": before["account_uid"],
+        "main_uid": before["main_uid"],
+        "current_completed": completed,
+        "current_readback": SimpleNamespace(receipt=data),
+        "account_config": account,
+    }
+    read_only = AsyncMock(
+        return_value=None if case == "financial_missing" else True,
+        side_effect=module.financial.LiveFinancialEpochError("private")
+        if case == "financial_invalid"
+        else None,
     )
-    assert result["status"] == ("OBSERVED_STOPPED" if case == "current" else "BLOCKED")
+    monkeypatch.setattr(module.source, "acquire_owned_live_source_v1", acquire)
+    monkeypatch.setattr(
+        module.source, "_replay_owned_live_source_v1", lambda *_a, **_k: owned_view
+    )
+    monkeypatch.setattr(
+        module.financial, "inspect_owned_live_financial_window_v1", read_only
+    )
+    result = await module.observe_native_live_pre_arm_v1(
+        object(),
+        instrument_id="BTC-USDT-SWAP",
+        direction="long",
+        include_financial=include_financial,
+    )
+    assert result["status"] == (
+        "OBSERVED_STOPPED" if case in ("current", "financial_valid") else "BLOCKED"
+    )
     assert result["execution_authority"] is False
     assert result["order_writes"] == 0
     assert result["micro_live_ready_awaiting_operator_arm"] is False
     assert datetime.fromisoformat(result["observed_at"]).tzinfo is UTC
     assert result["checks"]["dedicated_credential"] is None
-    assert result["checks"]["financial_epoch"] is None
+    assert result["checks"]["financial_epoch"] is {
+        "financial_valid": True,
+        "financial_invalid": False,
+    }.get(case)
+    if include_financial:
+        read_only.assert_awaited_once_with(source_owner, factory=None, role_pins=None)
+    else:
+        read_only.assert_not_awaited()
     assert before["account_uid"] not in str(result)
     if case == "hold":
         assert local.await_count == 1
@@ -144,13 +200,14 @@ async def test_current_readback_stays_advisory_and_checks_freshness_and_local_st
         assert result["checks"]["no_local_holds"] is False
     else:
         assert local.await_count == 2
-        assert collect.await_count == 1
+        assert collect.await_count == (0 if include_financial else 1)
         assert result["checks"]["fresh_account_source"] is (
             case in ("current", "exposure", "no_control")
+            or (include_financial and not stale)
         )
     if case == "row_changed":
         assert result["checks"]["stopped_control"] is False
-    if case in ("row_changed", "stale"):
+    if case == "row_changed" or stale:
         for key in ("account_identity", "key_permissions", "exchange_flat"):
             assert result["checks"][key] is None
         assert result["checks"]["risk_caps"] is None

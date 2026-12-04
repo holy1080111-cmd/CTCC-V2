@@ -19,6 +19,7 @@ import uvicorn
 
 from app.config import settings as configuration
 from app.config import windows_tool_profile_0058_v1 as profile
+from scripts import configure_windows_tool_0058_v1 as wizard
 from scripts import launch_windows_tool_0058_v1 as launcher
 from scripts import manifest
 from scripts import run_native_retrospective_notion_outbox_0063_v1 as report_tool
@@ -420,6 +421,136 @@ def test_live_unconfigured_page_settings_default_off_and_legacy_fences_stay_off(
         is False
     )
     assert result.okx_live_auto_execution is False
+
+
+def _synthetic_live_profile_settings(origin):
+    return {
+        "okx_live_api_key": "synthetic-key",
+        "okx_live_api_secret": "synthetic-secret",
+        "okx_live_api_passphrase": "synthetic-passphrase",
+        "okx_live_expected_uid": "123456",
+        "okx_live_expected_main_uid": "789012",
+        "okx_live_rest_base_url": origin,
+    }
+
+
+@pytest.mark.parametrize(
+    ("selected", "recorded", "fault"),
+    [
+        ("global", "global", None),
+        ("eea", "eea", None),
+        ("global", "eea", "region"),
+        ("global", "global", "noncanonical_origin"),
+        ("global", "global", "uid"),
+        ("global", "global", "main_uid"),
+        ("global", "global", "missing"),
+        ("global", "global", "digest"),
+        ("global", None, "stray"),
+        ("global", "global", "ambiguous_manifest"),
+    ],
+)
+def test_live_profile_reader_binds_local_uid_pins_and_manifest_route(
+    monkeypatch, tmp_path, selected, recorded, fault
+):
+    module_path = tmp_path / "package/source/app/config/windows_tool_profile_0058_v1.py"
+    runtime_path = tmp_path / "private/live-runtime.json"
+    profile_path = tmp_path / "private/tool-profile.json"
+    monkeypatch.setattr(profile, "__file__", str(module_path))
+    monkeypatch.setattr(tool, "verify", Mock())
+    runtime_raw = tool.canonical(
+        {"schema": profile._LIVE_RUNTIME_SCHEMA, "region": recorded}
+    )
+    if fault == "ambiguous_manifest":
+        runtime_raw = runtime_raw.replace(b"{", b'{"region":"eea",', 1)
+    data = {
+        "schema": profile.SCHEMA,
+        "package_root": str(tmp_path / "package"),
+        "package_identity_sha256": "a" * 64,
+        **document("live"),
+    }
+    data["settings"].update(
+        _synthetic_live_profile_settings(profile._LIVE_ORIGINS[selected])
+    )
+    if recorded is not None:
+        data["live_runtime"] = {
+            "path": str(runtime_path),
+            "sha256": "0" * 64 if fault == "digest" else tool.sha(runtime_raw),
+        }
+    if fault == "uid":
+        data["settings"]["okx_live_expected_uid"] = " 123456"
+    elif fault == "main_uid":
+        data["settings"]["okx_live_expected_main_uid"] = "000789012"
+    elif fault == "missing":
+        del data["settings"]["okx_live_expected_uid"]
+    elif fault == "noncanonical_origin":
+        data["settings"]["okx_live_rest_base_url"] += "/"
+    raw = {profile_path: tool.canonical(data), runtime_path: runtime_raw}
+    monkeypatch.setattr(profile, "_private", raw.__getitem__)
+    if fault is None:
+        assert profile.read_profile(profile_path) == data
+    else:
+        with pytest.raises(tool.WindowsToolRefused):
+            profile.read_profile(profile_path)
+
+
+@pytest.mark.parametrize("setup", ["blank", "matching", "mismatched", "invalid_uid"])
+def test_live_wizard_validates_the_private_binding_before_creating_files(
+    monkeypatch, tmp_path, setup, capsys
+):
+    package_root = tmp_path / "package"
+    private = tmp_path / "created-private-profile"
+    runtime_path = tmp_path / "existing-runtime.json"
+    scripted_inputs = iter([""] if setup == "blank" else [str(runtime_path), "global"])
+    monkeypatch.setattr("builtins.input", lambda _question: next(scripted_inputs))
+    monkeypatch.setattr(wizard.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(wizard.sys, "stderr", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(tool, "_SOURCE", package_root / "source")
+    monkeypatch.setattr(tool, "verify", Mock())
+    monkeypatch.setattr(tool, "verify_dependencies", Mock())
+    write = Mock()
+    create = Mock(return_value=private)
+    monkeypatch.setattr(tool, "_new", write)
+    monkeypatch.setattr(wizard, "create_private_root", create)
+    runtime_raw = tool.canonical(
+        {
+            "schema": profile._LIVE_RUNTIME_SCHEMA,
+            "region": "eea" if setup == "mismatched" else "global",
+        }
+    )
+    read = Mock(return_value=runtime_raw)
+    monkeypatch.setattr(profile, "_private", read)
+    secrets = list(
+        _synthetic_live_profile_settings(profile._LIVE_ORIGINS["global"]).values()
+    )
+    secrets = secrets[:-1]
+    if setup == "invalid_uid":
+        secrets[-2] = "invalid-uid"
+    solicit = Mock(side_effect=secrets)
+    monkeypatch.setattr(wizard, "_secret", solicit)
+    if setup in ("blank", "matching"):
+        assert wizard.configure(package_root, "a" * 64, "live", 8128) == (
+            private / "tool-profile.json"
+        )
+        create.assert_called_once_with()
+        assert write.call_count == 2
+        written = json.loads(write.call_args_list[0].args[1])
+        if setup == "blank":
+            assert written["live_runtime"] is None
+            assert set(written["settings"]) == {"api_token"}
+            read.assert_not_called()
+            solicit.assert_not_called()
+        else:
+            assert written["live_runtime"] == {
+                "path": str(runtime_path),
+                "sha256": tool.sha(runtime_raw),
+            }
+    else:
+        with pytest.raises(tool.WindowsToolRefused):
+            wizard.configure(package_root, "a" * 64, "live", 8128)
+        create.assert_not_called()
+        write.assert_not_called()
+    output = capsys.readouterr()
+    assert all(secret not in output.out for secret in secrets)
 
 
 @pytest.mark.parametrize(

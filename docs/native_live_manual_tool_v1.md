@@ -19,15 +19,27 @@ it is not account-flat proof, qualification, Micro Live readiness or acceptance.
 Unknown cleanup/readback remains blocked and is not translated into false/empty
 account state.
 
+The Windows profile wizard checks the exact UID and main UID format and matches
+the selected HTTPS origin to the private runtime's recorded region before
+saving the profile. The launcher repeats these checks when the profile is read.
+
 The **啟用前唯讀檢查** button uses the selected contract and direction after
 startup inhibit is confirmed. The authenticated `POST /api/live-tool/preflight`
-accepts only `instrument_id` and `direction`. One worker owns the check until
+accepts `instrument_id`, `direction` and optional `include_financial`. One
+worker owns the check until
 the request completes or is cancelled. The response reports the observed
 database role, durable Stop, local holds, account identity, key permissions
 and IP binding, exchange flatness, freshness and applicable caps. Source reads
 use the pinned current-account lease and the existing private account custody.
-A missing or uncertain observation stays unknown. Independent dedicated-key
-provenance and the financial epoch remain separately gated.
+A missing or uncertain observation stays unknown. Select **同時查核近七日成交與帳單**
+to collect the full private financial source and query the existing epoch in
+a read-only PostgreSQL transaction. The check authenticates the original sample
+prefix, then recomputes the UTC daily and rolling seven-day cashflows, loss
+streak, high-water mark and available margin against the new fills, bills,
+funding and balance. It issues zero sample seals and performs zero inserts or
+updates. A missing epoch stays unknown. Changed, incomplete or stale evidence
+blocks the requested financial check. Independent dedicated-key provenance
+remains separately gated. [Financial source and epoch](live_financial_epoch_v1.md)
 
 The observation is dated and stays in the browser for the selected contract
 and direction. It grants zero authority and leaves Arm and the durable control

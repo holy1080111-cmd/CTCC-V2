@@ -36,6 +36,10 @@ _OWNED = WeakKeyDictionary()
 _SEAL_HELD = WeakKeyDictionary()
 _SEAL_ACTIVE = ContextVar("ctcc_live_financial_native_seal_v1", default=None)
 _CHECK_PLANS = set()
+_READ_ONLY_SETTINGS = (
+    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+    *ledger._SETTINGS[1:],
+)
 
 
 class LiveFinancialEpochError(ValueError):
@@ -456,7 +460,7 @@ async def preflight_live_financial_collector_v1(*, factory, role_pins):
     """Read-only metadata preflight before the short-lived Live source capture."""
     _factory(factory, role_pins)
     async with asyncio.timeout(30), factory() as session, session.begin():
-        for statement in ledger._SETTINGS:
+        for statement in _READ_ONLY_SETTINGS:
             await session.execute(text(statement))
         await _profile(session, role_pins)
     return canonical(
@@ -512,6 +516,107 @@ async def _prefix(session, epoch_id):
     return raw, tuple(values)
 
 
+async def _lock_readonly_financial_window(session, pins, uid):
+    for statement in _READ_ONLY_SETTINGS:
+        await session.execute(text(statement))
+    _need(
+        await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(:key)"),
+            {"key": live_account_lock_key_v1(uid)},
+        )
+        is True
+    )
+    await _profile(session, pins)
+
+
+async def inspect_owned_live_financial_window_v1(
+    source_owner, *, factory, role_pins
+) -> bool | None:
+    """Recompute against the authenticated existing epoch without appending a sample."""
+    try:
+        _factory(factory, role_pins)
+        rows = rows_source.read_owned_live_financial_rows_data_v1(source_owner)
+        identity = decode(math.epoch_document(rows), maximum=65536)["epoch_id"]
+        async with asyncio.timeout(15) as deadline, factory() as session:
+            async with session.begin() as transaction:
+                await _lock_readonly_financial_window(
+                    session, role_pins, rows.account_uid
+                )
+                epoch, prefix = await _prefix(session, identity)
+                if epoch is None:
+                    _need(prefix == ())
+                else:
+                    _need(type(prefix) is tuple and len(prefix) > 0)
+                    _SEAL_HELD[session] = {
+                        "task": asyncio.current_task(),
+                        "source": source_owner,
+                        "factory": factory,
+                        "pins": role_pins,
+                        "session": session,
+                        "transaction": transaction,
+                        "rows": rows,
+                        "epoch": epoch,
+                        "prefix": prefix,
+                        "verify_only": True,
+                    }
+                    token = _SEAL_ACTIVE.set(session)
+                    try:
+                        authentication.verify_original_prefix_v1(
+                            source_owner, key=_SEAL_KEY
+                        )
+                        math.sample_document(
+                            rows, original_epoch_json=epoch, original_prefix=prefix
+                        )
+                    finally:
+                        _SEAL_ACTIVE.reset(token)
+                        _SEAL_HELD.pop(session, None)
+            # A separate snapshot confirms the immutable tip across the
+            # first transaction's snapshot-to-lock and release boundaries.
+            async with session.begin():
+                await _lock_readonly_financial_window(
+                    session, role_pins, rows.account_uid
+                )
+                latest = (
+                    await session.execute(
+                        text("""SELECT e.epoch_sha256,p.sequence,p.sample_sha256
+ FROM public.native_live_financial_epochs_v1 e
+ LEFT JOIN LATERAL (
+  SELECT sequence,sample_sha256 FROM public.native_live_financial_samples_v1
+  WHERE epoch_id=e.epoch_id ORDER BY sequence DESC LIMIT 1
+ ) p ON TRUE
+ WHERE e.epoch_id=:epoch"""),
+                        {"epoch": identity},
+                    )
+                ).one_or_none()
+                _need(
+                    latest is None
+                    if epoch is None
+                    else latest is not None
+                    and tuple(latest) == (sha(epoch), len(prefix), sha(prefix[-1]))
+                )
+            view = source._replay_owned_live_source_v1(
+                source_owner, key=source._SOURCE_KEY
+            )
+            _need(
+                not deadline.expired()
+                and (
+                    view["uid"],
+                    view["main_uid"],
+                    view["credential_session_sha256"],
+                    view["source_revision_sha256"],
+                )
+                == (
+                    rows.account_uid,
+                    rows.main_uid,
+                    rows.credential_session_sha256,
+                    rows.source_revision_sha256,
+                )
+            )
+        return None if epoch is None else True
+    except Exception:  # noqa: BLE001 - Private source, SQL and credential details stay local.
+        raise LiveFinancialEpochError("native_live_financial_window_refused") from None
+
+
 async def observe_owned_live_financial_epoch_v1(source_owner, *, factory, role_pins):
     """No seed, HWM, complete flag, source callback or outcome DTO is accepted."""
     _factory(factory, role_pins)
@@ -543,6 +648,7 @@ async def observe_owned_live_financial_epoch_v1(source_owner, *, factory, role_p
                     "rows": rows,
                     "epoch": epoch,
                     "prefix": prefix,
+                    "verify_only": False,
                 }
                 _SEAL_HELD[session] = scope
                 seal_token = _SEAL_ACTIVE.set(session)

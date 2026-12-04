@@ -28,6 +28,7 @@ def _need(condition):
 def _native_operation_v1(source_owner, *, key, operation):
     scope = _held_scope_v1(source_owner, key)
     _need(operation in ("verify", "genesis", "sample"))
+    _need(operation == "verify" or scope.get("verify_only") is False)
     pins = scope["pins"]
     view = source._replay_owned_live_source_v1(source_owner, key=source._SOURCE_KEY)
     state = source._SOURCES[source_owner]

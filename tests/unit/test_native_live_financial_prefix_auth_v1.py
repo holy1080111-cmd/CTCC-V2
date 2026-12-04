@@ -143,7 +143,13 @@ def test_native_issuer_fixed_documents_bind_credential_site_and_database_continu
 
     owner = SyntheticSource()
     pins = SimpleNamespace(database_oid=1, owner_oid=2)
-    scope = {"pins": pins, "rows": original, "epoch": None, "prefix": ()}
+    scope = {
+        "pins": pins,
+        "rows": original,
+        "epoch": None,
+        "prefix": (),
+        "verify_only": False,
+    }
     view = {
         "uid": "100",
         "main_uid": "100",
@@ -203,3 +209,12 @@ def test_native_issuer_fixed_documents_bind_credential_site_and_database_continu
         restore()
     with pytest.raises(ValueError, match="authentication_refused"):
         subject.issue_original_sample_v1(owner, key=object())
+
+    scope.update(verify_only=True, genesis_issued=False, sample_issued=False)
+    subject.verify_original_prefix_v1(owner, key=object())
+    scope.update(prefix=())
+    with pytest.raises(ValueError, match="authentication_refused"):
+        subject.issue_original_sample_v1(owner, key=object())
+    scope.update(epoch=None)
+    with pytest.raises(ValueError, match="authentication_refused"):
+        subject.issue_original_genesis_v1(owner, key=object())
