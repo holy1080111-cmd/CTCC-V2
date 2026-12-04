@@ -97,9 +97,7 @@ def test_entry_config_refuses_any_other_permission_or_binding(changes):
 
 
 def test_entry_config_rejects_duplicate_key_even_when_values_match():
-    raw = _entry_config().replace(
-        b'"ip": "8.8.8.8"', b'"ip": "8.8.8.8","ip":"8.8.8.8"'
-    )
+    raw = _entry_config().replace(b'"ip": "8.8.8.8"', b'"ip": "8.8.8.8","ip":"8.8.8.8"')
     with pytest.raises(
         policy.DemoApiKeyPolicyError, match="demo_entry_key_config_invalid"
     ):
@@ -111,20 +109,26 @@ def test_original_entry_rejects_unsafe_config_before_scanning_gate_inputs(monkey
 
     scan = Mock()
     monkeypatch.setattr(
-        native.market, "_replay_native_original55_v2", lambda *_, **__: (None, None, None)
+        native.market,
+        "_replay_native_original55_v2",
+        lambda *_, **__: (None, None, None),
     )
     monkeypatch.setattr(native, "_source", lambda _: (None, None, None, None))
     monkeypatch.setattr(
         native.market,
         "replay_runtime_bundle_v4",
         lambda *_, **__: (
-            None, {"config_raw_hex": _entry_config({"ip": ""}).hex()}, None, ()
+            None,
+            {"config_raw_hex": _entry_config({"ip": ""}).hex()},
+            None,
+            (),
         ),
     )
     monkeypatch.setattr(native.account, "scan_issued_original_public_v1", scan)
     state = {"public_state": {"bundle_raw": b"synthetic", "bundle_sha256": "a" * 64}}
     with pytest.raises(
-        native.NativeOriginalLocalError, match="native_original55_entry_key_policy_refused"
+        native.NativeOriginalLocalError,
+        match="native_original55_entry_key_policy_refused",
     ):
         native._public(state)
     scan.assert_not_called()

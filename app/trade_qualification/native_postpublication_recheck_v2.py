@@ -643,9 +643,7 @@ def _evaluate(state, *, active=(), observed_at=None, retain_denial=False):
     """Same math runs again under the existing UID/control/scope transaction."""
     original, _, previous, stamp = _check(state)
     issued = _fresh_account(state)
-    original_key_policy_pin = _scan_original_with_fresh_terminal_tokens(
-        state, original
-    )
+    original_key_policy_pin = _scan_original_with_fresh_terminal_tokens(state, original)
     packet, captured_context = _public(
         state, original_key_policy_pin=original_key_policy_pin
     )
