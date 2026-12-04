@@ -127,7 +127,7 @@ def exact_input_dag_digest_v2(value, *, invocation):
     digest = sha256(prefix)
     wire_total = len(prefix)
     _need(wire_total <= _MAX_BYTES)
-    memo, active, schema_memo = {}, set(), {}
+    memo, schema_memo = {}, {}
     items, node_costs, byte_costs, heights = [], [], [], []
 
     def schema(kind, tag):
@@ -175,21 +175,13 @@ def exact_input_dag_digest_v2(value, *, invocation):
         schema_memo[kind] = tag, index, fields, cost
         return index, fields, cost
 
-    def visit(item, depth=0):
+    def visit_new(item, identity, depth):
         nonlocal wire_total
-        _need(depth <= _MAX_DEPTH)
-        identity = id(item)
-        _need(identity not in active)
-        found = memo.get(identity)
-        if found is not None:
-            _need(
-                items[found] is item
-                and node_costs[found] > 0
-                and depth + heights[found] <= _MAX_DEPTH
-            )
-            return found
+        if depth > _MAX_DEPTH:
+            _need(False)
         kind = type(item)
-        _need(len(items) < _MAX_NODES)
+        if len(items) >= _MAX_NODES:
+            _need(False)
         index = len(items)
         memo[identity] = index
         items.append(item)  # Retain every object so id reuse cannot merge nodes.
@@ -274,26 +266,38 @@ def exact_input_dag_digest_v2(value, *, invocation):
         references = b""
         if children is not None:
             references = bytearray()
-            active.add(identity)
+            child_depth = depth + 1
             for child in children:
-                target = visit(child, depth + 1)
+                child_identity = id(child)
+                target = memo.get(child_identity)
+                if target is None:
+                    target = visit_new(child, child_identity, child_depth)
+                elif (
+                    items[target] is not child
+                    or node_costs[target] <= 0
+                    or child_depth + heights[target] > _MAX_DEPTH
+                ):
+                    # A cycle points to a node whose costs are still zero.
+                    _need(False)
                 references.extend(target.to_bytes(8, "big"))
                 child_height = heights[target]
                 if child_height >= height:
                     height = 1 + child_height
                 expanded_nodes += node_costs[target]
                 expanded_bytes += byte_costs[target] + 8
-                _need(expanded_nodes <= _MAX_NODES and expanded_bytes <= _MAX_BYTES)
-            active.remove(identity)
-        _need(
-            expanded_nodes <= _MAX_NODES
-            and expanded_bytes <= _MAX_BYTES
-            and depth + height <= _MAX_DEPTH
-        )
+                if expanded_nodes > _MAX_NODES or expanded_bytes > _MAX_BYTES:
+                    _need(False)
+        if (
+            expanded_nodes > _MAX_NODES
+            or expanded_bytes > _MAX_BYTES
+            or depth + height > _MAX_DEPTH
+        ):
+            _need(False)
         # Every metadata/edge segment is length framed; the node id is explicit.
         # Bytes/bytearrays and flat cost lists avoid a tracked container per node.
         wire_total += 26 + len(payload) + len(references)
-        _need(wire_total <= _MAX_BYTES)
+        if wire_total > _MAX_BYTES:
+            _need(False)
         digest.update(_NODE_HEADER.pack(b"N", index, tag, len(payload)))
         if payload:
             digest.update(payload)
@@ -310,9 +314,9 @@ def exact_input_dag_digest_v2(value, *, invocation):
         return index
 
     try:
-        root = visit(value)
+        root = visit_new(value, id(value), 0)
         _need(wire_total + 20 <= _MAX_BYTES)
         digest.update(b"ROOT" + root.to_bytes(8, "big") + len(items).to_bytes(8, "big"))
         return digest.hexdigest()
     finally:
-        visit = None  # Break the private recursion cell on success AND rejection.
+        visit_new = None  # Break the private recursion cell on success AND rejection.

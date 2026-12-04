@@ -392,7 +392,13 @@ async def test_replay_tamper_freshness_or_identity_burns_owner(
 ):
     clock, parent, raw, harness, key, request = live_source
     opaque, _ = request("post_g12")
-    owner = await subject.capture_owned_live_public_v1(opaque, key=key)
+    loop = asyncio.get_running_loop()
+    started, first_tick = loop.time(), clock.count
+    # Use the mocked transport's synthetic time to prepare the valid capture.
+    # The production deadline policy still governs the capture's logical time.
+    with monkeypatch.context() as setup:
+        setup.setattr(loop, "time", lambda: started + (clock.count - first_tick) / 1000)
+        owner = await subject.capture_owned_live_public_v1(opaque, key=key)
     before = (len(harness.requests), len(harness.connections))
     if mutation == "raw":
         name = next(name for name in raw.content if name.endswith(".raw"))

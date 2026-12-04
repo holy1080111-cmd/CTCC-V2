@@ -5,6 +5,7 @@ extraction. Each public-assets directory starts with its two archived index and
 manifest JSON files. The original assemblers consume the resulting .blob files.
 """
 
+import base64
 import hashlib
 import http.client
 import json
@@ -18,13 +19,20 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 
 _REGISTRY = "registry-1.docker.io"
 _AUTH = "auth.docker.io"
 _CDN = "production.cloudfront.docker.com"
 _R2 = "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"
+_CLOUDFLARE = "production.cloudflare.docker.com"
+_STORAGE_STAGES = {_CDN: "cdn", _R2: "r2", _CLOUDFLARE: "cloudflare-legacy"}
+_DNS_HOST = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?",
+    re.ASCII,
+)
 _DIGEST = re.compile(r"sha256:[a-f0-9]{64}", re.ASCII)
 _TOKEN = re.compile(r"[A-Za-z0-9._~+-]{1,16383}", re.ASCII)
 _CHUNK = 1024 * 1024
@@ -184,7 +192,7 @@ def _layer_inputs(root, image):
 @contextmanager
 def _get(context, host, path, *, token=None):
     # Direct TLS. http.client never consults proxy, netrc or cookie settings.
-    _require(host in (_AUTH, _REGISTRY, _CDN, _R2))
+    _require(host in (_AUTH, _REGISTRY) or host in _STORAGE_STAGES)
     connection = http.client.HTTPSConnection(host, port=443, timeout=30, context=context)
     headers = {"Accept-Encoding": "identity"}
     if token is not None:
@@ -195,13 +203,8 @@ def _get(context, host, path, *, token=None):
             connection.request("GET", path, headers=headers)
             response = connection.getresponse()
         except (OSError, http.client.HTTPException):
-            stage = {
-                _AUTH: "auth-transport",
-                _REGISTRY: "registry-transport",
-                _CDN: "cdn-transport",
-                _R2: "r2-transport",
-            }[host]
-            raise Refused(stage) from None
+            stage = {_AUTH: "auth", _REGISTRY: "registry", **_STORAGE_STAGES}[host]
+            raise Refused(stage + "-transport") from None
         with response:
             yield response
     finally:
@@ -290,18 +293,48 @@ def _r2_path(parts, digest):
     return parts.path + "?" + parts.query
 
 
+def _cloudflare_path(parts, digest):
+    _require(
+        parts.scheme == "https" and parts.netloc in (_CLOUDFLARE, _CLOUDFLARE + ":443")
+        and not parts.fragment and parts.path == _blob_path(digest)
+    )
+    # Historical Docker Hub redirects used a Unix second and a 20-byte
+    # signature encoded as standard base64 in this one query parameter.
+    signed = re.fullmatch(r"verify=[1-9][0-9]{9}-((?:[A-Za-z0-9]|%2B|%2F){27}%3D)", parts.query)
+    _require(signed is not None)
+    encoded = signed[1]
+    signature = base64.b64decode(unquote(encoded), validate=True)
+    _require(
+        len(signature) == 20
+        and quote(base64.b64encode(signature).decode("ascii"), safe="") == encoded
+    )
+    return parts.path + "?" + parts.query
+
+
 def _redirect_target(response, digest):
-    origin = "other"
+    origin = "malformed"
     try:
         location = _header(response, "Location")
         parts = _redirect_parts(location)
-        if parts.netloc in (_CDN, _CDN + ":443"):
+        host = parts.hostname
+        _require(
+            parts.scheme == "https" and "#" not in location
+            and parts.username is None and parts.password is None
+            and host is not None and len(host) <= 253 and _DNS_HOST.fullmatch(host) is not None
+            and parts.netloc.split(":", 1)[0] == host
+        )
+        origin = "port"
+        _require(parts.netloc == host or (host != _R2 and parts.netloc == host + ":443"))
+        if host == _CDN:
             origin = "cloudfront"
             return _CDN, _cloudfront_path(location, digest)
-        if parts.netloc == _R2:
+        if host == _R2:
             origin = "r2"
-            _require("#" not in location)
             return _R2, _r2_path(parts, digest)
+        if host == _CLOUDFLARE:
+            origin = "cloudflare-legacy"
+            return _CLOUDFLARE, _cloudflare_path(parts, digest)
+        origin = "other-" + hashlib.sha256(host.encode("ascii")).hexdigest()[:16]
         _require(False)
     except ValueError:
         raise Refused("registry-redirect-policy-" + origin, response.status) from None
@@ -341,7 +374,7 @@ def _fetch_blob(context, repository, token, assets, layer):
     # Independent TLS connection. The registry bearer is never forwarded.
     with _get(context, host, target) as response:
         if response.status != 200:
-            raise Refused("r2-response" if host == _R2 else "cdn-response", response.status)
+            raise Refused(_STORAGE_STAGES[host] + "-response", response.status)
         _write_blob(response, assets / name, digest, size)
 
 

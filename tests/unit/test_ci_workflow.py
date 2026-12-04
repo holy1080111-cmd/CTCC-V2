@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import re
 import runpy
@@ -8,7 +9,7 @@ from contextlib import contextmanager
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import pytest
 import yaml
@@ -136,6 +137,7 @@ def test_native_pg3_follows_only_pinned_docker_blob_redirects(monkeypatch, tmp_p
     registry = "registry-1.docker.io"
     cloudfront = "production.cloudfront.docker.com"
     r2 = "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"
+    cloudflare = "production.cloudflare.docker.com"
     blob = "a" * 64
     digest = "sha256:" + blob
     path = f"/registry-v2/docker/registry/v2/blobs/sha256/aa/{blob}/data"
@@ -151,6 +153,13 @@ def test_native_pg3_follows_only_pinned_docker_blob_redirects(monkeypatch, tmp_p
         }
     )
     r2_location = f"https://{r2}{path}?{sigv4}"
+    signature = quote(
+        base64.b64encode(bytes([251, 255]) + bytes(18)).decode("ascii"), safe=""
+    )
+    legacy_query = f"verify=1796371200-{signature}"
+    legacy_location = f"https://{cloudflare}{path}?{legacy_query}"
+    unknown = "unrecognized.invalid"
+    fingerprint = native_provision.sha(unknown.encode("ascii"))[:16]
     calls = []
     writes = []
     location = None
@@ -173,7 +182,11 @@ def test_native_pg3_follows_only_pinned_docker_blob_redirects(monkeypatch, tmp_p
     monkeypatch.setitem(fetch.__globals__, "_write_blob", write)
     request = f"/v2/library/postgres/blobs/{digest}"
     layer = ("test-layer.tar.gz", digest, 13)
-    for host, query in ((cloudfront, cf_query), (r2, sigv4)):
+    for host, query in (
+        (cloudfront, cf_query),
+        (r2, sigv4),
+        (cloudflare, legacy_query),
+    ):
         location = f"https://{host}{path}?{query}"
         fetch(None, "library/postgres", "fixture-token", tmp_path, layer)
         assert calls == [
@@ -184,30 +197,102 @@ def test_native_pg3_follows_only_pinned_docker_blob_redirects(monkeypatch, tmp_p
         calls.clear()
         writes.clear()
 
-    for location in (
-        r2_location.replace("https://", "http://", 1),
-        r2_location.replace(r2, r2 + ".invalid", 1),
-        r2_location.replace(r2, "reader@" + r2, 1),
-        r2_location.replace(blob, "b" * 64, 1),
-        r2_location + "&X-Amz-Expires=1200",
-        r2_location.replace("X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=other"),
-        r2_location + "#blob",
+    for location, reason in (
+        (r2_location.replace("https://", "http://", 1), "malformed"),
+        (r2_location.replace(r2, "reader@" + r2, 1), "malformed"),
+        (r2_location.replace(blob, "b" * 64, 1), "r2"),
+        (r2_location + "&X-Amz-Expires=1200", "r2"),
+        (
+            r2_location.replace(
+                "X-Amz-SignedHeaders=host", "X-Amz-SignedHeaders=other"
+            ),
+            "r2",
+        ),
+        (r2_location + "#blob", "malformed"),
+        (legacy_location.replace(cloudflare, cloudflare + ":8443"), "port"),
+        (legacy_location.replace(blob, "b" * 64, 1), "cloudflare-legacy"),
+        (legacy_location + "&verify=duplicate", "cloudflare-legacy"),
+        (legacy_location.replace("1796371200", "179637120"), "cloudflare-legacy"),
+        (legacy_location.replace("%2B", "+"), "cloudflare-legacy"),
+        (legacy_location.replace("%3D", ""), "cloudflare-legacy"),
+        (f"https://{unknown}{path}?{legacy_query}", f"other-{fingerprint}"),
+        (f"https://{unknown}/unrelated?opaque=example", f"other-{fingerprint}"),
     ):
-        with pytest.raises(module["Refused"]):
+        with pytest.raises(module["Refused"]) as refused:
             fetch(None, "library/postgres", "fixture-token", tmp_path, layer)
+        assert refused.value.stage == f"registry-redirect-policy-{reason}"
+        assert refused.value.status == 307
+        assert str(refused.value) == "pinned_public_oci_refused"
         assert calls == [(registry, request, "fixture-token")]
         assert writes == []
         calls.clear()
 
-    location = r2_location
     cdn_status = 307
-    with pytest.raises(module["Refused"]):
-        fetch(None, "library/postgres", "fixture-token", tmp_path, layer)
-    assert calls == [
-        (registry, request, "fixture-token"),
-        (r2, f"{path}?{sigv4}", None),
-    ]
-    assert writes == []
+    for location, host, query, stage in (
+        (r2_location, r2, sigv4, "r2-response"),
+        (legacy_location, cloudflare, legacy_query, "cloudflare-legacy-response"),
+    ):
+        with pytest.raises(module["Refused"]) as refused:
+            fetch(None, "library/postgres", "fixture-token", tmp_path, layer)
+        assert refused.value.stage == stage
+        assert calls == [
+            (registry, request, "fixture-token"),
+            (host, f"{path}?{query}", None),
+        ]
+        assert writes == []
+        calls.clear()
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "registry-redirect-policy-cloudflare-legacy:307",
+        "registry-redirect-policy-malformed:307",
+        "registry-redirect-policy-port:307",
+        "registry-redirect-policy-other-0123456789abcdef:307",
+        "cloudflare-legacy-transport:none",
+        "cloudflare-legacy-response:403",
+    ],
+)
+def test_native_pg3_relays_only_bounded_oci_refusals(monkeypatch, tmp_path, suffix):
+    stderr = f"PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_REFUSED:{suffix}\n".encode("ascii")
+    monkeypatch.setattr(
+        native_provision.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=2, stderr=stderr),
+    )
+    with pytest.raises(native_provision._FetchRefused) as refused:
+        native_provision.execute(("fixture",), tmp_path, 1, oci_diagnostics=True)
+    assert (
+        str(refused.value)
+        == f"native_pg3_provision_refused:fetch:oci_downloader:{suffix}"
+    )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "registry-redirect-policy-other-0123456789abcde:307\n",
+        "registry-redirect-policy-other-0123456789abcdef0:307\n",
+        "registry-redirect-policy-other-unrecognized.invalid:307\n",
+        "registry-redirect-policy-other-0123456789abcdef:307\nunexpected detail\n",
+        "cloudflare-legacy-response:wrong\n",
+        "x" * 200,
+    ],
+)
+def test_native_pg3_oci_refusal_redacts_unrecognized_stderr(
+    monkeypatch, tmp_path, suffix
+):
+    stderr = ("PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_REFUSED:" + suffix).encode("ascii")
+    monkeypatch.setattr(
+        native_provision.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=2, stderr=stderr),
+    )
+    with pytest.raises(ValueError) as refused:
+        native_provision.execute(("fixture",), tmp_path, 1, oci_diagnostics=True)
+    assert type(refused.value) is ValueError
+    assert str(refused.value) == "native_pg3_provision_refused"
 
 
 def _native_lanes_from_members(members):
