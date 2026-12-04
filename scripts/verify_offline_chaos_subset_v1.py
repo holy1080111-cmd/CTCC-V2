@@ -335,10 +335,10 @@ def run(archive: Path, archive_sha256: str, output: Path) -> tuple[bool, str]:
                 150,
             )
             record["pytest_exit"] = result.returncode
-            if result.returncode:
-                raise ValueError("offline_chaos_pytest_failed")
-            stage = "junit_readback"
             try:
+                if result.returncode:
+                    raise ValueError("offline_chaos_pytest_failed")
+                stage = "junit_readback"
                 raw = _read_junit(junit)
                 verified = _verify_report(junit, roster)
                 if _sha(raw) != verified["sha256"]:

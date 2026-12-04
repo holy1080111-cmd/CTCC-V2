@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
@@ -117,6 +118,48 @@ def test_failure_summary_keeps_only_roster_outcomes_and_bounded_digest(tmp_path)
     path.write_bytes(b"<!DOCTYPE unsafe><testsuites/>")
     with pytest.raises(ValueError, match="offline_chaos_junit_unavailable"):
         chaos._read_junit(path)
+
+
+def test_failing_pytest_preserves_only_bounded_outcomes(tmp_path, monkeypatch):
+    roster = _linux_roster()
+    tree, suite = _roster_junit(roster)
+    suite.set("failures", "1")
+    case = suite.find("testcase")
+    failure = ET.SubElement(case, "failure", message="PRIVATE_FIXTURE_MESSAGE")
+    failure.text = "PRIVATE_FIXTURE_TRACEBACK"
+    raw = ET.tostring(tree)
+    archive = tmp_path / "source.tar"
+    archive.write_bytes(b"fixture archive")
+    output = tmp_path / "receipt"
+
+    def child(arguments, source, env, timeout):
+        if "--junitxml" not in arguments:
+            return subprocess.CompletedProcess(arguments, 0, b"{}", b"")
+        Path(arguments[arguments.index("--junitxml") + 1]).write_bytes(raw)
+        return subprocess.CompletedProcess(arguments, 1, b"", b"")
+
+    monkeypatch.setattr(chaos.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(chaos, "_open_source", lambda *_: {})
+    monkeypatch.setattr(chaos, "_child", child)
+    accepted, _ = chaos.run(
+        archive, hashlib.sha256(archive.read_bytes()).hexdigest(), output
+    )
+
+    assert not accepted
+    assert not (output / "chaos.xml").exists()
+    report = json.loads((output / "report.json").read_bytes())
+    summary_raw = (output / "chaos-failed-outcomes.json").read_bytes()
+    assert report["status"] == "FAIL"
+    assert report["failed_stage"] == "pytest"
+    assert report["pytest_exit"] == 1
+    assert (
+        report["failed_junit_outcomes_sha256"]
+        == hashlib.sha256(summary_raw).hexdigest()
+    )
+    assert b"PRIVATE_FIXTURE" not in summary_raw
+    summary = json.loads(summary_raw)
+    assert summary["acceptance"] is False
+    assert summary["selected_outcomes"][roster[0]] == "failure"
 
 
 def test_non_loopback_refusal_remains_fatal_when_a_case_catches_it(tmp_path):
