@@ -53,26 +53,30 @@ def tls_contexts(tmp_path_factory, record_testsuite_property):
     environment.update(PATH=str(binary.parent), TEMP=str(temporary), TMP=str(temporary))
     assert key.resolve(strict=False).parent == temporary.resolve(strict=True)
     try:
-        version = subprocess.run(
-            [str(binary), "version"],
-            cwd=binary.parent,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            check=False,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        assert version.returncode == 0 and 0 < len(version.stdout) <= 512
-        safe_version = version.stdout.decode("ascii").strip()
-        assert re.fullmatch(
-            r"OpenSSL [3-9]\.[0-9]+\.[0-9]+ [A-Za-z0-9 ]+(?: \(Library: OpenSSL [A-Za-z0-9. ]+\))?",
-            safe_version,
-        )
+        # The Windows Git executable is measured below. Its separate version
+        # probe is unnecessary for generating and verifying the TLS fixture.
+        if os.name != "nt":
+            version = subprocess.run(
+                [str(binary), "version"],
+                cwd=binary.parent,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            assert version.returncode == 0 and 0 < len(version.stdout) <= 512
+            safe_version = version.stdout.decode("ascii").strip()
+            assert re.fullmatch(
+                r"OpenSSL [3-9]\.[0-9]+\.[0-9]+ [A-Za-z0-9 ]+(?: \(Library: OpenSSL [A-Za-z0-9. ]+\))?",
+                safe_version,
+            )
+            record_testsuite_property(
+                "localhost_certificate_tool_version", safe_version
+            )
         tool_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
         record_testsuite_property("localhost_certificate_tool_sha256", tool_sha)
-        record_testsuite_property("localhost_certificate_tool_version", safe_version)
         record_testsuite_property(
             "localhost_certificate_tool_profile",
             "git-" + binary.parent.parent.name if os.name == "nt" else "native-posix",

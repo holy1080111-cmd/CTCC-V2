@@ -1448,7 +1448,8 @@ async def run_owned_live_operator_once_v1(session):
         entry_proof.complete_native_entry_v1(
             session, qualified, key=_ENTRY_PROOF_KEY_V1
         )
-        _qualified(qualified, spent=False)
+        # Completion replays the committed proof. The physical entry point
+        # then replays the sealed qualification before its first await.
         try:
             handle = await physical.submit_owned_live_fok_v1(qualified)
         except Exception as failure:

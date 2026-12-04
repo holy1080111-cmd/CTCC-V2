@@ -74,7 +74,7 @@ def _excluded(path: Path, root: Path) -> bool:
     )
 
 
-def source_files(root: Path) -> list[Path]:
+def _source_paths(root: Path) -> list[Path]:
     files = []
     for path in root.rglob("*"):
         if _excluded(path, root):
@@ -84,31 +84,47 @@ def source_files(root: Path) -> list[Path]:
                 f"source symlink or junction cannot be hashed: {path.relative_to(root).as_posix()}"
             )
         if path.is_file():
-            relative = path.relative_to(root).as_posix()
-            if (
-                path.name.casefold() in PRIVATE_KEY_NAMES
-                or path.name.casefold() in PRIVATE_KEY_SUFFIXES
-                or path.suffix.casefold() in PRIVATE_KEY_SUFFIXES
-                or PRIVATE_KEY_PEM_HEADER.search(path.read_bytes())
-            ):
-                raise ValueError(
-                    f"source private key material is forbidden: {relative}"
-                )
             files.append(path)
     return sorted(files, key=lambda path: path.relative_to(root).as_posix())
 
 
-def canonical_digest(path: Path) -> str:
-    data = path.read_bytes()
+def _checked_source_bytes(path: Path, root: Path) -> bytes:
+    name = path.name.casefold()
+    if not (
+        name in PRIVATE_KEY_NAMES
+        or name in PRIVATE_KEY_SUFFIXES
+        or path.suffix.casefold() in PRIVATE_KEY_SUFFIXES
+    ):
+        data = path.read_bytes()
+        if PRIVATE_KEY_PEM_HEADER.search(data) is None:
+            return data
+    relative = path.relative_to(root).as_posix()
+    raise ValueError(f"source private key material is forbidden: {relative}")
+
+
+def source_files(root: Path) -> list[Path]:
+    paths = _source_paths(root)
+    for path in paths:
+        _checked_source_bytes(path, root)
+    return paths
+
+
+def _canonical_digest(path: Path, data: bytes) -> str:
     if path.name in TEXT_NAMES or path.suffix.lower() in TEXT_SUFFIXES:
         data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     return hashlib.sha256(data).hexdigest()
 
 
+def canonical_digest(path: Path) -> str:
+    return _canonical_digest(path, path.read_bytes())
+
+
 def build_manifest(root: Path) -> dict[str, str]:
     return {
-        path.relative_to(root).as_posix(): canonical_digest(path)
-        for path in source_files(root)
+        path.relative_to(root).as_posix(): _canonical_digest(
+            path, _checked_source_bytes(path, root)
+        )
+        for path in _source_paths(root)
     }
 
 

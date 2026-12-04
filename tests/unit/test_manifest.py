@@ -37,6 +37,25 @@ def test_manifest_normalizes_alembic_mako_line_endings(tmp_path: Path) -> None:
     assert manifest.canonical_digest(template) == first_digest
 
 
+def test_manifest_hashes_the_same_read_used_for_the_private_key_check(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "source.py"
+    source.write_bytes(b"pass\r\n")
+    expected = manifest.canonical_digest(source)
+    read_bytes = Path.read_bytes
+    reads = []
+
+    def observe_read(path):
+        if path == source:
+            reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", observe_read)
+    assert manifest.build_manifest(tmp_path) == {source.name: expected}
+    assert reads == [source]
+
+
 def test_manifest_normalizes_json_line_endings(tmp_path: Path) -> None:
     receipt = tmp_path / "receipt.json"
     receipt.write_bytes(b'{"execution_authority":false}\r\n')

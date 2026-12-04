@@ -152,9 +152,12 @@ def _coordinator_api():
         return original
     from app.trade_qualification.native_continuation_guard_v1 import _source_code
 
+    compiled_modules = {}
     for call in calls:
         _need(Path(call.__code__.co_filename).resolve() == _COORDINATOR_PATH)
-        _source_code(call, raw, call.__code__.co_filename)
+        _source_code(
+            call, raw, call.__code__.co_filename, compiled_modules=compiled_modules
+        )
     pins = tuple(
         (
             call.__code__,

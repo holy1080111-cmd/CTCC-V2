@@ -3,7 +3,9 @@ import json
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -139,6 +141,9 @@ def test_failing_pytest_preserves_only_bounded_outcomes(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(arguments, 1, b"", b"")
 
     monkeypatch.setattr(chaos.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(
+        chaos, "TemporaryDirectory", partial(TemporaryDirectory, dir=tmp_path)
+    )
     monkeypatch.setattr(chaos, "_open_source", lambda *_: {})
     monkeypatch.setattr(chaos, "_child", child)
     accepted, _ = chaos.run(
@@ -148,10 +153,10 @@ def test_failing_pytest_preserves_only_bounded_outcomes(tmp_path, monkeypatch):
     assert not accepted
     assert not (output / "chaos.xml").exists()
     report = json.loads((output / "report.json").read_bytes())
-    summary_raw = (output / "chaos-failed-outcomes.json").read_bytes()
     assert report["status"] == "FAIL"
-    assert report["failed_stage"] == "pytest"
+    assert report["failed_stage"] == "pytest", report
     assert report["pytest_exit"] == 1
+    summary_raw = (output / "chaos-failed-outcomes.json").read_bytes()
     assert (
         report["failed_junit_outcomes_sha256"]
         == hashlib.sha256(summary_raw).hexdigest()
