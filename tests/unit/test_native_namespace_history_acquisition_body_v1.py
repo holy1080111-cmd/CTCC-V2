@@ -223,9 +223,9 @@ async def test_failure_metadata_write_rejection_still_releases_original_private_
                 self.directory.publish(name, raw)
 
         @contextmanager
-        def reject_failure_metadata(root):
-            with original_root(root) as directory:
-                yield FailureMetadataIO(directory)
+        def reject_failure_metadata(root, *, read_only=False):
+            with original_root(root, read_only=read_only) as directory:
+                yield directory if read_only else FailureMetadataIO(directory)
 
         # The lowest filesystem write seam alone refuses the final failure
         # marker. Existing raw/B1 journals must survive and no owner may appear.

@@ -251,10 +251,9 @@ def main():
             "notion_writes": 0,
             "order_writes": 0,
         }
-        if (
-            result["failed_source_phase"] == "stopped_control"
-            and os.environ.get("CTCC_RETROSPECTIVE63_EXPECT_HEAD") == "0064"
-        ):
+        if result["failed_source_phase"] == "stopped_control" and os.environ.get(
+            "CTCC_RETROSPECTIVE63_EXPECT_HEAD"
+        ) in ("0063", "0064"):
             result["stopped_failure_trace"] = _stopped_failure_trace(error)
     print(json.dumps(result, sort_keys=True))
     return int(

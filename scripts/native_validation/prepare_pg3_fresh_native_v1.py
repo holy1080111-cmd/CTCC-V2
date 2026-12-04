@@ -38,6 +38,15 @@ WORK = Path("/root/work")
 RESOURCES = WORK / "fresh-inputs"
 PYTHON = "/usr/bin/python3"
 CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
+_PROVISION_ERRORS = (
+    OSError,
+    KeyError,
+    TypeError,
+    ValueError,
+    etree.ParseError,
+    subprocess.SubprocessError,
+    KeyboardInterrupt,
+)
 PINS = {
     TOOLS[0]: "fe53bb76c16ab0c0e376ebfaa52b745331f9f0f2cbcc9a75d9e284b6d2e4d914",
     TOOLS[1]: "15d2e8f50898eba1f134db5b28f4c91e622a6445064c408fd263aed19c72824c",
@@ -171,6 +180,10 @@ NORMAL_STOP_FIELDS = {
 }
 
 
+class _FetchRefused(ValueError):
+    """A fixed fetch phase with no downloader or host details."""
+
+
 def need(value):
     if not value:
         raise ValueError("native_pg3_provision_refused") from None
@@ -265,32 +278,48 @@ def lock_pins(inputs):
 
 
 def fetch(support, source_root):
-    need(os.geteuid() != 0 and source_root == HERE.parents[1])
-    assets = frozen_inputs()
-    inputs = json.loads(assets[f"{PY}/{VENDOR_INPUTS}"])
-    locks = {
-        name: read(source_root / name, 4 * 1024 * 1024, digest)
-        for name, digest in lock_pins(inputs).items()
-    }
-    need(support.parent.resolve(strict=True) == support.parent)
-    support.mkdir(mode=0o700)
-    check_dir(support, os.geteuid())
-    for relative, raw in assets.items():
-        write(support_path(support, relative), raw)
-    for name in (METADATA, LOCK):
-        write(support / LOCK_DIR / name, locks[f"requirements/{name}"])
-    execute(
-        [PYTHON, "-I", "-S", "-B", str(support / TOOLS[0]), str(support)], support, 900
-    )
-    read(support / OCI_RECEIPT, 8192, OCI_SHA)
-    report = execute(
-        [PYTHON, "-I", "-S", "-B", str(support / TOOLS[1]), str(support)],
-        support,
-        900,
-        capture=True,
-    )
-    need(sha(report) == WHEEL_SHA)
-    write(support / WHEEL_RECEIPT, report)
+    phase = "source_pins"
+    try:
+        need(os.geteuid() != 0 and source_root == HERE.parents[1])
+        assets = frozen_inputs()
+        inputs = json.loads(assets[f"{PY}/{VENDOR_INPUTS}"])
+        locks = {
+            name: read(source_root / name, 4 * 1024 * 1024, digest)
+            for name, digest in lock_pins(inputs).items()
+        }
+
+        phase = "support_dir"
+        need(support.parent.resolve(strict=True) == support.parent)
+        support.mkdir(mode=0o700)
+        check_dir(support, os.geteuid())
+        for relative, raw in assets.items():
+            write(support_path(support, relative), raw)
+        for name in (METADATA, LOCK):
+            write(support / LOCK_DIR / name, locks[f"requirements/{name}"])
+
+        phase = "oci_downloader"
+        execute(
+            [PYTHON, "-I", "-S", "-B", str(support / TOOLS[0]), str(support)],
+            support,
+            900,
+        )
+
+        phase = "oci_receipt"
+        read(support / OCI_RECEIPT, 8192, OCI_SHA)
+
+        phase = "wheel_downloader"
+        report = execute(
+            [PYTHON, "-I", "-S", "-B", str(support / TOOLS[1]), str(support)],
+            support,
+            900,
+            capture=True,
+        )
+
+        phase = "wheel_receipt"
+        need(sha(report) == WHEEL_SHA)
+        write(support / WHEEL_RECEIPT, report)
+    except _PROVISION_ERRORS:
+        raise _FetchRefused(f"native_pg3_provision_refused:fetch:{phase}") from None
 
 
 def archive_member(archive, entries, name, limit):
@@ -781,13 +810,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (
-        OSError,
-        KeyError,
-        TypeError,
-        ValueError,
-        etree.ParseError,
-        subprocess.SubprocessError,
-        KeyboardInterrupt,
-    ):
+    except _FetchRefused as error:
+        raise SystemExit(str(error)) from None
+    except _PROVISION_ERRORS:
         raise SystemExit("native_pg3_provision_refused") from None

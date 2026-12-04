@@ -18,6 +18,22 @@ const hash = text => createHash("sha256").update(text, "utf8").digest("hex");
 const sourceHash = text => createHash("sha256").update(text, "utf8").digest("base64");
 const token = "synthetic-dom-only-token-00000000000000000000000000";
 const cleanStatus = {recovered:true, armed:false, emergency_stop:false, locked:false};
+const journalPath = "/api/demo-automation/native/journal?limit=100&version=2";
+const cleanJournal = {
+  schema_version:"ctcc.native_journal_readout.v2",
+  database_head:"0058",
+  account_binding_sha256:"b".repeat(64),
+  limit:100,
+  total_native:0,
+  unresolved_native:0,
+  unresolved_other:0,
+  truncated:false,
+  entries:[],
+  pending_leverage_configurations:[],
+  account_complete:false,
+  execution_authority:false,
+  order_retry_authority:false,
+};
 const results = [];
 let totalRequests = 0;
 
@@ -188,7 +204,13 @@ try {
     view.queue.push(response({...readback,classification:"original_oco_full_exit_flat",risk_hold_retained:false,fresh_resource_cleanup_confirmed:true}));
     await view.fire("reconcile");
     assert.equal(view.get("entryHold").disabled,true,"A new manual status is still required");
-    await view.refresh(); assert.equal(view.get("entryHold").disabled,false);
+    await view.refresh();
+    assert.equal(view.get("entryHold").disabled,true,"Status alone leaves the local journal unknown");
+    view.queue.push(response(cleanJournal));
+    await view.fire("loadJournal");
+    assert.equal(view.calls.at(-1).method,"GET");
+    assert.equal(view.calls.at(-1).path,journalPath);
+    assert.equal(view.get("entryHold").disabled,false);
     assert.equal(view.calls.filter(call => call.path.endsWith("/entry-hold")).length,1);
     assert.ok(html.includes("成交後立即受控平倉"));
   });
@@ -229,10 +251,22 @@ try {
     const view = board(); await view.authenticate(); await view.refresh();
     assert.equal(view.get("entryHold").disabled,false);
     const id = "a".repeat(64);
-    view.queue.push(response({schema_version:"ctcc.native_journal_readout.v1",database_head:"0058",account_binding_sha256:"b".repeat(64),limit:100,total_native:1,unresolved_native:1,unresolved_other:1,truncated:false,entries:[{reservation_id:id,instrument_id:"BTC-USDT-SWAP",direction:"long",local_state:"uncertain",protection_status:"NOT_RECHECKED"}],account_complete:false,execution_authority:false,order_retry_authority:false}));
+    view.queue.push(response({
+      ...cleanJournal,
+      total_native:1,
+      unresolved_native:1,
+      unresolved_other:1,
+      entries:[{
+        reservation_id:id,
+        instrument_id:"BTC-USDT-SWAP",
+        direction:"long",
+        local_state:"uncertain",
+        protection_status:"NOT_RECHECKED",
+      }],
+    }));
     await view.fire("loadJournal");
     assert.equal(view.calls.at(-1).method,"GET");
-    assert.equal(view.calls.at(-1).path,"/api/demo-automation/native/journal?limit=100");
+    assert.equal(view.calls.at(-1).path,journalPath);
     assert.equal(view.get("journalSelection").children.length,2);
     view.get("journalSelection").value = id;
     await view.fire("journalSelection","change");

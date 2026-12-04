@@ -280,12 +280,12 @@ async def _source_child(selected, root, spool_id, report_id, *, head, refusal=""
     result = json.loads(stdout)
     if (
         proc.returncode != 0
-        and head == "0064"
+        and head in ("0063", "0064")
         and result.get("failed_source_phase") == "stopped_control"
         and type(result.get("stopped_failure_trace")) is list
     ):
         pytest.fail(
-            "Reporting stopped-control trace: "
+            f"Reporting stopped-control trace: head={head} expected_refusal={refusal or 'none'} "
             + json.dumps(result["stopped_failure_trace"], separators=(",", ":")),
             pytrace=False,
         )
