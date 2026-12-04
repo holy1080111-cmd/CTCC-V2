@@ -450,3 +450,23 @@ def test_only_exact_db0056_admin_custody_tests_may_skip(module, node, reason):
         verifier.WindowsRegressionError, match="windows_junit_unapproved_skip"
     ):
         verifier.classify_approved_skip(module, "test_unreviewed_linux_skip", skip)
+
+
+def test_native_public_input_skip_requires_exact_node_and_reason():
+    module = "tests.unit.test_ci_workflow"
+    base = "test_native_public_input_pack_refuses_unknown_or_aliased_support"
+    node = f"{base}[hardlink]"
+    reason = "the native GitHub fixture uses POSIX directory custody"
+    skip = ET.Element("skipped", {"type": "pytest.skip", "message": reason})
+    assert verifier.classify_approved_skip(module, node, skip) == "posix_only"
+    for rejected_module, rejected_name, message in (
+        (module, base, reason),
+        (module, f"{base}[unreviewed]", reason),
+        (f"{module}.UnreviewedClass", node, reason),
+        (module, node, "an unrelated failure"),
+    ):
+        skip.set("message", message)
+        with pytest.raises(
+            verifier.WindowsRegressionError, match="windows_junit_unapproved_skip"
+        ):
+            verifier.classify_approved_skip(rejected_module, rejected_name, skip)

@@ -245,6 +245,25 @@ POSIX_SKIP_POLICY = {
         "test_posix_directory_symlinks_are_rejected_without_following",
     ): "POSIX symlink behavior; Windows junctions tested separately",
 }
+# The native public-input reader requires O_NOFOLLOW, and staging checks POSIX
+# ownership and link counts. A new capsule test or parameter needs its own review.
+NATIVE_PUBLIC_INPUT_POSIX_SKIPS = frozenset(
+    (
+        "test_native_public_input_round_trip_is_run_bound_and_no_clobber",
+        "test_native_public_input_refuses_reuse_or_tampering_before_materialization[commit]",
+        "test_native_public_input_refuses_reuse_or_tampering_before_materialization[run]",
+        "test_native_public_input_refuses_reuse_or_tampering_before_materialization[attempt]",
+        "test_native_public_input_refuses_reuse_or_tampering_before_materialization[digest]",
+        "test_native_public_input_refuses_reuse_or_tampering_before_materialization[payload]",
+        "test_native_public_input_refuses_reuse_or_tampering_before_materialization[length]",
+        "test_native_public_input_refuses_reuse_or_tampering_before_materialization[trailing]",
+        "test_native_public_input_pack_refuses_unknown_or_aliased_support[extra]",
+        "test_native_public_input_pack_refuses_unknown_or_aliased_support[missing]",
+        "test_native_public_input_pack_refuses_unknown_or_aliased_support[hardlink]",
+        "test_native_public_input_pack_refuses_unknown_or_aliased_support[symlink]",
+        "test_native_public_inventory_matches_frozen_runtime_and_dependency_pins",
+    )
+)
 PRIVILEGE_SKIP_POLICY = {
     (
         "tests.unit.research.test_artifacts",
@@ -473,6 +492,13 @@ def classify_approved_skip(classname: str, name: str, skip: ET.Element) -> str:
         for target, expected_reason in policy.items()
         if _case_matches(classname, name, target)
     ]
+    if (
+        classname == "tests.unit.test_ci_workflow"
+        and name in NATIVE_PUBLIC_INPUT_POSIX_SKIPS
+    ):
+        matches.append(
+            ("posix_only", "the native GitHub fixture uses POSIX directory custody")
+        )
     if (
         len(matches) != 1
         or skip.get("type") != "pytest.skip"
