@@ -11,6 +11,7 @@ import asyncio
 import signal
 import sys
 import threading
+from contextlib import ExitStack
 
 from app.config.settings import get_settings
 from app.trade_evidence import native_current58_reporting_v1 as reporting
@@ -39,6 +40,21 @@ async def _once(runtime: Retrospective60NotionOutboxRuntime):
     )
 
 
+def _run_worker(runtime: Retrospective60NotionOutboxRuntime, *, once: bool) -> int:
+    if once:
+        return asyncio.run(_once(runtime))
+    stopped = threading.Event()
+
+    def request_stop(_signum, _frame):
+        stopped.set()
+
+    with ExitStack() as signal_handlers:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(signum, request_stop)
+            signal_handlers.callback(signal.signal, signum, previous)
+        return asyncio.run(_serve(runtime, stopped))
+
+
 def main(argv: tuple[str, ...] | None = None) -> int:
     args = tuple(sys.argv[1:]) if argv is None else argv
     if type(args) is not tuple or args not in ((), ("--once",)):
@@ -48,20 +64,7 @@ def main(argv: tuple[str, ...] | None = None) -> int:
         reporting.require_retrospective60_reporting_settings_v1(settings, delivery=True)
         reporting._source_manifest()
         runtime = Retrospective60NotionOutboxRuntime(settings)
-        if args == ("--once",):
-            return asyncio.run(_once(runtime))
-
-        stopped = threading.Event()
-        previous = signal.getsignal(signal.SIGTERM)
-
-        def request_stop(_signum, _frame):
-            stopped.set()
-
-        signal.signal(signal.SIGTERM, request_stop)
-        try:
-            return asyncio.run(_serve(runtime, stopped))
-        finally:
-            signal.signal(signal.SIGTERM, previous)
+        return _run_worker(runtime, once=args == ("--once",))
     except KeyboardInterrupt:
         return 130
     except Exception:  # noqa: BLE001 -- Never print secrets, paths or remote errors.

@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import signal
 import sys
-import threading
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -20,24 +18,6 @@ from scripts import windows_tool_0058_v1 as package
 async def _check_database_roles(acquire, close):
     cap = await acquire()
     await close(cap)
-
-
-def _run_worker(runtime, *, once):
-    from scripts.run_native_retrospective_notion_outbox_0060_v1 import _once, _serve
-
-    if once:
-        return asyncio.run(_once(runtime))
-    stopped = threading.Event()
-    previous = signal.getsignal(signal.SIGTERM)
-
-    def request_stop(_signum, _frame):
-        stopped.set()
-
-    signal.signal(signal.SIGTERM, request_stop)
-    try:
-        return asyncio.run(_serve(runtime, stopped))
-    finally:
-        signal.signal(signal.SIGTERM, previous)
 
 
 def main(argv=None) -> int:
@@ -119,6 +99,9 @@ def main(argv=None) -> int:
             from app.trade_evidence.runtime import (
                 Retrospective63NotionOutboxRuntime,
                 Retrospective64NotionOutboxRuntime,
+            )
+            from scripts.run_native_retrospective_notion_outbox_0060_v1 import (
+                _run_worker,
             )
 
             worker = (

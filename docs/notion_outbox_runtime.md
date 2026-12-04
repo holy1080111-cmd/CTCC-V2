@@ -251,8 +251,9 @@ Check closes the SQL connections and makes no Notion request. It does not
 attest that a report is due or eligible. `-Mode Launch -Tool report-0064` with
 that profile explicitly starts the isolated worker. Each delivery still
 requires the retained report and account-specific stopped readbacks. The
-worker holds the package runtime lock while running. For this installation,
-stop the report worker before launching another tool or reinstalling.
+worker holds the package runtime lock while running. In the foreground, press
+Ctrl+C and wait for the worker to stop before launching another tool or
+reinstalling. A successful exit requires confirmed worker shutdown.
 
 ## Acceptance boundary
 

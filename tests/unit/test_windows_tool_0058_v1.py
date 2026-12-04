@@ -1,8 +1,10 @@
 """Synthetic package/configuration tests, no DB, exchange, Arm or services."""
 
+import asyncio
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -985,6 +987,42 @@ def test_report_installed_check_reads_exact_roles_without_starting_worker(
         "execution_authority": False,
     }
     assert launcher.main(["--profile", str(path), "--check"]) == 1
+
+
+@pytest.mark.parametrize("signum", (signal.SIGINT, signal.SIGTERM))
+@pytest.mark.parametrize(
+    "final_status, expected_exit", [("stopped", 0), ("pending", 1)]
+)
+def test_report_foreground_signal_reports_completed_cleanup_only(
+    signum, final_status, expected_exit
+):
+    from scripts.run_native_retrospective_notion_outbox_0060_v1 import _run_worker
+
+    events = []
+    thread = Mock()
+    thread.is_alive.return_value = False
+    runtime = SimpleNamespace(_thread=thread, status="running")
+
+    async def start():
+        events.append("started")
+        signal.raise_signal(signum)
+
+    async def stop():
+        await asyncio.sleep(0)
+        runtime.status = final_status
+        events.append("cleanup finished")
+
+    runtime.start = start
+    runtime.stop = stop
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+    assert _run_worker(runtime, once=False) == expected_exit
+
+    assert events == ["started", "cleanup finished"]
+    thread.is_alive.assert_not_called()
+    assert signal.getsignal(signal.SIGINT) is previous_sigint
+    assert signal.getsignal(signal.SIGTERM) is previous_sigterm
 
 
 @pytest.mark.parametrize("mode", profile.REPORT_MODES)
