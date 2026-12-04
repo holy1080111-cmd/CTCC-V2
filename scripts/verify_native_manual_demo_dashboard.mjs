@@ -61,7 +61,7 @@ function board() {
       assert.equal(options.mode, "same-origin");
       assert.equal(options.cache, "no-store");
       assert.equal(options.referrerPolicy, "no-referrer");
-      assert.equal(options.headers["X-CTCC-Token"], token);
+      assert.equal(options.headers["X-CTCC-Token"], elements.get("token").value.trim());
       calls.push({path, method:options.method,
         body:options.body === undefined ? undefined : JSON.parse(options.body)});
       totalRequests += 1;
@@ -74,8 +74,10 @@ function board() {
   vm.runInContext(script, context, {timeout:2000});
   const get = id => elements.get(id);
   const fire = async (id, event = "click") => await get(id).events[event]();
-  const authenticate = async () => { get("token").value = token; await fire("token","input"); };
+  const authenticate = async (value = token) => { get("token").value = value; await fire("token","input"); };
   const refresh = async (value = cleanStatus) => { queue.push(response(value)); await fire("refresh"); };
+  const loadJournal = async () => { queue.push(response(cleanJournal)); await fire("loadJournal"); };
+  const preflight = async () => { await authenticate(); await refresh(); await loadJournal(); };
   const order = () => {
     get("instrument").value = config.symbols[0];
     get("strategy").value = config.strategies[0];
@@ -83,7 +85,7 @@ function board() {
     get("leverage").value = "3";
   };
   const arm = () => { get("armPhrase").value = config.phrases.arm; get("executePhrase").value = config.phrases.execute; };
-  return {get,fire,authenticate,refresh,queue,calls,order,arm};
+  return {get,fire,authenticate,refresh,loadJournal,preflight,queue,calls,order,arm};
 }
 async function check(name, body) { await body(); results.push({name,status:"PASS"}); }
 
@@ -113,52 +115,52 @@ try {
     assert.equal(view.get("armState").textContent,"");
   });
   await check("typed_phrase_required_and_model_fields_exact", async () => {
-    const view = board(); await view.authenticate(); await view.refresh(); view.order();
+    const view = board(); await view.preflight(); view.order();
     await view.fire("armExecute");
-    assert.equal(view.calls.length,1);
+    assert.equal(view.calls.length,2);
     assert.match(view.get("resultMessage").textContent,/兩項/);
     for (const bad of ["1e2","1x2","0","0.0","01","-1","2","1.000000000000000000001"]) {
       view.get("contracts").value = bad; view.arm(); await view.fire("armExecute");
-      assert.equal(view.calls.length,1);
+      assert.equal(view.calls.length,2);
     }
     view.order();
     view.get("clearPhrase").value = config.phrases.clear;
     view.queue.push(response({invocation_id:"fixture",action:"clear_stop",status:"operator_command_recorded_disarmed",execution_complete:false}));
     await view.fire("clearStop");
-    assert.deepEqual(view.calls[1],{path:"/api/demo-automation/native/clear-stop",method:"POST",body:{confirmation:config.phrases.clear}});
+    assert.deepEqual(view.calls.at(-1),{path:"/api/demo-automation/native/clear-stop",method:"POST",body:{confirmation:config.phrases.clear}});
     assert.equal(view.get("clearPhrase").value,"");
     await view.refresh();
     view.get("counterPhrase").value = config.phrases.counter;
     view.queue.push(response({invocation_id:"fixture",action:"initialize_policy_counter",status:"operator_command_recorded_disarmed",execution_complete:false}));
     await view.fire("initializeCounter");
-    assert.deepEqual(view.calls[3].body,{confirmation:config.phrases.counter});
+    assert.deepEqual(view.calls.at(-1).body,{confirmation:config.phrases.counter});
     await view.refresh();
     view.get("leveragePhrase").value = config.phrases.leverage;
     view.queue.push(response({invocation_id:"fixture",action:"configure_leverage",classification:"no_change",configuration_outcome_id:"a".repeat(64),receipt_sha256:"b".repeat(64),execution_authority:false,order_retry_authority:false}));
     await view.fire("configureLeverage");
-    assert.deepEqual(view.calls[5].body,{instrument_id:config.symbols[0],strategy:config.strategies[0],contracts:"1",leverage_ceiling:3,confirmation:config.phrases.leverage});
+    assert.deepEqual(view.calls.at(-1).body,{instrument_id:config.symbols[0],strategy:config.strategies[0],contracts:"1",leverage_ceiling:3,confirmation:config.phrases.leverage});
     assert.equal(view.get("leveragePhrase").value,"");
   });
   await check("long_invocation_keeps_estop_live_and_never_resubmits", async () => {
-    const view = board(); await view.authenticate(); await view.refresh(); view.order(); view.arm();
+    const view = board(); await view.preflight(); view.order(); view.arm();
     let finish;
     view.queue.push(() => new Promise(resolve => { finish = resolve; }));
     const running = view.fire("armExecute");
     await Promise.resolve(); await Promise.resolve();
-    assert.equal(view.calls.length,2);
-    assert.deepEqual(view.calls[1].body,{instrument_id:config.symbols[0],strategy:config.strategies[0],contracts:"1",leverage:3,arm_confirmation:config.phrases.arm,execute_confirmation:config.phrases.execute});
+    assert.equal(view.calls.length,3);
+    assert.deepEqual(view.calls.at(-1).body,{instrument_id:config.symbols[0],strategy:config.strategies[0],contracts:"1",leverage:3,arm_confirmation:config.phrases.arm,execute_confirmation:config.phrases.execute});
     assert.equal(view.get("armExecute").disabled,true);
     assert.equal(view.get("emergencyStop").disabled,false);
     assert.equal(view.get("stop").disabled,false);
     assert.equal(view.get("armPhrase").value,"");
     assert.equal(view.get("executePhrase").value,"");
     await view.fire("armExecute");
-    assert.equal(view.calls.length,2);
+    assert.equal(view.calls.length,3);
     view.get("emergencyPhrase").value = config.phrases.emergency;
     view.queue.push(response({...cleanStatus,emergency_stop:true,locked:true}));
     await view.fire("emergencyStop");
-    assert.equal(view.calls[2].path,"/api/demo-automation/emergency-stop");
-    assert.deepEqual(view.calls[2].body,{confirmation:config.phrases.emergency});
+    assert.equal(view.calls.at(-1).path,"/api/demo-automation/emergency-stop");
+    assert.deepEqual(view.calls.at(-1).body,{confirmation:config.phrases.emergency});
     finish(response({detail:"native_demo_action_failed_or_unknown"},409));
     await running;
     assert.equal(view.get("uncertain").hidden,false);
@@ -175,24 +177,24 @@ try {
     assert.equal(view.calls.filter(call => call.path.endsWith("/arm-execute")).length,1);
   });
   await check("successful_terminal_response_requires_new_manual_status", async () => {
-    const view = board(); await view.authenticate(); await view.refresh(); view.order(); view.arm();
+    const view = board(); await view.preflight(); view.order(); view.arm();
     view.queue.push(response({invocation_id:"fixture",action:"arm_execute",status:"zero_fill_flat_settled",classification:"terminal_zero_fill_flat_settled",closure_outcome_id:"a".repeat(64),cleanup_outcome_id:"b".repeat(64),execution_complete:true,risk_hold_retained:false}));
     await view.fire("armExecute");
-    assert.equal(view.calls.length,2);
+    assert.equal(view.calls.length,3);
     assert.equal(view.get("uncertain").hidden,true);
     assert.equal(view.get("armExecute").disabled,true);
     assert.match(view.get("resultMessage").textContent,/重新讀取/);
   });
   await check("normal_entry_retains_protection_and_generic_reconcile_never_unlocks", async () => {
-    const view = board(); await view.authenticate(); await view.refresh(); view.order(); view.arm();
+    const view = board(); await view.preflight(); view.order(); view.arm();
     await view.fire("entryHold");
-    assert.equal(view.calls.length,1,"Normal holding needs the third exact phrase");
+    assert.equal(view.calls.length,2,"Normal holding needs the third exact phrase");
     view.get("holdPhrase").value = config.phrases.hold;
     const reservation = "c".repeat(64);
     view.queue.push(response({invocation_id:"fixture",action:"entry_hold",status:"protected_hold",classification:"original_position_protected_hold_retained",reservation_id:reservation,hold_outcome_id:"a".repeat(64),cleanup_outcome_id:"b".repeat(64),risk_hold_retained:true,entry_authority_revoked:true,execution_complete:false,execution_authority:false,order_retry_authority:false}));
     await view.fire("entryHold");
-    assert.deepEqual(view.calls[1].body,{instrument_id:config.symbols[0],strategy:config.strategies[0],contracts:"1",leverage:3,arm_confirmation:config.phrases.arm,execute_confirmation:config.phrases.execute,hold_confirmation:config.phrases.hold});
-    assert.equal(view.calls[1].path,"/api/demo-automation/native/entry-hold");
+    assert.deepEqual(view.calls.at(-1).body,{instrument_id:config.symbols[0],strategy:config.strategies[0],contracts:"1",leverage:3,arm_confirmation:config.phrases.arm,execute_confirmation:config.phrases.execute,hold_confirmation:config.phrases.hold});
+    assert.equal(view.calls.at(-1).path,"/api/demo-automation/native/entry-hold");
     assert.equal(view.get("reservation").value,reservation);
     await view.refresh();
     for (const id of ["armExecute","entryHold","clearStop","initializeCounter","configureLeverage"]) assert.equal(view.get(id).disabled,true);
@@ -216,17 +218,18 @@ try {
   });
   await check("malformed_200_and_transport_loss_latch_exposure", async () => {
     for (const reply of [response({passed:true}),response({},200,"text/html"),new Error("fixture_network_loss")]) {
-      const view = board(); await view.authenticate(); await view.refresh(); view.order(); view.arm();
+      const view = board(); await view.preflight(); view.order(); view.arm();
       view.queue.push(reply);
       await view.fire("armExecute");
       assert.equal(view.get("uncertain").hidden,false);
       view.arm(); await view.fire("armExecute");
-      assert.equal(view.calls.length,2);
+      assert.equal(view.calls.length,3);
       assert.equal(view.get("emergencyStop").disabled,false);
     }
   });
   await check("unknown_status_and_reflected_token_stay_safe", async () => {
     const view = board(); await view.authenticate();
+    await view.loadJournal();
     await view.refresh({armed:false});
     assert.equal(view.get("armExecute").disabled,true);
     assert.equal(view.get("armState").textContent,"未知");
@@ -248,7 +251,7 @@ try {
     assert.equal(view.get("armExecute").disabled,true);
   });
   await check("native_journal_finds_lost_id_and_keeps_other_unresolved_work_blocked", async () => {
-    const view = board(); await view.authenticate(); await view.refresh();
+    const view = board(); await view.preflight();
     assert.equal(view.get("entryHold").disabled,false);
     const id = "a".repeat(64);
     view.queue.push(response({
@@ -278,7 +281,7 @@ try {
     assert.ok(view.calls.every(call => call.method === "GET"));
   });
   await check("failed_journal_is_unknown_not_an_empty_safe_account", async () => {
-    const view = board(); await view.authenticate(); await view.refresh();
+    const view = board(); await view.preflight();
     view.queue.push(response({entries:[]}));
     await view.fire("loadJournal");
     assert.equal(view.get("entryHold").disabled,true);
@@ -287,6 +290,45 @@ try {
     assert.equal(view.get("armExecute").disabled,true);
     assert.equal(view.get("emergencyStop").disabled,false);
     assert.ok(view.calls.every(call => call.method === "GET"));
+  });
+  await check("current_journal_required_from_startup_and_after_credentials_change", async () => {
+    const view = board(); await view.authenticate(); await view.refresh();
+    const positive = ["armExecute","entryHold","clearStop","initializeCounter","configureLeverage"];
+    const assertBlocked = () => {
+      for (const id of positive) assert.equal(view.get(id).disabled,true,id);
+    };
+    assertBlocked();
+    view.order(); view.arm();
+    await view.fire("armExecute");
+    assert.equal(view.calls.length,1,"Status alone cannot send an action");
+    assert.equal(view.get("stop").disabled,false);
+    assert.equal(view.get("emergencyStop").disabled,false);
+    view.queue.push(response(cleanStatus));
+    await view.fire("stop");
+    assert.equal(view.calls.at(-1).path,"/api/demo-automation/stop");
+    const reservation = "c".repeat(64);
+    view.get("reservation").value = reservation;
+    await view.fire("reservation","input");
+    assert.equal(view.get("reconcile").disabled,false);
+    view.queue.push(response({invocation_id:"fixture",status:"reconciliation_data",reservation_id:reservation,outcome_id:"d".repeat(64),receipt_sha256:"e".repeat(64),risk_hold_retained:true,execution_authority:false,order_retry_authority:false,execution_complete:false}));
+    await view.fire("reconcile");
+    assert.equal(view.calls.at(-1).path,"/api/demo-automation/native/reconcile");
+    await view.refresh(); await view.loadJournal();
+    assert.equal(view.get("entryHold").disabled,false);
+
+    let finish;
+    view.queue.push(() => new Promise(resolve => { finish = resolve; }));
+    const oldJournal = view.fire("loadJournal");
+    assertBlocked();
+    await view.authenticate(token + "-second"); await view.refresh();
+    assertBlocked();
+    finish(response(cleanJournal));
+    await oldJournal;
+    assertBlocked();
+    assert.equal(view.get("stop").disabled,false);
+    await view.loadJournal();
+    assert.equal(view.calls.at(-1).path,journalPath);
+    for (const id of positive) assert.equal(view.get(id).disabled,false,id);
   });
   const report = {schema:"ctcc.native_manual_demo.dashboard_dom.v1",status:"PASS",node_version:process.version,synthetic_dom_only:true,html_sha256:hash(html),script_sha256:hash(script),style_sha256:hash(style),scenarios:results,fixture_requests:totalRequests,external_requests:0,order_writes:0};
   fs.writeFileSync(reportPath,JSON.stringify(report,null,2)+"\n",{flag:"wx"});

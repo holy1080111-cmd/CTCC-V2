@@ -62,7 +62,7 @@ _SCRIPT = r"""
   let journalRevision = 0;
   let statusRevision = 0;
   let journalPending = null;
-  const journalBlocked = () => journalPending === 'unknown' || journalPending > 0;
+  const journalBlocked = () => journalPending !== 0;
   const positive = config.recovery_only ? [] : ['clearStop', 'initializeCounter', 'configureLeverage', 'armExecute', 'entryHold'];
   const token = () => el('token').value.trim();
   const exact = (id, phrase) => el(id).value === phrase;
@@ -173,6 +173,7 @@ _SCRIPT = r"""
     journalReservation = null;
   }
   function clearJournal(message) {
+    journalPending = null;
     journalRevision++;
     el('journalMessage').textContent = message;
     el('configurationJournal').hidden = true;
@@ -251,7 +252,6 @@ _SCRIPT = r"""
     throw Error('伺服器回覆與操作不符，結果不確定；請對帳。');
   }
   async function refreshAfterNoTrade() {
-    journalPending = 'unknown';
     clearJournal('正在重新讀取本機紀錄。');
     forgetStatus();
     const statusAt = statusRevision;
@@ -267,14 +267,14 @@ _SCRIPT = r"""
     }
     if (!safetyBusy && journalAt === journalRevision && currentJournal.status === 'fulfilled') {
       try { renderJournal(currentJournal.value); journalReady = true; }
-      catch (_) { journalPending = 'unknown'; clearJournal('本機紀錄無法核對，請手動重新讀取。'); }
+      catch (_) { clearJournal('本機紀錄無法核對，請手動重新讀取。'); }
     }
     return statusReady && journalReady;
   }
   async function action(name, makeBody) {
     if (busy || ((uncertain || config.recovery_only) && name !== 'reconcile')) return;
     if (name !== 'reconcile' && (safetyBusy || protectedReservation !== null || journalBlocked() || !ready() || (['arm-execute','entry-hold','configure-leverage'].includes(name) && (!config.execution_enabled || status.emergency_stop !== false || status.locked !== false)))) {
-      el('resultMessage').textContent = '請先重新讀取已恢復且未 Arm 的狀態，並完成必要設定。'; return;
+      el('resultMessage').textContent = '請先讀取目前狀態與本機紀錄，確認已恢復、未 Arm 且沒有待對帳紀錄，並完成必要設定。'; return;
     }
     let body;
     try { body = makeBody(); }
@@ -308,7 +308,6 @@ _SCRIPT = r"""
     } catch (error) { el('resultMessage').textContent = error.message; }
     finally {
       if (changesJournal && !noTradeAccepted) {
-        journalPending = 'unknown';
         clearJournal('請重新讀取本機紀錄與目前狀態。');
         forgetStatus();
       }
@@ -368,7 +367,7 @@ _SCRIPT = r"""
       if (revision === journalRevision) renderJournal(value);
     }
     catch (error) {
-      if (revision === journalRevision) { journalPending = 'unknown'; clearJournal(error.message); update(); }
+      if (revision === journalRevision) { clearJournal(error.message); update(); }
     }
   });
   el('journalSelection').addEventListener('change',() => {
@@ -622,7 +621,7 @@ def render_manual_demo_dashboard_0056_v1(
             if config["execution_enabled"]
             else "目前設定未開啟完整交易開關，僅可讀取狀態、停止與執行恢復程序。"
         )
-        initialization = f"""<section class="card"><h2><span class="step">02</span>恢復與初始化</h2><p class="note">首次使用先初始化風控計數器，再核對並清除停止；已初始化者請保留原紀錄，不需重做。清除停止不會自動 Arm。</p>{_phrase("初始化風控計數器", "counterPhrase", COUNTER_CONFIRMATION_V1)}<button id="initializeCounter" disabled>初始化一次</button><div class="separator"></div>{_phrase("清除停止", "clearPhrase", CLEAR_CONFIRMATION_V2)}<button id="clearStop" disabled>核對並清除停止</button></section>"""
+        initialization = f"""<section class="card"><h2><span class="step">02</span>恢復與初始化</h2><p class="note">先用「讀取狀態」及「查找本機交易紀錄」確認復原狀態與待對帳數。首次使用時初始化風控計數器，再核對並清除停止。清除停止後仍為未 Arm。</p>{_phrase("初始化風控計數器", "counterPhrase", COUNTER_CONFIRMATION_V1)}<button id="initializeCounter" disabled>初始化一次</button><div class="separator"></div>{_phrase("清除停止", "clearPhrase", CLEAR_CONFIRMATION_V2)}<button id="clearStop" disabled>核對並清除停止</button></section>"""
         entry_controls = f"""<section class="card wide"><h2><span class="step">03</span>商品與風險設定</h2><p class="note">{mode_note} 本機設定的槓桿上限：{config["max_leverage"]}x，合約張數上限：{config["max_contracts"]}。</p><div class="fields"><label>永續合約<select id="instrument">{symbols}</select></label><label>進場策略<select id="strategy">{strategies}</select></label><label>合約張數<input id="contracts" inputmode="decimal" autocomplete="off" placeholder="依商品合約規格填入，例：1"></label><label>槓桿上限<select id="leverage">{leverage}</select></label></div>{_phrase("空倉時設定槓桿", "leveragePhrase", CONFIGURE_LEVERAGE_CONFIRMATION_V1)}<button id="configureLeverage" disabled>核對空倉並設定槓桿</button></section>
 <section class="card"><h2><span class="step">04</span>正常 Demo 開倉</h2><p class="note">通過完整驗證並成交後，保留原 TP／SL 的交易所保護，等待原保護出場。每次只授權一次進場，成交後撤銷進場權限；不會改價、加單或自動重送。</p>{_phrase("本次 Arm", "armPhrase", ARM_PHRASE)}{_phrase("本次執行", "executePhrase", EXECUTE_PHRASE)}{_phrase("保留原 TP／SL", "holdPhrase", PROTECTED_ENTRY_CONFIRMATION_V1)}<button id="entryHold" disabled>驗證開倉並保留原保護</button><details><summary>工程進出場驗收</summary><p class="note">此流程在成交並核對保護後，立即嘗試受控平倉，用於進出場驗收。</p><button id="armExecute" class="secondary" disabled>進出場驗收：成交後立即受控平倉</button></details><p id="progress" class="note" role="status">等待手動操作</p></section>"""
     script = (

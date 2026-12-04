@@ -30,11 +30,14 @@ all execution/retry authority fields remain false. Even a locally empty list
 does not establish exchange flatness. Entry continues to require the original
 complete account source, qualification, fresh recheck, reservation and intent.
 
-The dashboard keeps new entry/configuration disabled while discovered unresolved
-work remains. A failed/malformed journal response records an unknown blocking
-state. Reading ordinary status cannot clear that state. A new valid journal
-read is explicit; existing ambiguous-submission and protected-position latches
-keep their original rules. Stop and Emergency Stop remain available.
+Read both the current status and the local journal before enabling entry,
+leverage configuration, policy counter initialization or Clear Stop. The
+dashboard requires the current token's valid journal read to show zero
+unresolved records. The count is unknown on startup, after changing the token,
+while rereading the journal, and after a failed or malformed response.
+Ambiguous submissions and protected positions retain their original latches.
+Stop, Emergency Stop and reconciliation remain available when the journal is
+unknown, subject to their existing authorization and state checks.
 
 ## Cold recovery of an unattempted leverage configuration
 
