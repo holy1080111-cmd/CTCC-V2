@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import re
 import runpy
 import tarfile
@@ -55,6 +56,7 @@ def test_required_aggregate_rejects_failed_windows_full_suite_union() -> None:
     assert set(aggregate["needs"]) == {
         "source-profile",
         "linux-postgres",
+        "linux-postgres-native-inputs",
         "linux-postgres-native",
         "linux-shard",
         "windows-union",
@@ -62,13 +64,18 @@ def test_required_aggregate_rejects_failed_windows_full_suite_union() -> None:
     assert aggregate["if"] == "always()"
     assert aggregate["name"] == "Docker hermetic regression"
     guard = aggregate["steps"][0]["run"]
-    for job in set(aggregate["needs"]) - {"linux-postgres-native"}:
+    for job in set(aggregate["needs"]) - {
+        "linux-postgres-native-inputs",
+        "linux-postgres-native",
+    }:
         assert f"test '${{{{ needs.{job}.result }}}}' = success" in guard
     assert (
         "${{ needs.source-profile.outputs.native-pg3 }}:"
+        "${{ needs.linux-postgres-native-inputs.result }}:"
         "${{ needs.linux-postgres-native.result }}"
     ) in guard
-    assert "true:success|false:skipped" in guard and "*) exit 1" in guard
+    assert "true:success:success|false:skipped:skipped" in guard
+    assert "*) exit 1" in guard
     assert jobs["windows-union"]["needs"] == ["windows-shard"]
     assert jobs["windows-shard"]["strategy"]["matrix"]["shard"] == list(range(8))
     assert jobs["windows-shard"]["strategy"]["fail-fast"] is False
@@ -88,20 +95,96 @@ def test_postgres_topology_is_bound_to_verified_source_and_required_status():
     assert '--archive-sha256 "$digest"' in proof and '--tree "$tree"' in proof
 
 
+def test_native_pg3_acquires_pinned_public_inputs_only_once_per_attempt():
+    jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    job = jobs["linux-postgres-native-inputs"]
+    assert job["needs"] == ["source-profile"]
+    assert job["if"] == "${{ needs.source-profile.outputs.native-pg3 == 'true' }}"
+    assert "strategy" not in job
+    assert job["outputs"] == {
+        "artifact-name": "${{ steps.pack.outputs.artifact-name }}",
+        "capsule-sha256": "${{ steps.pack.outputs.capsule-sha256 }}",
+        "source-commit": "${{ steps.pack.outputs.source-commit }}",
+    }
+    checkout, pack, publish = job["steps"]
+    assert checkout["with"] == {"persist-credentials": False}
+    assert pack["id"] == "pack"
+    script = pack["run"]
+    assert 'test "$commit" = "$GITHUB_SHA"' in script
+    assert "python3 scripts/manifest.py --check" in script
+    fetch_call = "prepare_pg3_fresh_native_v1.sh fetch"
+    assert (
+        sum(
+            step.get("run", "").count(fetch_call)
+            for candidate in jobs.values()
+            for step in candidate["steps"]
+        )
+        == 1
+    )
+    assert script.index(fetch_call) < script.index("pack-public-inputs")
+    assert (
+        'pack-public-inputs "$support" "$capsule" "$commit" '
+        '"$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"'
+    ) in script
+    assert "ctcc-native-pg3-public-inputs-%s-%s" in script
+    assert '[[ "$digest" =~ ^[a-f0-9]{64}$ ]]' in script
+    assert publish["uses"].startswith(
+        "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+    )
+    assert publish["with"] == {
+        "name": "${{ steps.pack.outputs.artifact-name }}",
+        "path": "${{ runner.temp }}/ctcc-native-pg3-public-inputs.bin",
+        "if-no-files-found": "error",
+        "compression-level": 0,
+        "retention-days": 1,
+    }
+
+
 def test_native_pg3_uses_exact_source_and_only_publishes_public_evidence():
     jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
     job = jobs["linux-postgres-native"]
-    assert job["needs"] == ["source-profile"]
-    assert job["if"] == "${{ needs.source-profile.outputs.native-pg3 == 'true' }}"
+    assert job["needs"] == ["source-profile", "linux-postgres-native-inputs"]
+    assert job["if"] == (
+        "${{ needs.source-profile.outputs.native-pg3 == 'true' "
+        "&& needs.linux-postgres-native-inputs.result == 'success' }}"
+    )
     assert job["strategy"] == {
         "fail-fast": False,
         "matrix": {
             "lane": "${{ fromJSON(needs.source-profile.outputs.native-pg3-lanes) }}"
         },
     }
-    checkout, fetch, execute, publish = job["steps"]
+    checkout, download, verify, execute, publish = job["steps"]
     assert checkout["with"]["persist-credentials"] is False
-    assert "python3 scripts/manifest.py --check" in fetch["run"]
+    assert download["uses"].startswith(
+        "actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16"
+    )
+    assert download["with"] == {
+        "name": "${{ needs.linux-postgres-native-inputs.outputs.artifact-name }}",
+        "path": "${{ runner.temp }}/ctcc-native-pg3-public-inputs",
+    }
+    assert verify["env"] == {
+        "CTCC_NATIVE_INPUTS_NAME": "${{ needs.linux-postgres-native-inputs.outputs.artifact-name }}",
+        "CTCC_NATIVE_INPUTS_SHA256": "${{ needs.linux-postgres-native-inputs.outputs.capsule-sha256 }}",
+        "CTCC_NATIVE_INPUTS_COMMIT": "${{ needs.linux-postgres-native-inputs.outputs.source-commit }}",
+    }
+    assert 'test "$commit" = "$GITHUB_SHA"' in verify["run"]
+    assert 'test "$CTCC_NATIVE_INPUTS_COMMIT" = "$commit"' in verify["run"]
+    assert (
+        'test "$CTCC_NATIVE_INPUTS_NAME" = '
+        '"ctcc-native-pg3-public-inputs-$commit-$GITHUB_RUN_ATTEMPT"'
+    ) in verify["run"]
+    assert "python3 scripts/manifest.py --check" in verify["run"]
+    assert "unpack-public-inputs" in verify["run"]
+    assert (
+        '"$RUNNER_TEMP/ctcc-native-pg3-public-inputs/ctcc-native-pg3-public-inputs.bin"'
+        in verify["run"]
+    )
+    assert (
+        '"$CTCC_NATIVE_INPUTS_SHA256" "$RUNNER_TEMP/ctcc-native-pg3-support"'
+        in verify["run"]
+    )
+    assert '"$commit" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"' in verify["run"]
     assert "python3 scripts/manifest.py --check" in execute["run"]
     assert 'test "$commit" = "$GITHUB_SHA"' in execute["run"]
     assert "git show HEAD:MANIFEST.sha256" in execute["run"]
@@ -418,3 +501,118 @@ def test_image_includes_core_blueprint_acceptance_inputs_explicitly() -> None:
         "config/ctcc_core_blueprint.json",
     ):
         assert (root / relative).is_file()
+
+
+PUBLIC_INPUT_RUN = ("a" * 40, "123456", "1")
+
+
+@pytest.fixture
+def public_support(monkeypatch, tmp_path):
+    if os.name != "posix":
+        pytest.skip("the native GitHub fixture uses POSIX directory custody")
+    files = {
+        "download-receipt.json": b'{"public":true}',
+        "validation-results/image/public-assets/layer.blob": b"pinned public layer",
+    }
+    inventory = {
+        name: (native_provision.sha(raw), None if name.endswith(".json") else len(raw))
+        for name, raw in sorted(files.items())
+    }
+    monkeypatch.setattr(native_provision, "public_input_inventory", lambda: inventory)
+    directory = tmp_path / "support"
+    previous_umask = os.umask(0o077)
+    try:
+        directory.mkdir(mode=0o700)
+        for name, raw in files.items():
+            native_provision.write(directory / name, raw)
+        yield directory, files
+    finally:
+        os.umask(previous_umask)
+
+
+def test_native_public_input_round_trip_is_run_bound_and_no_clobber(
+    public_support, tmp_path
+):
+    source, files = public_support
+    capsule, restored = tmp_path / "inputs.bin", tmp_path / "restored"
+    digest = native_provision.pack_public_inputs(source, capsule, *PUBLIC_INPUT_RUN)
+    assert digest == native_provision.sha(capsule.read_bytes())
+    native_provision.unpack_public_inputs(capsule, digest, restored, *PUBLIC_INPUT_RUN)
+    assert {
+        path.relative_to(restored).as_posix(): path.read_bytes()
+        for path in restored.rglob("*")
+        if path.is_file()
+    } == files
+    with pytest.raises(FileExistsError):
+        native_provision.pack_public_inputs(source, capsule, *PUBLIC_INPUT_RUN)
+    with pytest.raises(FileExistsError):
+        native_provision.unpack_public_inputs(
+            capsule, digest, restored, *PUBLIC_INPUT_RUN
+        )
+    assert capsule.is_file() and digest == native_provision.sha(capsule.read_bytes())
+
+
+@pytest.mark.parametrize(
+    "change", ["commit", "run", "attempt", "digest", "payload", "length", "trailing"]
+)
+def test_native_public_input_refuses_reuse_or_tampering_before_materialization(
+    public_support, tmp_path, change
+):
+    source, _ = public_support
+    capsule, restored = tmp_path / "inputs.bin", tmp_path / "restored"
+    identity = list(PUBLIC_INPUT_RUN)
+    digest = native_provision.pack_public_inputs(source, capsule, *identity)
+    for position, field in enumerate(("commit", "run", "attempt")):
+        if change == field:
+            identity[position] = "b" * 40 if field == "commit" else "2"
+    if change == "digest":
+        digest = "0" * 64
+    if change in {"payload", "length", "trailing"}:
+        raw = capsule.read_bytes()
+        if change == "payload":
+            tampered = raw[:-1] + bytes([raw[-1] ^ 1])
+        elif change == "length":
+            start = len(native_provision.public_input_header(*identity))
+            tampered = raw[:start] + b"\0" * 8 + raw[start + 8 :]
+        else:
+            tampered = raw + b"trailing"
+        capsule.write_bytes(tampered)
+        digest = native_provision.sha(tampered)
+    with pytest.raises(ValueError, match="native_pg3_provision_refused"):
+        native_provision.unpack_public_inputs(capsule, digest, restored, *identity)
+    assert not restored.exists()
+
+
+@pytest.mark.parametrize("change", ["extra", "missing", "hardlink", "symlink"])
+def test_native_public_input_pack_refuses_unknown_or_aliased_support(
+    public_support, tmp_path, change
+):
+    support, _ = public_support
+    receipt = support / "download-receipt.json"
+    outside = tmp_path / "unrelated-copy"
+    capsule = tmp_path / "inputs.bin"
+    if change == "extra":
+        (support / "unexpected.txt").write_bytes(b"not in the public inventory")
+    elif change == "missing":
+        receipt.unlink()
+    elif change == "hardlink":
+        outside.hardlink_to(receipt)
+    else:
+        receipt.rename(outside)
+        receipt.symlink_to(outside)
+    with pytest.raises(ValueError, match="native_pg3_provision_refused"):
+        native_provision.pack_public_inputs(support, capsule, *PUBLIC_INPUT_RUN)
+    assert not capsule.exists()
+
+
+def test_native_public_inventory_matches_frozen_runtime_and_dependency_pins():
+    if os.name != "posix":
+        pytest.skip("the native GitHub fixture uses POSIX directory custody")
+    inventory = native_provision.public_input_inventory()
+    layers = [size for name, (_, size) in inventory.items() if name.endswith(".blob")]
+    wheels = [size for name, (_, size) in inventory.items() if name.endswith(".whl")]
+    assert len(inventory) == 76
+    assert len(layers) == 14 and sum(layers) == 160_431_899
+    assert len(wheels) == 41 and sum(wheels) == 40_556_618
+    assert inventory[native_provision.OCI_RECEIPT][0] == native_provision.OCI_SHA
+    assert inventory[native_provision.WHEEL_RECEIPT][0] == native_provision.WHEEL_SHA

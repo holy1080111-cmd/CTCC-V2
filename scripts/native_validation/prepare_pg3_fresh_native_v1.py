@@ -26,6 +26,8 @@ INVENTORY = "PINNED_OCI_VIRTUAL_ROOTFS_INVENTORY.json"
 VENDOR_INPUTS = "OFFLINE_DEPENDENCY_INPUTS_VERIFIED_V1.json"
 OCI_RECEIPT = "PINNED_PUBLIC_OCI_COMPRESSED_BLOBS_VERIFIED.json"
 WHEEL_RECEIPT = "pinned-wheels-receipt.json"
+PUBLIC_INPUT_SCHEMA = "ctcc.hosted.native_pg3_public_inputs.v1"
+MAX_PUBLIC_INPUT_BYTES = 256 * 1024 * 1024
 WHEELS = Path("dependency-lock-tzdata/linux-wheels")
 LOCK_DIR = Path("validation-results/n330runtime58/requirements")
 METADATA = "validation-linux-py312.json"
@@ -419,6 +421,148 @@ def fetch(support, source_root):
         raise
     except _PROVISION_ERRORS:
         raise _FetchRefused(f"native_pg3_provision_refused:fetch:{phase}") from None
+
+
+def public_input_inventory():
+    """The exact support files produced by fetch, with no private runtime state."""
+    assets = frozen_inputs()
+    pins = {
+        support_path(Path(), relative).as_posix(): (PINS[relative], len(raw))
+        for relative, raw in assets.items()
+    }
+    wheels = json.loads(assets[f"{PY}/{VENDOR_INPUTS}"])
+    locks = lock_pins(wheels)
+    for name in (METADATA, LOCK):
+        relative = f"requirements/{name}"
+        digest = locks[relative]
+        data = read(HERE.parents[1] / relative, 4 * 1024 * 1024, digest)
+        pins[(LOCK_DIR / name).as_posix()] = digest, len(data)
+
+    for image in (PG, PY):
+        chain = json.loads(assets[f"{image}/{CHAIN}"])
+        diffids = json.loads(assets[f"{image}/{DIFFIDS}"])
+        directory = f"{image}/public-assets"
+        manifest = json.loads(assets[f"{directory}/{chain['manifest_file']}"])
+        for layer, observed, diff in zip(
+            manifest["layers"], chain["layers"], diffids["layers"], strict=True
+        ):
+            digest = layer["digest"]
+            length = layer["size"]
+            need(re.fullmatch(r"sha256:[a-f0-9]{64}", digest))
+            need(digest == observed["digest"] == diff["compressed_digest"])
+            need(type(length) is int and 0 < length <= 128 * 1024 * 1024)
+            need(length == observed["size"])
+            name = f"sha256-{digest[7:]}.blob"
+            need(name == observed["file"])
+            path = support_path(Path(), f"{directory}/{name}").as_posix()
+            need(path not in pins)
+            pins[path] = digest[7:], length
+
+    for row in wheels["packages"]:
+        name, digest, length = row["filename"], row["sha256"], row["byte_size"]
+        need(re.fullmatch(r"[A-Za-z0-9_.-]+\.whl", name))
+        need(re.fullmatch(r"[a-f0-9]{64}", digest))
+        need(type(length) is int and 0 < length < 64 * 1024 * 1024)
+        path = (WHEELS / name).as_posix()
+        need(path not in pins)
+        pins[path] = digest, length
+
+    # These two exact digests pin short canonical receipts emitted by fetch.
+    pins[OCI_RECEIPT] = OCI_SHA, None
+    pins[WHEEL_RECEIPT] = WHEEL_SHA, None
+    return dict(sorted(pins.items()))
+
+
+def public_input_header(commit, run_id, attempt):
+    need(re.fullmatch(r"[a-f0-9]{40}", commit))
+    need(all(re.fullmatch(r"[1-9][0-9]{0,19}", v) for v in (run_id, attempt)))
+    manifest = read(HERE.parents[1] / "MANIFEST.sha256", 1024 * 1024)
+    return (
+        canonical(
+            {
+                "schema": PUBLIC_INPUT_SCHEMA,
+                "source_commit": commit,
+                "source_manifest_sha256": sha(manifest),
+                "run_id": run_id,
+                "run_attempt": attempt,
+                "execution_authority": False,
+            }
+        )
+        + b"\n"
+    )
+
+
+def public_input_limit(header, pins):
+    limit = len(header) + sum(8 + (size or 8192) for _, size in pins.values())
+    need(0 < limit <= MAX_PUBLIC_INPUT_BYTES)
+    return limit
+
+
+def check_public_support(support, pins):
+    files = {Path(name) for name in pins}
+    directories = {Path()} | {parent for path in files for parent in path.parents}
+    actual = set()
+    uid = os.geteuid()
+    for directory in directories:
+        check_dir(support / directory, uid)
+        actual.update(directory / name for name in os.listdir(support / directory))
+    need(actual == files | (directories - {Path()}))
+    for path in files:
+        info = (support / path).lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1)
+
+
+def pack_public_inputs(support, capsule, commit, run_id, attempt):
+    pins = public_input_inventory()
+    header = public_input_header(commit, run_id, attempt)
+    limit = public_input_limit(header, pins)
+    need(
+        capsule.is_absolute() and capsule.parent.resolve(strict=True) == capsule.parent
+    )
+    check_public_support(support, pins)
+    # File names are never stored in the wire format. Both ends derive the
+    # same ordered slots, sizes and digests from the reviewed source pins.
+    with capsule.open("xb") as output:
+        need(output.write(header) == len(header))
+        for name, (digest, size) in pins.items():
+            raw = read(support / name, size or 8192, digest)
+            need(size is None or len(raw) == size)
+            need(output.write(len(raw).to_bytes(8, "big")) == 8)
+            need(output.write(raw) == len(raw))
+        output.flush()
+        os.fsync(output.fileno())
+    return sha(read(capsule, limit))
+
+
+def unpack_public_inputs(capsule, digest, support, commit, run_id, attempt):
+    need(re.fullmatch(r"[a-f0-9]{64}", digest))
+    need(capsule.lstat().st_nlink == 1)
+    pins = public_input_inventory()
+    header = public_input_header(commit, run_id, attempt)
+    raw = read(capsule, public_input_limit(header, pins), digest)
+    need(raw.startswith(header))
+    offset = len(header)
+    contents = {}
+    view = memoryview(raw)
+    for name, (expected, size) in pins.items():
+        field = view[offset : offset + 8]
+        need(len(field) == 8)
+        length = int.from_bytes(field, "big")
+        need(0 < length <= (size or 8192) and (size is None or length == size))
+        offset += 8
+        part = view[offset : offset + length]
+        need(len(part) == length and sha(part) == expected)
+        contents[name] = part
+        offset += length
+    need(offset == len(view))
+
+    need(
+        support.is_absolute() and support.parent.resolve(strict=True) == support.parent
+    )
+    support.mkdir(mode=0o700)
+    for name, part in contents.items():
+        write(support / name, part)
+    check_public_support(support, pins)
 
 
 def archive_member(archive, entries, name, limit):
@@ -907,6 +1051,19 @@ def main():
     command = commands.add_parser("worker-status")
     command.add_argument("path", type=Path)
     command.add_argument("outcome", choices=("pass", "refused"))
+    command = commands.add_parser("pack-public-inputs")
+    command.add_argument("support", type=Path)
+    command.add_argument("capsule", type=Path)
+    command.add_argument("commit")
+    command.add_argument("run_id")
+    command.add_argument("attempt")
+    command = commands.add_parser("unpack-public-inputs")
+    command.add_argument("capsule", type=Path)
+    command.add_argument("digest")
+    command.add_argument("support", type=Path)
+    command.add_argument("commit")
+    command.add_argument("run_id")
+    command.add_argument("attempt")
     for name in ("stage", "collect", "publish"):
         command = commands.add_parser(name)
         command.add_argument("path", type=Path)
@@ -924,6 +1081,25 @@ def main():
     os.umask(0o077)
     if args.command == "fetch":
         fetch(args.support, args.source_root)
+        return
+    if args.command == "pack-public-inputs":
+        need(os.geteuid() != 0)
+        print(
+            pack_public_inputs(
+                args.support, args.capsule, args.commit, args.run_id, args.attempt
+            )
+        )
+        return
+    if args.command == "unpack-public-inputs":
+        need(os.geteuid() != 0)
+        unpack_public_inputs(
+            args.capsule,
+            args.digest,
+            args.support,
+            args.commit,
+            args.run_id,
+            args.attempt,
+        )
         return
     if args.command == "artifact-name":
         need(re.fullmatch(r"[a-f0-9]{40}", args.commit) is not None)

@@ -120,12 +120,56 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  linux-postgres-native-inputs:
+    name: Acquire verified native PostgreSQL public inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [source-profile]
+    if: ${{ needs.source-profile.outputs.native-pg3 == 'true' }}
+    outputs:
+      artifact-name: ${{ steps.pack.outputs.artifact-name }}
+      capsule-sha256: ${{ steps.pack.outputs.capsule-sha256 }}
+      source-commit: ${{ steps.pack.outputs.source-commit }}
+    steps:
+      - name: Checkout the exact validation source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch and seal pinned public runtime inputs once
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$GITHUB_SHA"
+          python3 scripts/manifest.py --check
+          support="$RUNNER_TEMP/ctcc-native-pg3-support"
+          capsule="$RUNNER_TEMP/ctcc-native-pg3-public-inputs.bin"
+          bash scripts/native_validation/prepare_pg3_fresh_native_v1.sh fetch \
+            "$support" "$GITHUB_WORKSPACE"
+          digest="$(python3 -I -S -B scripts/native_validation/prepare_pg3_fresh_native_v1.py \
+            pack-public-inputs "$support" "$capsule" "$commit" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT")"
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          printf 'artifact-name=ctcc-native-pg3-public-inputs-%s-%s\ncapsule-sha256=%s\nsource-commit=%s\n' \
+            "$commit" "$GITHUB_RUN_ATTEMPT" "$digest" "$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Preserve only the verified public input capsule
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.pack.outputs.artifact-name }}
+          path: ${{ runner.temp }}/ctcc-native-pg3-public-inputs.bin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   linux-postgres-native:
     name: Linux native PostgreSQL fresh custody ${{ matrix.lane }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    needs: [source-profile]
-    if: ${{ needs.source-profile.outputs.native-pg3 == 'true' }}
+    needs: [source-profile, linux-postgres-native-inputs]
+    if: ${{ needs.source-profile.outputs.native-pg3 == 'true' && needs.linux-postgres-native-inputs.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -136,14 +180,31 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch pinned public runtime inputs
+      - name: Download this attempt's exact public input capsule
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ${{ needs.linux-postgres-native-inputs.outputs.artifact-name }}
+          path: ${{ runner.temp }}/ctcc-native-pg3-public-inputs
+
+      - name: Independently verify the public inputs for this lane
         shell: bash
+        env:
+          CTCC_NATIVE_INPUTS_NAME: ${{ needs.linux-postgres-native-inputs.outputs.artifact-name }}
+          CTCC_NATIVE_INPUTS_SHA256: ${{ needs.linux-postgres-native-inputs.outputs.capsule-sha256 }}
+          CTCC_NATIVE_INPUTS_COMMIT: ${{ needs.linux-postgres-native-inputs.outputs.source-commit }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          umask 077
+          commit="$(git rev-parse HEAD)"
+          test "$commit" = "$GITHUB_SHA"
+          test "$CTCC_NATIVE_INPUTS_COMMIT" = "$commit"
+          test "$CTCC_NATIVE_INPUTS_NAME" = "ctcc-native-pg3-public-inputs-$commit-$GITHUB_RUN_ATTEMPT"
+          [[ "$CTCC_NATIVE_INPUTS_SHA256" =~ ^[a-f0-9]{64}$ ]]
           python3 scripts/manifest.py --check
-          bash scripts/native_validation/prepare_pg3_fresh_native_v1.sh fetch \
-            "$RUNNER_TEMP/ctcc-native-pg3-support" "$GITHUB_WORKSPACE"
+          python3 -I -S -B scripts/native_validation/prepare_pg3_fresh_native_v1.py unpack-public-inputs \
+            "$RUNNER_TEMP/ctcc-native-pg3-public-inputs/ctcc-native-pg3-public-inputs.bin" \
+            "$CTCC_NATIVE_INPUTS_SHA256" "$RUNNER_TEMP/ctcc-native-pg3-support" \
+            "$commit" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
       - name: Execute the measured native PG3 test once
         id: native
@@ -242,7 +303,7 @@ jobs:
     name: Docker hermetic regression
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [source-profile, linux-postgres, linux-postgres-native, linux-shard, windows-union]
+    needs: [source-profile, linux-postgres, linux-postgres-native-inputs, linux-postgres-native, linux-shard, windows-union]
     if: always()
     steps:
       - name: Require every isolated component to pass
@@ -253,8 +314,8 @@ jobs:
           test '${{ needs.linux-postgres.result }}' = success
           test '${{ needs.linux-shard.result }}' = success
           test '${{ needs.windows-union.result }}' = success
-          case '${{ needs.source-profile.outputs.native-pg3 }}:${{ needs.linux-postgres-native.result }}' in
-            true:success|false:skipped) ;;
+          case '${{ needs.source-profile.outputs.native-pg3 }}:${{ needs.linux-postgres-native-inputs.result }}:${{ needs.linux-postgres-native.result }}' in
+            true:success:success|false:skipped:skipped) ;;
             *) exit 1 ;;
           esac
 
