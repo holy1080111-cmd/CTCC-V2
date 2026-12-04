@@ -65,6 +65,9 @@ padding:18px 0}dl{display:grid;grid-template-columns:140px 1fr;gap:10px}dd{margi
 <option value="structure_reversal">結構反轉</option><option value="volatility_expansion">波動擴張</option>
 </select></div><div><label for="direction">方向</label><select id="direction">
 <option value="long">做多</option><option value="short">做空</option></select></div></div>
+<button id="preflight" disabled>啟用前唯讀檢查</button>
+<p id="preflightState" aria-live="polite">尚未檢查。報告依選定合約及方向顯示。</p>
+<dl id="preflightChecks" hidden></dl>
 <label><input type="checkbox" id="exitRequested">同時要求準備獨立的受控平倉授權</label>
 <p class="muted">平倉另需輸入當次確認句。不勾選時不會為驗收自動平倉。</p>
 <button id="prepare" disabled>準備授權單</button></section>
@@ -92,7 +95,7 @@ padding:18px 0}dl{display:grid;grid-template-columns:140px 1fr;gap:10px}dd{margi
 'use strict';
 const el=id=>document.getElementById(id);
  let current=null,timer=null,busy=false,stopping=false,statusKnown=false;
- let issuedRevision=0,visibleRevision=0,stopIntent=null;
+ let issuedRevision=0,visibleRevision=0,stopIntent=null,preflightGeneration=0;
  const activeStates=new Set(['PREPARING_READ_ONLY','AWAITING_HUMAN_ARM','RUNNING_ONCE',
   'STOP_REQUESTED','RECONCILING_READ_ONLY']);
  const terminalStates=new Set(['ZERO_FILL_FLAT','PROTECTED_HOLD','UNCERTAIN','RECONCILED_FLAT',
@@ -107,6 +110,43 @@ RECONCILED_FLAT:'已保存無曝險對帳結果',WAIT:'條件或資料不符，�
 CANCELLED:'發布後條件已變更，已取消',EXPIRED:'人工確認逾時，已取消',
 STOPPED_BEFORE_ARM:'已停止，未送出訂單'};
 const label=value=>names[value]||'狀態尚未確認';
+const preflightLabels={database_roles:'資料庫角色',stopped_control:'持久停止狀態',
+ no_local_holds:'本機無曝險或未決操作',account_identity:'帳戶身分',
+ key_permissions:'金鑰權限及 IP 綁定',exchange_flat:'交易所無倉位或掛單',
+ fresh_account_source:'帳戶資料新鮮度',risk_caps:'風控上限',
+ dedicated_credential:'Live 專用金鑰',financial_epoch:'完整的帳戶風險資料'};
+function clearPreflight(){
+  preflightGeneration++;
+  el('preflightState').textContent='尚未檢查。報告依選定合約及方向顯示。';
+  el('preflightChecks').hidden=true;el('preflightChecks').replaceChildren();
+}
+function renderPreflight(value,scope){
+ const keys=Object.keys(preflightLabels),checks=value?.checks;
+ if(value?.schema!=='ctcc.native_live.pre_arm_preflight.v1'||Object.keys(value).length!==9||
+    !['OBSERVED_STOPPED','BLOCKED'].includes(value.status)||
+    value.instrument_id!==scope.instrument_id||value.direction!==scope.direction||
+    value.execution_authority!==false||value.order_writes!==0||
+    value.micro_live_ready_awaiting_operator_arm!==false||
+    typeof value.observed_at!=='string'||
+    !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,6})?(?:Z|[+]00:00)$/.test(value.observed_at)||
+    !Number.isFinite(Date.parse(value.observed_at))||
+    !checks||typeof checks!=='object'||Object.keys(checks).length!==keys.length||
+    !keys.every(key=>Object.hasOwn(checks,key)&&
+      (checks[key]===null||typeof checks[key]==='boolean'))||
+    checks.dedicated_credential!==null||checks.financial_epoch!==null||
+    value.status!==(keys.slice(0,-2).every(key=>checks[key]===true)?'OBSERVED_STOPPED':'BLOCKED'))
+    throw new Error('唯讀檢查結果尚未確認。');
+ const rows=[];
+ for(const key of keys){
+  const title=document.createElement('dt'),state=document.createElement('dd');
+  title.textContent=preflightLabels[key];
+  state.textContent=checks[key]===true?'已確認':checks[key]===false?'未符合':'尚未驗證';
+  rows.push(title,state);
+ }
+ el('preflightChecks').replaceChildren(...rows);el('preflightChecks').hidden=false;
+ el('preflightState').textContent=(value.status==='OBSERVED_STOPPED'?
+  '已讀取，Live 保持停止。':'讀取受阻，尚未取得啟用權限。')+' 檢查時間 '+value.observed_at;
+}
 function clearPhrases(){for(const id of ['armPhrase','clearPhrase','exitPhrase'])el(id).value='';}
 function notice(text){el('notice').textContent=text;}
  function activeOperation(){
@@ -131,6 +171,7 @@ async function api(path,body){
 function refreshButtons(){
   const active=activeOperation()!==null,c=visibleChallenge();
   el('prepare').disabled=busy||stopping||active||!statusKnown||!current?.startup_inhibit_confirmed;
+  el('preflight').disabled=busy||stopping||active||!statusKnown||!current?.startup_inhibit_confirmed;
   el('check').disabled=busy||stopping||active;
   el('stop').disabled=stopping||!active||current.job.status==='STOP_REQUESTED';
   el('approval').hidden=!c;
@@ -148,6 +189,7 @@ function refreshButtons(){
   if(value?.execution_authority!==false||typeof value.startup_inhibit_confirmed!=='boolean'||
      (job!==null&&(!job||typeof job.operation_id!=='string'||!/^[a-f0-9]{32}$/.test(job.operation_id)||
        (!activeStates.has(job.status)&&!terminalStates.has(job.status)))))throw new Error('狀態尚未確認。');
+  if(!value.startup_inhibit_confirmed||job?.operation_id!==current?.job?.operation_id)clearPreflight();
   visibleRevision=revision;statusKnown=true;
  const previous=current?.job?.challenge?.challenge_id;current=value;
   const c=visibleChallenge();el('state').textContent=label(job?.status||value.setup_status);
@@ -170,6 +212,7 @@ function refreshButtons(){
 }
  function showUnknown(revision,message){
   if(revision<visibleRevision)return;
+  clearPreflight();
   visibleRevision=revision;statusKnown=false;clearPhrases();
   el('state').textContent=label(null);notice(message);refreshButtons();scheduleStatus();
  }
@@ -181,7 +224,7 @@ function refreshButtons(){
  }
  async function action(fn){if(busy||stopping)return;busy=true;refreshButtons();
   const revision=++issuedRevision;
-  try{await fn(revision);if(revision>=visibleRevision)notice('已更新。');}
+  try{const updated=await fn(revision);if(updated!==false&&revision>=visibleRevision)notice('已更新。');}
   catch(e){showUnknown(revision,e.message);}
  finally{busy=false;refreshButtons();}}
  async function stop(){
@@ -189,7 +232,7 @@ function refreshButtons(){
   const operation_id=activeOperation(),revision=++issuedRevision;
   // Earlier requests cannot restore the challenge while Stop is unresolved.
   stopping=true;stopIntent=operation_id;visibleRevision=revision;statusKnown=false;
-  clearPhrases();refreshButtons();scheduleStatus();
+  clearPreflight();clearPhrases();refreshButtons();scheduleStatus();
   try{
    const value=await api('stop',{operation_id});
    if(value?.job?.operation_id!==operation_id||(value.job.status!=='STOP_REQUESTED'&&!terminalStates.has(value.job.status)))
@@ -198,16 +241,38 @@ function refreshButtons(){
   }catch(_){showUnknown(revision,'停止狀態尚未確認。請更新狀態或重新要求停止。');}
   finally{stopping=false;refreshButtons();scheduleStatus();}
  }
- el('check').addEventListener('click',()=>action(async revision=>render(await api('check-setup',{}),revision)));
+ el('check').addEventListener('click',()=>action(async revision=>{
+  clearPreflight();render(await api('check-setup',{}),revision);
+ }));
  el('refresh').addEventListener('click',poll);
- el('prepare').addEventListener('click',()=>action(async revision=>render(await api('prepare',{
+ el('preflight').addEventListener('click',()=>action(async revision=>{
+  clearPreflight();const generation=preflightGeneration;
+  const scope={instrument_id:el('instrument').value,direction:el('direction').value};
+  el('preflightState').textContent='正在讀取啟用前檢查資料。';
+  try{
+   const value=await api('preflight',scope);
+   if(generation!==preflightGeneration)return false;
+   if(revision<visibleRevision){clearPreflight();return false;}
+   renderPreflight(value,scope);
+  }catch(e){
+   if(generation!==preflightGeneration)return false;
+   if(revision<visibleRevision){clearPreflight();return false;}
+   clearPreflight();el('preflightState').textContent='唯讀檢查結果尚未確認。';
+   notice(e.message);return false;
+  }
+ }));
+ el('prepare').addEventListener('click',()=>action(async revision=>{
+  clearPreflight();render(await api('prepare',{
  instrument_id:el('instrument').value,strategy:el('strategy').value,direction:el('direction').value,
-  controlled_exit_requested:el('exitRequested').checked}),revision)));
+  controlled_exit_requested:el('exitRequested').checked}),revision);
+ }));
  el('approve').addEventListener('click',()=>action(async revision=>{
  const job=current.job,body={operation_id:job.operation_id,challenge_id:job.challenge.challenge_id,
   arm_phrase:el('armPhrase').value,clear_stop_phrase:el('clearPhrase').value,
    controlled_exit_phrase:el('exitPhrase').value};clearPhrases();render(await api('approve',body),revision);}));
  el('stop').addEventListener('click',stop);
+for(const id of ['instrument','direction'])el(id).addEventListener('change',clearPreflight);
+el('token').addEventListener('input',clearPreflight);
 for(const id of ['armPhrase','clearPhrase','exitPhrase'])el(id).addEventListener('input',refreshButtons);
 el('readJournal').addEventListener('click',()=>action(async()=>{
  const data=await api('journal');el('journalRows').replaceChildren();
@@ -219,5 +284,5 @@ el('readJournal').addEventListener('click',()=>action(async()=>{
     render(await api('reconcile',{reservation_id:row.reservation_id}),revision)));
   article.append(title,identity,button);el('journalRows').append(article);}
 }));
-window.addEventListener('pagehide',()=>{clearPhrases();el('token').value='';if(timer)clearTimeout(timer);});
+window.addEventListener('pagehide',()=>{clearPreflight();clearPhrases();el('token').value='';if(timer)clearTimeout(timer);});
 </script></body></html>"""

@@ -27,17 +27,18 @@ async def test_genuine_core_imports_and_unconfigured_http_never_create_source_or
     assert Path(runtime.__file__).resolve().is_relative_to(root)
     assert Path(qualification.__file__).resolve().is_relative_to(root)
     qualification._NATIVE_GUARD()
-    # An incomplete lifecycle install is an explicit refusal. Missing private
-    # configuration is still correctly recognized before that dependency is
-    # needed. After integration the same test verifies the real module tuple.
     if importlib.util.find_spec("app.okx_live.owned_lifecycle_v1") is None:
         with pytest.raises(ImportError, match="owned_lifecycle_v1"):
             subject._modules()
     else:
+        from app.okx_live import pre_arm_readback_v1 as pre_arm
+
         actual_runtime, actual_qualification, lifecycle = subject._modules()
         assert actual_runtime is runtime and actual_qualification is qualification
         assert Path(lifecycle.__file__).resolve().is_relative_to(root)
         assert callable(lifecycle.preflight_owned_live_lifecycle_runtime_v1)
+        assert Path(pre_arm.__file__).resolve().is_relative_to(root)
+        assert callable(pre_arm.observe_native_live_pre_arm_v1)
     token = "synthetic-genuine-import-http-token-000000000000000"
     monkeypatch.setattr(
         security,
@@ -59,6 +60,12 @@ async def test_genuine_core_imports_and_unconfigured_http_never_create_source_or
         assert status.json()["setup_status"] == "NOT_CONFIGURED"
         assert status.json()["startup_inhibit_confirmed"] is False
         assert status.json()["execution_authority"] is False
+        unread = await client.post(
+            "/api/live-tool/preflight",
+            headers={"X-CTCC-Token": token},
+            json={"instrument_id": "BTC-USDT-SWAP", "direction": "short"},
+        )
+        assert unread.status_code == 503 and worker.session is None
         denied = await client.post(
             "/api/live-tool/prepare",
             headers={"X-CTCC-Token": token},

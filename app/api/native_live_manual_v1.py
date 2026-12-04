@@ -10,6 +10,7 @@ import ipaddress
 import json
 import re
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -29,10 +30,13 @@ class _Request(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid")
 
 
-class PrepareRequest(_Request):
+class PreflightRequest(_Request):
     instrument_id: Literal["BTC-USDT-SWAP", "ETH-USDT-SWAP"]
-    strategy: StrategyName
     direction: Literal["long", "short"]
+
+
+class PrepareRequest(PreflightRequest):
+    strategy: StrategyName
     controlled_exit_requested: bool
 
 
@@ -73,6 +77,76 @@ def _runtime():
 def _need(condition):
     if condition is not True:
         raise HTTPException(409, "live_tool_operation_unavailable")
+
+
+async def _observe_preflight(owner, request):
+    from app.okx_live.pre_arm_readback_v1 import observe_native_live_pre_arm_v1
+
+    return await observe_native_live_pre_arm_v1(
+        owner, instrument_id=request.instrument_id, direction=request.direction
+    )
+
+
+def _preflight_data(value, request):
+    observable = (
+        "database_roles",
+        "stopped_control",
+        "no_local_holds",
+        "account_identity",
+        "key_permissions",
+        "exchange_flat",
+        "fresh_account_source",
+        "risk_caps",
+    )
+    deferred = ("dedicated_credential", "financial_epoch")
+    _need(
+        type(value) is dict
+        and set(value)
+        == {
+            "schema",
+            "status",
+            "instrument_id",
+            "direction",
+            "checks",
+            "observed_at",
+            "execution_authority",
+            "order_writes",
+            "micro_live_ready_awaiting_operator_arm",
+        }
+        and value["schema"] == "ctcc.native_live.pre_arm_preflight.v1"
+        and value["instrument_id"] == request.instrument_id
+        and value["direction"] == request.direction
+        and value["execution_authority"] is False
+        and type(value["order_writes"]) is int
+        and value["order_writes"] == 0
+        and value["micro_live_ready_awaiting_operator_arm"] is False
+    )
+    checks = value["checks"]
+    _need(
+        type(checks) is dict
+        and set(checks) == {*observable, *deferred}
+        and all(
+            checks[name] is None or type(checks[name]) is bool for name in observable
+        )
+        and all(checks[name] is None for name in deferred)
+    )
+    _need(
+        value["status"]
+        == (
+            "OBSERVED_STOPPED"
+            if all(checks[name] is True for name in observable)
+            else "BLOCKED"
+        )
+        and type(value["observed_at"]) is str
+        and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:[.][0-9]{1,6})?(?:Z|[+]00:00)",
+            value["observed_at"],
+        )
+        is not None
+        and datetime.fromisoformat(value["observed_at"]).tzinfo is UTC
+    )
+    return {**value, "checks": dict(checks)}
 
 
 def _display_caps(value):
@@ -240,6 +314,7 @@ class LiveToolWorker:
         self.ready = False
         self.setup_status = "NOT_CHECKED"
         self._initializing = False
+        self._checking_preflight = False
         self.job = None
         self.task = None
         self.session = None
@@ -257,7 +332,11 @@ class LiveToolWorker:
         }
 
     def _require_idle(self):
-        _need(not self._initializing and (self.task is None or self.task.done()))
+        _need(
+            not self._initializing
+            and not self._checking_preflight
+            and (self.task is None or self.task.done())
+        )
 
     async def initialize(self):
         self._require_idle()
@@ -315,6 +394,26 @@ class LiveToolWorker:
         finally:
             self._initializing = False
         return self.snapshot()
+
+    async def preflight(self, request):
+        _need(type(request) is PreflightRequest)
+        self._require_idle()
+        if self.ready is not True:
+            raise HTTPException(503, "live_tool_setup_unavailable")
+        self._checking_preflight = True
+        try:
+            async with asyncio.timeout(65) as deadline:
+                async with _runtime().configured_live_runtime_v1() as owner:
+                    result = _preflight_data(
+                        await _observe_preflight(owner, request), request
+                    )
+            if deadline.expired():
+                raise TimeoutError
+            return result
+        except Exception:  # noqa: BLE001 -- Private provider and runtime data stay local.
+            raise HTTPException(503, "live_tool_preflight_unavailable") from None
+        finally:
+            self._checking_preflight = False
 
     def start(self, request):
         _need(type(request) is PrepareRequest)
@@ -577,6 +676,12 @@ def _build_app(worker=None):
     )
     async def check_setup():
         return await chosen.initialize()
+
+    @application.post(
+        "/api/live-tool/preflight", dependencies=[Depends(require_ctcc_token)]
+    )
+    async def preflight(body: PreflightRequest):
+        return await chosen.preflight(body)
 
     @application.post(
         "/api/live-tool/prepare",

@@ -22,6 +22,7 @@ from app.domain import native_live_lifecycle_schema_v1 as spec
 from app.domain.native_live_intent_v1 import exact_live_intent_document_v1
 from app.domain.source_primitives import canonical, decode, sha
 from app.okx_live import lifecycle_key_v1 as keys
+from app.okx_live import pre_arm_readback_v1 as pre_arm
 from tests.integration import test_native_live_ledger_v1_pg as fixture
 from tests.integration.test_gate3_fitted_candidate_custody_pg import (
     _isolated_tls_database_config,
@@ -303,6 +304,49 @@ async def test_actual58_lifecycle_terminal_zero_fill_releases_only_authenticated
     lifecycle_lab,
 ):
     lab = lifecycle_lab
+    owner, writer, value, reconciler, pins, _, _ = lab
+    cfg = {"reconciler_factory": reconciler, "reconciler_pins": pins}
+    uid = value.account_uid
+    empty_uid = uid + "9"
+    async with owner.begin() as connection:
+        original = (
+            (
+                await connection.execute(
+                    text(
+                        "SELECT * FROM public.native_live_controls_v1 WHERE account_uid=:uid"
+                    ),
+                    {"uid": uid},
+                )
+            )
+            .mappings()
+            .one()
+        )
+        # Add a separate stopped account with no ledger entries in this real test DB.
+        empty = (
+            (
+                await connection.execute(
+                    text("""INSERT INTO public.native_live_controls_v1
+ (environment,account_uid,main_uid,credential_session_sha256,live_writer_oid,revision,
+  source_revision_sha256,policy_sha256,process_sha256,lease_until,
+  per_trade_risk_cap,portfolio_risk_cap,margin_cap,micro_notional_cap)
+ SELECT environment,:empty,:empty,credential_session_sha256,live_writer_oid,1,
+  source_revision_sha256,policy_sha256,process_sha256,lease_until,
+  per_trade_risk_cap,portfolio_risk_cap,margin_cap,micro_notional_cap
+ FROM public.native_live_controls_v1 WHERE account_uid=:uid RETURNING *"""),
+                    {"empty": empty_uid, "uid": uid},
+                )
+            )
+            .mappings()
+            .one()
+        )
+    assert await pre_arm._local_snapshot(cfg, uid) == (dict(original), False)
+    assert await pre_arm._local_snapshot(cfg, empty_uid) == (dict(empty), True)
+    assert pre_arm._stopped(
+        dict(empty),
+        uid=empty_uid,
+        main_uid=empty_uid,
+        writer_oid=writer.pins.writer_oid,
+    )
     _, raw, signature = _proof(
         lab,
         outcome="ZERO_FILL_FLAT",
@@ -331,6 +375,14 @@ async def test_actual58_lifecycle_terminal_zero_fill_releases_only_authenticated
                 )
             )
         ).one() == ("reconciled", sha(raw))
+    stopped, clear = await pre_arm._local_snapshot(cfg, uid)
+    assert clear is True
+    assert pre_arm._stopped(
+        stopped,
+        uid=uid,
+        main_uid=value.main_uid,
+        writer_oid=writer.pins.writer_oid,
+    )
     _, changed, changed_signature = _proof(lab, sequence=2, previous_sha256=sha(raw))
     with pytest.raises(DBAPIError):
         await _append(lab, changed, changed_signature)

@@ -31,7 +31,8 @@ const script = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const controls = new Map(), replies = [], calls = [];
 const get = id => {
   if (!controls.has(id)) controls.set(id, { value:'', hidden:false, disabled:false, events:{},
-    addEventListener(name, listener) { this.events[name] = listener; } });
+    addEventListener(name, listener) { this.events[name] = listener; },
+    replaceChildren(...children) { this.children=children; } });
   return controls.get(id);
 };
 function deferred() {
@@ -51,8 +52,17 @@ const challenge = {
   controlled_exit_seconds:0, controlled_exit_requested:false
 };
 const state = (operation_id, status, activeChallenge=null) => snapshot({ operation_id,status,challenge:activeChallenge,result:null });
+const preflight = (direction='long') => ({
+  schema:'ctcc.native_live.pre_arm_preflight.v1',status:'OBSERVED_STOPPED',
+  instrument_id:'BTC-USDT-SWAP',direction,
+  checks:{database_roles:true,stopped_control:true,no_local_holds:true,account_identity:true,
+    key_permissions:true,exchange_flat:true,fresh_account_source:true,risk_caps:true,
+    dedicated_credential:null,financial_epoch:null},
+  observed_at:'2030-01-01T00:00:00.123456+00:00',
+  execution_authority:false,order_writes:0,micro_live_ready_awaiting_operator_arm:false
+});
 vm.runInNewContext(script, {
-  document:{getElementById:get}, window:{addEventListener(){}},
+  document:{getElementById:get,createElement:()=>({textContent:''})}, window:{addEventListener(){}},
   setTimeout:()=>1, clearTimeout:()=>{},
   fetch:async(path, options)=>{
     const route = path.replace('/api/live-tool/', '');
@@ -74,10 +84,44 @@ function fillPhrases() {
   get('armPhrase').events.input();
 }
 (async()=>{
+  assert.equal(calls.length,0);
   get('token').value=token;
+  get('instrument').value='BTC-USDT-SWAP';
+  get('direction').value='long';
   await click('refresh', 'status', result(snapshot(null,true)));
+  await click('preflight','preflight',result(preflight()));
+  assert.deepEqual(calls.at(-1).body,{instrument_id:'BTC-USDT-SWAP',direction:'long'});
+  assert.match(get('preflightState').textContent,/已讀取，Live 保持停止/);
+  assert.equal(get('preflightChecks').hidden,false);
+  assert.equal(get('preflightChecks').children.filter(child=>child.textContent==='尚未驗證').length,2);
+  assert.equal(get('approval').hidden,true);
+  assert.equal(get('prepare').disabled,false);
+
+  const pendingPreflight=deferred();
+  const checking=click('preflight','preflight',pendingPreflight.promise);
+  get('direction').value='short';get('direction').events.change();
+  pendingPreflight.resolve(result(preflight()));
+  await checking;
+  assert.equal(get('preflightChecks').hidden,true);
+  assert.match(get('preflightState').textContent,/尚未檢查/);
+
+  const blocked=preflight('short');
+  blocked.status='BLOCKED';blocked.checks.no_local_holds=false;
+  await click('preflight','preflight',result(blocked));
+  assert.deepEqual(calls.at(-1).body,{instrument_id:'BTC-USDT-SWAP',direction:'short'});
+  assert.match(get('preflightState').textContent,/讀取受阻/);
+  assert.ok(get('preflightChecks').children.some(child=>child.textContent==='未符合'));
+  assert.equal(get('prepare').disabled,false);
+
+  await click('preflight','preflight',result({...blocked,execution_authority:true}));
+  assert.equal(get('preflightChecks').hidden,true);
+  assert.match(get('preflightState').textContent,/尚未確認/);
+  assert.equal(get('approve').disabled,true);
+  await click('preflight','preflight',result(blocked));
+  assert.equal(get('preflightChecks').hidden,false);
   const pendingPrepare=deferred();
   const preparing=click('prepare','prepare',pendingPrepare.promise);
+  assert.equal(get('preflightChecks').hidden,true);
   assert.equal(get('stop').disabled,true);
   await click('refresh','status',result(state(id,'AWAITING_HUMAN_ARM',challenge)));
   const previousRead=deferred();
@@ -864,3 +908,145 @@ async def test_late_cleanup_failure_does_not_relabel_wait_as_a_confirmed_safe_st
     worker.start(_request())
     await worker.task
     assert worker.job["status"] == "UNCERTAIN" and worker.job["result"] is None
+
+
+def _preflight_observation(request, *, blocked=False):
+    return {
+        "schema": "ctcc.native_live.pre_arm_preflight.v1",
+        "status": "BLOCKED" if blocked else "OBSERVED_STOPPED",
+        "instrument_id": request.instrument_id,
+        "direction": request.direction,
+        "checks": {
+            "database_roles": True,
+            "stopped_control": True,
+            "no_local_holds": True,
+            "account_identity": True,
+            "key_permissions": True,
+            "exchange_flat": not blocked,
+            "fresh_account_source": True,
+            "risk_caps": None if blocked else True,
+            "dedicated_credential": None,
+            "financial_epoch": None,
+        },
+        "observed_at": "2026-12-05T00:00:00+00:00",
+        "execution_authority": False,
+        "order_writes": 0,
+        "micro_live_ready_awaiting_operator_arm": False,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_authenticated_preflight_observes_exact_scope_without_opening_arm(
+    monkeypatch, blocked
+):
+    core = FakeCore()
+    _install(monkeypatch, core)
+    worker = subject.LiveToolWorker()
+    application = subject._build_app(worker)
+    headers = {"X-CTCC-Token": TOKEN}
+    submitted = {"instrument_id": "ETH-USDT-SWAP", "direction": "short"}
+    path = "/api/live-tool/preflight"
+
+    async def observe(_owner, request):
+        assert request.model_dump() == submitted
+        core.events.append("preflight_observed")
+        return _preflight_observation(request, blocked=blocked)
+
+    monkeypatch.setattr(subject, "_observe_preflight", observe)
+    async with (
+        application.router.lifespan_context(application),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application),
+            base_url="http://127.0.0.1",
+        ) as client,
+    ):
+        assert (await client.post(path, json=submitted)).status_code == 401
+        invalid = await client.post(
+            path, json={**submitted, "arm_phrase": "private-input"}, headers=headers
+        )
+        assert invalid.status_code == 422 and "private-input" not in invalid.text
+        response = await client.post(path, json=submitted, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == _preflight_observation(
+            subject.PreflightRequest(**submitted), blocked=blocked
+        )
+        status = await client.get("/api/live-tool/status", headers=headers)
+        assert status.json()["micro_live_acceptance"] == "NOT_PERFORMED"
+    assert worker.job is worker.session is worker.task is None
+    assert core.events == [
+        "runtime_open",
+        "startup_inhibit",
+        "runtime_closed",
+        "runtime_open",
+        "preflight_observed",
+        "runtime_closed",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"instrument_id": "ETH-USDT-SWAP"},
+        {"status": "BLOCKED"},
+        {"observed_at": "2026-12-05T00:00:00"},
+        {"order_writes": False},
+        {"micro_live_ready_awaiting_operator_arm": True},
+        {"private_provider": "do-not-disclose"},
+    ],
+)
+async def test_preflight_refuses_unbound_or_authorizing_projection(monkeypatch, change):
+    core = FakeCore()
+    _install(monkeypatch, core)
+    worker = subject.LiveToolWorker()
+    await worker.initialize()
+
+    async def observe(_owner, request):
+        return _preflight_observation(request) | change
+
+    monkeypatch.setattr(subject, "_observe_preflight", observe)
+    with pytest.raises(HTTPException, match="live_tool_preflight_unavailable"):
+        await worker.preflight(
+            subject.PreflightRequest(instrument_id="BTC-USDT-SWAP", direction="long")
+        )
+    assert "synthetic_submit_once" not in core.events
+    assert worker.job is worker.session is None
+
+
+@pytest.mark.asyncio
+async def test_preflight_owns_one_check_and_cancellation_releases_worker(monkeypatch):
+    core = FakeCore()
+    _install(monkeypatch, core)
+    worker = subject.LiveToolWorker()
+    request = subject.PreflightRequest(instrument_id="BTC-USDT-SWAP", direction="long")
+    with pytest.raises(HTTPException, match="live_tool_setup_unavailable"):
+        await worker.preflight(request)
+    await worker.initialize()
+    entered = asyncio.Event()
+    wait = asyncio.Event()
+
+    async def observe(_owner, body):
+        entered.set()
+        await wait.wait()
+        return _preflight_observation(body)
+
+    monkeypatch.setattr(subject, "_observe_preflight", observe)
+    active = asyncio.create_task(worker.preflight(request))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        with pytest.raises(HTTPException, match="live_tool_operation_unavailable"):
+            worker.start(_request())
+        with pytest.raises(HTTPException, match="live_tool_operation_unavailable"):
+            await worker.preflight(request)
+        with pytest.raises(HTTPException, match="live_tool_operation_unavailable"):
+            await worker.initialize()
+        assert worker.job is worker.task is None
+    finally:
+        active.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await active
+    assert core.events[-1] == "runtime_closed"
+    wait.set()
+    assert (await worker.preflight(request))["status"] == "OBSERVED_STOPPED"

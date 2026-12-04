@@ -19,6 +19,21 @@ it is not account-flat proof, qualification, Micro Live readiness or acceptance.
 Unknown cleanup/readback remains blocked and is not translated into false/empty
 account state.
 
+The **啟用前唯讀檢查** button uses the selected contract and direction after
+startup inhibit is confirmed. The authenticated `POST /api/live-tool/preflight`
+accepts only `instrument_id` and `direction`. One worker owns the check until
+the request completes or is cancelled. The response reports the observed
+database role, durable Stop, local holds, account identity, key permissions
+and IP binding, exchange flatness, freshness and applicable caps. Source reads
+use the pinned current-account lease and the existing private account custody.
+A missing or uncertain observation stays unknown. Independent dedicated-key
+provenance and the financial epoch remain separately gated.
+
+The observation is dated and stays in the browser for the selected contract
+and direction. It grants zero authority and leaves Arm and the durable control
+unchanged. The genuine Prepare path still acquires its own fresh evidence and
+requires the human challenge, execution recheck and durable intent.
+
 Prepare starts one background worker. That worker opens and retains both the
 private runtime and original source/session, publishes a redacted challenge,
 then awaits the current human response in the SAME task. HTTP approval only
