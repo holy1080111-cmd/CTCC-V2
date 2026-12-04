@@ -20,8 +20,9 @@ from tests.unit.test_account_current_source_v4 import setup
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("database_head", ["0056", "0058"])
 async def test_observation_binds_the_actual_frozen_packet_and_disarmed_control(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, database_head
 ):
     with setup(monkeypatch, tmp_path) as original:
         owned = await current.acquire_initial_demo_account_source_v4(**original.args)
@@ -30,30 +31,74 @@ async def test_observation_binds_the_actual_frozen_packet_and_disarmed_control(
         plan_sha = capture.plan_sha256(plan)
         assert operands.packet.packet_sha256 != operands.reference.packet_sha256
 
-        at = operands.packet.completed_at
-        control_state = stopped_genesis(ControlScope("demo", plan.expected_uid), at)
-        prior = ControlObservation(control_state, "a" * 64, at)
-        after_control = ControlObservation(
-            control_state, "a" * 64, at + timedelta(seconds=1)
+        first_request = min(
+            page.request_started_at for page in operands.packet.observations
         )
+        first_at = first_request - timedelta(seconds=1)
+        last_at = operands.packet.completed_at + timedelta(seconds=1)
+        control_state = stopped_genesis(
+            ControlScope("demo", plan.expected_uid), first_at
+        )
+        prior = ControlObservation(control_state, "a" * 64, first_at)
+        after_control = ControlObservation(control_state, "a" * 64, last_at)
         proof = SimpleNamespace(
             native_definitions_sha256="b" * 64, actor_catalog_sha256="c" * 64
         )
-        before = source.NativeLockedDemoControl0056V1(prior, proof, "d" * 64, "e" * 64)
+        before = source.NativeLockedDemoControl0056V1(
+            prior, proof, "d" * 64, "e" * 64, database_head=database_head
+        )
         after = replace(before, control=after_control)
+        profile = source.profiles.from_head(database_head)
         source._readback_control(before, after)
-        obs = source._source_document(operands, plan, plan_sha, before, after)
+        obs = source._source_document(
+            operands, plan, plan_sha, before, after, profile=profile
+        )
+        assert (
+            obs["schema"]
+            == f"ctcc.demo.db{database_head}.current_page_chain_observation.v1"
+        )
+        assert obs["database_head"] == database_head
         assert obs["current_page_chains_complete"] is True
         assert obs["packet_sha256"] == operands.reference.packet_sha256
         assert obs["admission"] == "DENY"
         assert obs["account_complete"] is obs["execution_authority"] is False
         assert "account_id" not in obs and "uid" not in obs
         assert plan.expected_uid not in str(obs.keys())
+        if database_head == "0058":
+            assert obs["emergency_stop"] is True and obs["order_writes"] == 0
+            assert obs["control_observation_semantics"] == "ENDPOINTS_ONLY"
+            assert obs["account_request_first_started_at"] == first_request.isoformat()
+            assert (
+                obs["account_packet_completed_at"]
+                == operands.packet.completed_at.isoformat()
+            )
+            with pytest.raises(
+                source.NativeCurrentSource0056Error, match="source_order_invalid"
+            ):
+                source._source_document(
+                    operands,
+                    plan,
+                    plan_sha,
+                    replace(before, control=replace(prior, observed_at=first_request)),
+                    after,
+                    profile=profile,
+                )
+            with pytest.raises(
+                source.NativeCurrentSource0056Error, match="stopped_control_required"
+            ):
+                source._source_document(
+                    operands,
+                    plan,
+                    plan_sha,
+                    before,
+                    replace(after, database_head="0056"),
+                    profile=profile,
+                )
         with pytest.raises(source.NativeCurrentSource0056Error, match="packet_changed"):
             bad = replace(
                 operands, reference=replace(operands.reference, packet_sha256="1" * 64)
             )
-            source._source_document(bad, plan, plan_sha, before, after)
+            source._source_document(bad, plan, plan_sha, before, after, profile=profile)
         with pytest.raises(
             source.NativeCurrentSource0056Error, match="control_changed"
         ):
@@ -265,8 +310,9 @@ async def test_qualification_ledger_observation_always_rolls_back(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identity_changed", [False, True])
-async def test_qualification_capture_brackets_one_acquisition_in_original_lease(
-    monkeypatch, tmp_path, identity_changed
+@pytest.mark.parametrize("physical_0058", [False, True])
+async def test_stopped_source_brackets_one_acquisition_in_original_lease(
+    monkeypatch, tmp_path, identity_changed, physical_0058
 ):
     plan = SimpleNamespace(expected_uid="123", settlement_currency="USDT")
     lease = Mock()
@@ -275,9 +321,9 @@ async def test_qualification_capture_brackets_one_acquisition_in_original_lease(
     custody_factory = object()
     factories = SimpleNamespace(writer_factory=factory, custody_factory=custody_factory)
     roles = object()
-    selected = SimpleNamespace(
-        current_plan=plan, factories=factories, source_roles_0056=roles
-    )
+    head = "0058" if physical_0058 else "0056"
+    selected = SimpleNamespace(current_plan=plan, factories=factories)
+    setattr(selected, f"source_roles_{head}", roles)
     original_record = object()
     ledger_before, ledger_after, operands, account = (object() for _ in range(4))
     owned = object.__new__(source.current.OwnedCurrentDemoAccountSourceV4)
@@ -292,6 +338,11 @@ async def test_qualification_capture_brackets_one_acquisition_in_original_lease(
         )
         seen.append("ledger")
         return ledger_before if len(seen) == 1 else ledger_after
+
+    async def check_control(configured_factories, scope, role_witness, *, profile):
+        assert profile is source.profiles.DB0058
+        assert scope == ControlScope("demo", plan.expected_uid)
+        return await checkpoint(configured_factories, role_witness, plan)
 
     async def acquire(**kwargs):
         assert seen == ["ledger"]
@@ -319,10 +370,13 @@ async def test_qualification_capture_brackets_one_acquisition_in_original_lease(
     document = Mock(return_value={"status": "inert"})
     monkeypatch.setattr(source, "OkxDemoPrivateRestClient", lambda **_: client)
     monkeypatch.setattr(
-        source.selectors, "select_configured_demo_source_identity_0056_v1", selector
+        source.selectors, f"select_configured_demo_source_identity_{head}_v1", selector
     )
     monkeypatch.setattr(source.selectors, "_record", read_record)
     monkeypatch.setattr(source, "_observe_qualification_ledger", checkpoint)
+    monkeypatch.setattr(source, "_observe_control", check_control)
+    readback = Mock()
+    monkeypatch.setattr(source, "_readback_control", readback)
     monkeypatch.setattr(source, "RuntimeBundleCustodyRepository", lambda _: custody)
     monkeypatch.setattr(source, "_attempt", lambda *_a, **_kw: tmp_path)
     monkeypatch.setattr(source.capture, "plan_sha256", lambda _: "a" * 64)
@@ -337,25 +391,40 @@ async def test_qualification_capture_brackets_one_acquisition_in_original_lease(
         source.current, "consume_owned_current_demo_account_v4", consume
     )
     monkeypatch.setitem(source.current._CURRENT, owned, object())
-    monkeypatch.setattr(source, "_qualification_source_document", document)
+    monkeypatch.setattr(
+        source,
+        "_source_document" if physical_0058 else "_qualification_source_document",
+        document,
+    )
     monkeypatch.setattr(source, "_dispose", dispose)
+    options = (
+        {"physical_0058": True} if physical_0058 else {"qualification_preflight": True}
+    )
     if identity_changed:
         with pytest.raises(
             source.NativeCurrentSource0056Error, match="selection_changed"
         ):
-            await source._capture(
-                object(), "BTC-USDT-SWAP", qualification_preflight=True
-            )
+            await source._capture(object(), "BTC-USDT-SWAP", **options)
         assert seen == ["ledger", "acquire", "ledger"]
         document.assert_not_called()
     else:
-        assert await source._capture(
-            object(), "BTC-USDT-SWAP", qualification_preflight=True
-        ) == (tmp_path, {"status": "inert"})
+        assert await source._capture(object(), "BTC-USDT-SWAP", **options) == (
+            tmp_path,
+            {"status": "inert"},
+        )
         assert seen == ["ledger", "acquire", "ledger", "consume"]
         document.assert_called_once_with(
-            operands, plan, "a" * 64, ledger_before, ledger_after
+            operands,
+            plan,
+            "a" * 64,
+            ledger_before,
+            ledger_after,
+            **({"profile": source.profiles.DB0058} if physical_0058 else {}),
         )
+    if physical_0058:
+        readback.assert_called_once_with(ledger_before, ledger_after)
+    else:
+        readback.assert_not_called()
     assert owned not in source.current._CURRENT
     selector.assert_awaited_once_with(
         private_client=client, read_session=lease, instrument_ids=("BTC-USDT-SWAP",)
@@ -364,3 +433,56 @@ async def test_qualification_capture_brackets_one_acquisition_in_original_lease(
         read_session=lease, plan=plan, expected_plan_sha256="a" * 64
     )
     dispose.assert_awaited_once_with(selected, factories)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["profile_changed", "wrong_head", None])
+async def test_installed_0058_refuses_to_publish_unbound_current_receipt(
+    monkeypatch, tmp_path, failure
+):
+    from app.config import settings as settings_config
+    from app.config import windows_tool_profile_0058_v1 as profile_config
+    from app.core import native_manual_demo_lifespan_0056_v1 as lifespan
+
+    profile_file = tmp_path / "owner-profile.json"
+    profile_file.write_bytes(b"synthetic profile")
+    pin = sha(profile_file.read_bytes())
+    monkeypatch.setenv(profile_config.ENVIRONMENT_NAME, str(profile_file))
+    monkeypatch.setattr(profile_config, "_private", lambda path: path.read_bytes())
+    settings = SimpleNamespace(
+        okx_demo_credentials_configured=True,
+        ctcc_native_pg_tls_ca_sha256="a" * 64,
+        okx_demo_read_max_retries=0,
+        okx_demo_allowed_symbol_list=["BTC-USDT-SWAP"],
+        okx_demo_native_evidence_root=str(tmp_path),
+    )
+    monkeypatch.setattr(settings_config, "get_settings", lambda: settings)
+    monkeypatch.setattr(lifespan, "require_manual_demo_settings_0056_v1", Mock())
+    monkeypatch.setattr(source, "require_private_evidence_base_v2", lambda path: path)
+    document = {"database_head": "0057" if failure == "wrong_head" else "0058"}
+
+    async def fake_capture(config, instrument, *, physical_0058):
+        assert config is settings and instrument == "BTC-USDT-SWAP" and physical_0058
+        if failure == "profile_changed":
+            profile_file.write_bytes(b"changed synthetic profile")
+        return tmp_path, document
+
+    monkeypatch.setattr(source, "_capture", fake_capture)
+    publish = Mock(return_value=object())
+    monkeypatch.setattr(source, "_publish", publish)
+    if failure is None:
+        assert (
+            await source.observe_installed_current_account_0058_v1(
+                "BTC-USDT-SWAP", profile=profile_file, profile_sha256=pin
+            )
+            is publish.return_value
+        )
+        publish.assert_called_once_with(
+            tmp_path, document, name="db0058-current-source-observation.json"
+        )
+    else:
+        with pytest.raises(source.NativeCurrentSource0056Error, match="changed"):
+            await source.observe_installed_current_account_0058_v1(
+                "BTC-USDT-SWAP", profile=profile_file, profile_sha256=pin
+            )
+        publish.assert_not_called()

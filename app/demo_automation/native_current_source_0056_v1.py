@@ -1,8 +1,9 @@
-"""Acquire one native CURRENT page chain through DB0056 and observe Control endpoints."""
+"""Acquire one native CURRENT page chain and observe stopped Control endpoints."""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -36,6 +37,7 @@ from app.trade_qualification.reservations import LedgerScope
 
 _RECEIPT = "db0056-current-source-observation.json"
 _QUALIFICATION_RECEIPT = "db0056-qualification-preflight.json"
+_CURRENT_RECEIPT_0058 = "db0058-current-source-observation.json"
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -86,6 +88,10 @@ async def _observe_control(factories, scope, roles, *, profile=profiles.DB0056):
             and result.database_head == profiles.head(profile)
             and result.control.state.scope == scope
             and result.control.state.arm_request_id is None
+            and (
+                profile is not profiles.DB0058
+                or result.control.state.emergency_stop is True
+            )
             and result.issuance_authority is result.execution_authority is False
             and result.server_incarnation_sha256 == roles.server_incarnation_sha256
             and result.role_route_sha256 == roles.role_route_sha256
@@ -148,9 +154,11 @@ def _source_packet_document(operands, plan, plan_sha, *, profile=profiles.DB0056
     }
 
 
-def _source_document(operands, plan, plan_sha, before, after):
-    return {
-        **_source_packet_document(operands, plan, plan_sha),
+def _source_document(
+    operands, plan, plan_sha, before, after, *, profile=profiles.DB0056
+):
+    document = {
+        **_source_packet_document(operands, plan, plan_sha, profile=profile),
         "control_observation_semantics": "ENDPOINTS_ONLY",
         "control_revision": after.control.state.revision,
         "control_event_sha256": after.control.event_sha256,
@@ -160,6 +168,32 @@ def _source_document(operands, plan, plan_sha, before, after):
         "role_route_sha256": after.role_route_sha256,
         "native_definitions_sha256": after.writer_catalog.native_definitions_sha256,
     }
+    if profile is profiles.DB0058:
+        _need(
+            before.database_head == after.database_head == "0058"
+            and before.control.state.emergency_stop is True
+            and after.control.state.emergency_stop is True,
+            "native_current_0058_stopped_control_required",
+        )
+        request_started_at = min(
+            page.request_started_at for page in operands.packet.observations
+        )
+        first = before.control.observed_at
+        last = after.control.observed_at
+        _need(
+            all(
+                type(at) is datetime and at.utcoffset() == UTC.utcoffset(at)
+                for at in (first, last)
+            )
+            and first < request_started_at <= operands.packet.completed_at <= last,
+            "native_current_0058_source_order_invalid",
+        )
+        document.update(
+            account_request_first_started_at=request_started_at.isoformat(),
+            account_packet_completed_at=operands.packet.completed_at.isoformat(),
+            emergency_stop=True,
+        )
+    return document
 
 
 async def _observe_qualification_ledger(factories, roles, plan):
@@ -260,10 +294,15 @@ async def _capture(
     *,
     restart_inventory=False,
     qualification_preflight=False,
+    physical_0058=False,
 ):
     _need(
-        type(restart_inventory) is type(qualification_preflight) is bool
-        and not (restart_inventory and qualification_preflight),
+        type(restart_inventory)
+        is type(qualification_preflight)
+        is type(physical_0058)
+        is bool
+        and not (restart_inventory and qualification_preflight)
+        and not (physical_0058 and (restart_inventory or qualification_preflight)),
         "native_current_0056_purpose_refused",
     )
     if restart_inventory:
@@ -274,18 +313,24 @@ async def _capture(
 
     selection = factories = None
     client = OkxDemoPrivateRestClient(settings=settings)
+    select = (
+        selectors.select_configured_demo_source_identity_0058_v1
+        if physical_0058
+        else selectors.select_configured_demo_source_identity_0056_v1
+    )
+    role_accessor = "source_roles_0058" if physical_0058 else "source_roles_0056"
+    profile = profiles.DB0058 if physical_0058 else profiles.DB0056
+    pin_selection = qualification_preflight or physical_0058
     try:
         with client.pinned_read_session() as lease:
-            selection = await selectors.select_configured_demo_source_identity_0056_v1(
+            selection = await select(
                 private_client=client,
                 read_session=lease,
                 instrument_ids=(instrument_id,),
             )
-            original_selection = (
-                selectors._record(selection) if qualification_preflight else None
-            )
+            original_selection = selectors._record(selection) if pin_selection else None
             factories = selection.factories
-            roles = selection.source_roles_0056
+            roles = getattr(selection, role_accessor)
             plan = selection.current_plan
             scope = ControlScope("demo", plan.expected_uid)
             if restart_inventory:
@@ -303,8 +348,14 @@ async def _capture(
                 )
                 root = _attempt(settings, leaf_prefix="db0056-qualification-preflight-")
             else:
-                before = await _observe_control(factories, scope, roles)
-                root = _attempt(settings)
+                before = await _observe_control(
+                    factories, scope, roles, **profiles.arguments(profile)
+                )
+                root = (
+                    _attempt(settings, leaf_prefix="db0058-current-")
+                    if physical_0058
+                    else _attempt(settings)
+                )
             plan_sha = capture.plan_sha256(plan)
             account = ControlledDemoAccountSession.from_pinned_read_session(
                 read_session=lease, plan=plan, expected_plan_sha256=plan_sha
@@ -329,17 +380,19 @@ async def _capture(
                         factories, roles, plan
                     )
                 else:
-                    after = await _observe_control(factories, scope, roles)
+                    after = await _observe_control(
+                        factories, scope, roles, **profiles.arguments(profile)
+                    )
                 if not qualification_preflight:
                     _readback_control(before, after)
                 _need(
                     (
-                        not qualification_preflight
+                        not pin_selection
                         or selectors._record(selection) is original_selection
                     )
                     and selection.current_plan == plan
                     and selection.factories is factories
-                    and selection.source_roles_0056 is roles,
+                    and getattr(selection, role_accessor) is roles,
                     "native_current_0056_selection_changed",
                 )
                 lease.verify_current()
@@ -353,7 +406,9 @@ async def _capture(
                     operands, plan, plan_sha, local_before, local_after
                 )
                 return root, document
-            document = _source_document(operands, plan, plan_sha, before, after)
+            document = _source_document(
+                operands, plan, plan_sha, before, after, **profiles.arguments(profile)
+            )
             if restart_inventory:
                 document = _inventory_document(
                     document, operands, plan, local_before, local_after
@@ -366,6 +421,10 @@ async def _capture(
 def _publish(
     root: Path, document: dict, *, name: str = _RECEIPT
 ) -> NativeCurrentSource0056ObservationV1:
+    _need(
+        document.get("database_head") in ("0056", "0057", "0058"),
+        "native_current_0056_head_required",
+    )
     payload = canonical(document)
     with storage._root_context(root) as directory:
         directory.publish(name, payload)
@@ -373,10 +432,6 @@ def _publish(
             directory.read(name, 32768) == payload,
             "native_current_0056_receipt_changed",
         )
-    _need(
-        document.get("database_head") in ("0056", "0057", "0058"),
-        "native_current_0056_head_required",
-    )
     return NativeCurrentSource0056ObservationV1(
         sha(payload), database_head=document["database_head"]
     )
@@ -427,4 +482,59 @@ async def observe_configured_qualification_preflight_0056_v1(
     except Exception:  # noqa: BLE001 -- keep SQL and provider details private.
         raise NativeCurrentSource0056Error(
             "native_qualification_0056_preflight_unavailable"
+        ) from None
+
+
+async def observe_installed_current_account_0058_v1(
+    instrument_id: str,
+    *,
+    profile: Path,
+    profile_sha256: str,
+) -> NativeCurrentSource0056ObservationV1:
+    """Sample exact DB0058 Control around one original, durably replayed CURRENT chain."""
+    from app.config.settings import get_settings
+    from app.config.windows_tool_profile_0058_v1 import ENVIRONMENT_NAME, _private
+    from app.core.native_manual_demo_lifespan_0056_v1 import (
+        require_manual_demo_settings_0056_v1,
+    )
+
+    def require_profile():
+        _need(
+            os.environ.get(ENVIRONMENT_NAME) == str(profile)
+            and sha(_private(profile)) == profile_sha256,
+            "native_current_0058_profile_changed",
+        )
+
+    try:
+        require_profile()
+        settings = get_settings()
+        require_manual_demo_settings_0056_v1(settings)
+        _need(
+            settings.okx_demo_credentials_configured is True
+            and bool(settings.ctcc_native_pg_tls_ca_sha256)
+            and settings.okx_demo_read_max_retries == 0
+            and type(instrument_id) is str
+            and instrument_id in settings.okx_demo_allowed_symbol_list,
+            "native_current_0058_settings_refused",
+        )
+        require_private_evidence_base_v2(settings.okx_demo_native_evidence_root)
+        async with asyncio.timeout(120):
+            root, document = await _capture(settings, instrument_id, physical_0058=True)
+        _need(
+            document.get("database_head") == "0058"
+            and get_settings() is settings
+            and all(
+                type(value) is str and _DIGEST.fullmatch(value) is not None
+                for key, value in document.items()
+                if key.endswith("_sha256")
+            ),
+            "native_current_0058_source_changed",
+        )
+        require_profile()
+        return _publish(root, document, name=_CURRENT_RECEIPT_0058)
+    except (asyncio.CancelledError, NativeCurrentSource0056Error):
+        raise
+    except Exception:  # noqa: BLE001 -- keep configuration and source errors private.
+        raise NativeCurrentSource0056Error(
+            "native_current_0058_observation_unavailable"
         ) from None

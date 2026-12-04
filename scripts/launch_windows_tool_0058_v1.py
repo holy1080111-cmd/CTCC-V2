@@ -322,14 +322,8 @@ def _require_installed_runtime(document):
     return root
 
 
-def _check_installed_demo_connection(profile):
-    from app.config.settings import Settings
-    from app.config.windows_tool_profile_0058_v1 import (
-        _private,
-        build_profile_settings,
-        read_profile,
-    )
-    from scripts.check_okx_demo_connection import check_demo_connection
+def _installed_demo_profile(profile):
+    from app.config.windows_tool_profile_0058_v1 import _private, read_profile
 
     selected = _private(profile)
     document = read_profile(profile)
@@ -339,6 +333,15 @@ def _check_installed_demo_connection(profile):
         == package.canonical(package.json.loads(selected))
     )
     root = _require_installed_runtime(document)
+    return selected, document, root
+
+
+def _check_installed_demo_connection(profile):
+    from app.config.settings import Settings
+    from app.config.windows_tool_profile_0058_v1 import _private, build_profile_settings
+    from scripts.check_okx_demo_connection import check_demo_connection
+
+    selected, document, root = _installed_demo_profile(profile)
     # Use an explicit settings instance from the selected bytes, with no API or DB startup.
     settings = build_profile_settings(Settings, document).model_copy(
         update={
@@ -356,6 +359,41 @@ def _check_installed_demo_connection(profile):
     return 0 if result["status"] == "SIGNED_CONFIG_OBSERVED" else 1
 
 
+def _observe_installed_demo_current_account(profile, instrument):
+    from app.config.settings import Settings, get_settings
+    from app.config.windows_tool_profile_0058_v1 import _private, build_profile_settings
+
+    selected, document, root = _installed_demo_profile(profile)
+    with runtime_lock(root):
+        package.need(_private(profile) == selected)
+        package.need(configure_process(profile, expected_mode="demo") == document)
+        package.need(get_settings() == build_profile_settings(Settings, document))
+        from app.demo_automation.native_current_source_0056_v1 import (
+            observe_installed_current_account_0058_v1,
+        )
+
+        receipt = asyncio.run(
+            observe_installed_current_account_0058_v1(
+                instrument, profile=profile, profile_sha256=package.sha(selected)
+            )
+        )
+        package.need(_private(profile) == selected and receipt.database_head == "0058")
+    print(
+        package.canonical(
+            {
+                "status": "CURRENT_ACCOUNT_SOURCE_OBSERVED",
+                "database_head": receipt.database_head,
+                "receipt_sha256": receipt.receipt_sha256,
+                "account_complete": receipt.account_complete,
+                "execution_authority": receipt.execution_authority,
+                "admission": receipt.admission,
+            }
+        ).decode("ascii"),
+        flush=True,
+    )
+    return 0
+
+
 def main(arguments=None):
     parser = package.PrivateParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--profile", type=Path, required=True)
@@ -365,6 +403,7 @@ def main(arguments=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--check-demo-connection", action="store_true")
+    mode.add_argument("--observe-demo-current-account", metavar="INSTRUMENT")
     mode.add_argument("--serve", action="store_true")
     mode.add_argument("--configuration-intent-id")
     parser.add_argument("--resolve-configuration", action="store_true")
@@ -380,6 +419,11 @@ def main(arguments=None):
         if args.check_demo_connection:
             package.need(args.expected_mode in (None, "demo"))
             return _check_installed_demo_connection(profile)
+        if args.observe_demo_current_account is not None:
+            package.need(args.expected_mode in (None, "demo"))
+            return _observe_installed_demo_current_account(
+                profile, args.observe_demo_current_account
+            )
         # FileIO.readline does not read beyond the startup frame into the
         # control channel. Everything after that frame must be EOF.
         desktop_pipe = sys.stdin.buffer.raw if args.desktop_readiness_stdin else None

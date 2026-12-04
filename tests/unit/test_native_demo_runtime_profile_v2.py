@@ -87,6 +87,152 @@ async def test_runtime_role_verification_failure_precedes_signed_get(
     factories.custody_engine.dispose.assert_awaited_once()
 
 
+@pytest.fixture
+def physical0058_source_selector(monkeypatch):
+    calls = []
+    settings = object()
+    lease = SimpleNamespace(binding_id="f" * 32)
+    backend = SimpleNamespace(
+        heads=["0058"], roles=restricted_roles_fixture(profiles.DB0058)
+    )
+
+    class Session:
+        def begin(self):
+            return nullcontext()
+
+        async def execute(self, statement):
+            calls.append(str(statement))
+            return SimpleNamespace(
+                scalars=lambda: SimpleNamespace(all=lambda: backend.heads)
+            )
+
+    factories = selectors.ConfiguredNativeDemoFactoriesV2(
+        writer_factory=lambda: nullcontext(Session()),
+        custody_factory=object(),
+        frame_reader_factory=object(),
+        custody_engine=SimpleNamespace(dispose=AsyncMock()),
+        frame_reader_engine=SimpleNamespace(dispose=AsyncMock()),
+    )
+
+    async def witness(selected, *, profile):
+        assert selected is factories and profile is profiles.DB0058
+        calls.append("role witness")
+        return backend.roles
+
+    async def signed_get():
+        calls.append("signed GET")
+        return selectors.DemoConfigSelectorObservationV2(
+            ({"uid": "123", "mainUid": "456"},),
+            b'{"code":"0","data":[{"uid":"123","mainUid":"456"}]}',
+            "A" * 43 + "=",
+        )
+
+    client = SimpleNamespace(
+        account_config_selector_v2=AsyncMock(side_effect=signed_get)
+    )
+    monkeypatch.setattr(selectors, "_configured_inputs", lambda *_: settings)
+    monkeypatch.setattr(selectors, "_server_settings_pin", lambda _: "fixed")
+    monkeypatch.setattr(selectors, "_route_artifact", lambda: b"route")
+    monkeypatch.setattr(
+        selectors, "select_configured_native_demo_factories_v2", lambda: factories
+    )
+    monkeypatch.setattr(selectors.runtime, "_configured_factory", lambda _: True)
+    monkeypatch.setattr(selectors.history, "_factory_pin", lambda _: "fixed")
+    monkeypatch.setattr(selectors, "_source_roles_before_get_0056", witness)
+    monkeypatch.setattr(selectors, "prepare_demo_config_reader_v2", Mock())
+
+    async def select():
+        return await selectors.select_configured_demo_source_identity_0058_v1(
+            private_client=client,
+            read_session=lease,
+            instrument_ids=("BTC-USDT-SWAP",),
+        )
+
+    return SimpleNamespace(
+        calls=calls, backend=backend, client=client, factories=factories, select=select
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "heads", [["0055"], ["0056"], ["0057"], ["0059"], ["0062"], [], ["0058", "0058"]]
+)
+async def test_physical0058_wrong_writer_head_refuses_before_roles_and_get(
+    physical0058_source_selector, heads
+):
+    fixture = physical0058_source_selector
+    fixture.backend.heads = heads
+    with pytest.raises(
+        selectors.NativeDemoCallerReadinessErrorV2, match="database_profile_refused"
+    ):
+        await fixture.select()
+    assert fixture.calls == [
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        "SELECT version_num FROM public.alembic_version",
+    ]
+    fixture.client.account_config_selector_v2.assert_not_awaited()
+    fixture.factories.frame_reader_engine.dispose.assert_awaited_once()
+    fixture.factories.custody_engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_physical0058_wrong_role_witness_refuses_before_get(
+    physical0058_source_selector,
+):
+    fixture = physical0058_source_selector
+    fixture.backend.roles = restricted_roles_fixture(profiles.DB0057)
+    with pytest.raises(
+        selectors.NativeDemoCallerReadinessErrorV2, match="0058_role_preflight_refused"
+    ):
+        await fixture.select()
+    assert fixture.calls[-1] == "role witness"
+    fixture.client.account_config_selector_v2.assert_not_awaited()
+    fixture.factories.frame_reader_engine.dispose.assert_awaited_once()
+    fixture.factories.custody_engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_physical0058_current_selector_has_no_other_purpose(
+    physical0058_source_selector,
+):
+    fixture = physical0058_source_selector
+    selection = await fixture.select()
+    try:
+        assert fixture.calls == [
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            "SELECT version_num FROM public.alembic_version",
+            "role witness",
+            "signed GET",
+        ]
+        fixture.client.account_config_selector_v2.assert_awaited_once_with()
+        assert selection.current_plan.expected_uid == "123"
+        assert selection.current_plan.expected_main_uid == "456"
+        assert selection.source_roles_0058 is fixture.backend.roles
+        assert selection.source_roles_0058.execution_authority is False
+        assert selection.route_evidence.registered_site_proven is False
+        with pytest.raises(
+            selectors.NativeDemoCallerReadinessErrorV2, match="0056_source_required"
+        ):
+            _ = selection.source_roles_0056
+        for history_only in (False, True):
+            with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+                selectors._runtime_selection_database_head_v2(
+                    selection, history_only=history_only
+                )
+        with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+            selectors._controlled_identity_0056(selection)
+        with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+            selectors._replay_configured_demo_recovery_identity_v2(
+                selection, key=controlled._SOURCE_KEY_V6
+            )
+        with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+            selectors._replay_configured_demo_identity_selection_v2(
+                selection, key=owner._SOURCE_KEY
+            )
+    finally:
+        selection.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rows", [[], ["0055", "0056"], ["0060"], [None]])
 async def test_runtime_head_requires_exactly_one_supported_sql_row(monkeypatch, rows):

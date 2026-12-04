@@ -48,6 +48,7 @@ _SELECTIONS = WeakKeyDictionary()
 _SELECTING = {}
 _MAX_SELECTIONS = 16
 _SOURCE_ONLY_0056 = object()
+_SOURCE_ONLY_0058 = object()
 _CONTROLLED_0056 = object()
 _RUNTIME_CONTROLLED = object()
 _RUNTIME_HISTORY = object()
@@ -128,6 +129,18 @@ class ConfiguredDemoIdentitySelectionV2:
             "native_demo_selector_0056_source_required",
         )
         return entry["source_roles_0056"]
+
+    @property
+    def source_roles_0058(self):
+        entry = _record(self)
+        roles = entry["source_roles_0056"]
+        _need(
+            entry["purpose_0056"] is _SOURCE_ONLY_0058
+            and entry["database_profile"] is profiles.DB0058
+            and _profile_for_original_roles_0056(roles) is profiles.DB0058,
+            "native_demo_selector_0058_source_required",
+        )
+        return roles
 
     def close(self):
         _need(type(self) is ConfiguredDemoIdentitySelectionV2)
@@ -247,6 +260,10 @@ def _record(selection):
     )
     profile = state.get("database_profile")
     _need(
+        state["purpose_0056"] is not _SOURCE_ONLY_0058 or profile is profiles.DB0058,
+        "native_demo_selector_0058_database_profile_refused",
+    )
+    _need(
         (profile is profiles.DB0061)
         == (state["purpose_0056"] is _CONFIGURATION_RECOVERY_0061),
         "native_demo_configuration_recovery_profile_refused",
@@ -356,6 +373,7 @@ async def select_configured_demo_identity_v2(
                     _source_use is purpose
                     for purpose in (
                         _SOURCE_ONLY_0056,
+                        _SOURCE_ONLY_0058,
                         _CONTROLLED_0056,
                         _RUNTIME_CONTROLLED,
                         _RUNTIME_HISTORY,
@@ -374,6 +392,10 @@ async def select_configured_demo_identity_v2(
         artifact = _route_artifact()
         factories = select_configured_native_demo_factories_v2()
         database_profile = profiles.DB0056
+        if _source_use is _SOURCE_ONLY_0058:
+            head = await _observe_runtime_database_head_v2(factories)
+            _need(head == "0058", "native_demo_selector_0058_database_profile_refused")
+            database_profile = profiles.DB0058
         if _source_use is _CONFIGURATION_RECOVERY_0061:
             _require_recovery_only_policy_0059(settings)
             head = await _observe_runtime_database_head_v2(
@@ -431,6 +453,12 @@ async def select_configured_demo_identity_v2(
             source_roles_0056 = await _source_roles_before_get_0056(
                 factories, **profiles.arguments(database_profile)
             )
+            if _source_use is _SOURCE_ONLY_0058:
+                _need(
+                    _profile_for_original_roles_0056(source_roles_0056)
+                    is profiles.DB0058,
+                    "native_demo_selector_0058_role_preflight_refused",
+                )
             _need(
                 _configured_inputs(private_client, read_session, instrument_ids)
                 is settings
@@ -536,6 +564,8 @@ async def select_configured_demo_identity_v2(
                         if _source_use is _CONFIGURATION_RECOVERY_0061
                         else f"configured_demo_restart_observation_selector_{profiles.head(database_profile)}"
                         if _source_use is _RUNTIME_RESTART_OBSERVE_0062
+                        else "configured_demo_current_source_selector_0058"
+                        if _source_use is _SOURCE_ONLY_0058
                         else "configured_demo_route_selector_v2"
                     ),
                     "route_artifact_sha256": _ROUTE_ARTIFACT_SHA,
@@ -838,6 +868,18 @@ async def select_configured_demo_source_identity_0056_v1(
         read_session=read_session,
         instrument_ids=instrument_ids,
         _source_use=_SOURCE_ONLY_0056,
+    )
+
+
+async def select_configured_demo_source_identity_0058_v1(
+    *, private_client, read_session, instrument_ids
+):
+    """Select a read-only CURRENT source on physical DB0058."""
+    return await select_configured_demo_identity_v2(
+        private_client=private_client,
+        read_session=read_session,
+        instrument_ids=instrument_ids,
+        _source_use=_SOURCE_ONLY_0058,
     )
 
 

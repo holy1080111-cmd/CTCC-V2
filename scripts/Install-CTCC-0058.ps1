@@ -1,11 +1,12 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
+    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'ObserveDemoCurrentAccount', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
     [string] $Mode = 'Plan',
     [Parameter(Mandatory = $true)] [string] $PackageRoot,
     [string] $PackageIdentitySha256,
     [string] $Wheelhouse,
     [string] $ProfileFile,
+    [string] $Instrument,
     [string] $ConfigurationIntentId,
     [switch] $ResolveConfiguration,
     [ValidateSet('analysis', 'demo', 'demo-recovery', 'live', 'paper', 'report-0063', 'report-0064')] [string] $Tool = 'analysis',
@@ -55,8 +56,13 @@ try {
     } elseif ($PSBoundParameters.ContainsKey('ConfigurationIntentId') -or $ResolveConfiguration) {
         throw 'CTCC_STOP:CONFIGURATION_RECOVERY_MODE_REQUIRED'
     }
-    if ($Mode -eq 'CheckDemoConnection' -and ($Tool -ne 'demo' -or [string]::IsNullOrWhiteSpace($ProfileFile))) {
-        throw 'CTCC_STOP:DEMO_DIAGNOSTIC_PROFILE_REQUIRED'
+    if ($Mode -in @('CheckDemoConnection', 'ObserveDemoCurrentAccount') -and ($Tool -ne 'demo' -or [string]::IsNullOrWhiteSpace($ProfileFile))) {
+        throw 'CTCC_STOP:DEMO_OBSERVATION_PROFILE_REQUIRED'
+    }
+    if ($Mode -eq 'ObserveDemoCurrentAccount') {
+        if ([string]::IsNullOrWhiteSpace($Instrument)) { throw 'CTCC_STOP:DEMO_OBSERVATION_INSTRUMENT_REQUIRED' }
+    } elseif ($PSBoundParameters.ContainsKey('Instrument')) {
+        throw 'CTCC_STOP:DEMO_OBSERVATION_MODE_REQUIRED'
     }
     $IsStaging = $Mode -in @('Plan', 'Stage', 'Upgrade')
     if (-not $IsStaging -and $PackageIdentitySha256 -notmatch '^[a-f0-9]{64}$') {
@@ -107,6 +113,7 @@ try {
     $Operation = switch ($Mode) {
         'Check' { '--check' }
         'CheckDemoConnection' { '--check-demo-connection' }
+        'ObserveDemoCurrentAccount' { '--observe-demo-current-account' }
         default { '--serve' }
     }
     $ReportTools = @('report-0063', 'report-0064')
@@ -116,6 +123,9 @@ try {
         default { 'scripts.launch_windows_tool_0058_v1' }
     }
     $LaunchArguments = @('--profile', ([IO.Path]::GetFullPath($ProfileFile)), $Operation)
+    if ($Mode -eq 'ObserveDemoCurrentAccount') {
+        $LaunchArguments += $Instrument
+    }
     if ($Tool -eq 'report-0064') {
         $LaunchArguments += @('--database-head', '0064')
     } elseif ($PSBoundParameters.ContainsKey('Tool') -and $Tool -ne 'paper' -and $Tool -notin $ReportTools) {

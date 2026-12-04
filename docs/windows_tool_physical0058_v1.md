@@ -171,6 +171,31 @@ account ID, IP, credentials or raw exchange response. Account identity,
 complete reconciliation and execution eligibility still require their
 separate checks.
 
+### Capture current Demo account source while stopped
+
+Close the tool and verify the database is provisioned and stopped using the
+[physical0058 setup](windows_tool0058_stopped_setup.md). Use the installed Demo
+profile and a permitted instrument:
+
+```powershell
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode ObserveDemoCurrentAccount -Tool demo -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $DemoProfile -Instrument BTC-USDT-SWAP
+```
+
+This uses the same private configuration, verifies the actual DB0058 schema
+and restricted roles, then selects the signed Demo account with one pinned
+read lease. The native CURRENT page chain runs between two independent
+observations of the same stopped Control event. The raw account evidence uses
+private storage and existing durable database custody. A change in Control or
+the private configuration withholds the final receipt and retains any evidence
+already committed by the collector.
+
+`CURRENT_ACCOUNT_SOURCE_OBSERVED` gives the SHA256 of the archived
+`db0058-current-source-observation.json`. The receipt binds the CURRENT
+chain and records `ENDPOINTS_ONLY` for the Control samples. Full account
+history, exposure reconciliation, flat start and order permission require
+their own checks. No API or scheduler starts. Add `-DryRun` to validate the
+package locally before attempting collection.
+
 ### Persistent Paper on Windows
 
 Use the installed package with a fresh, dedicated PostgreSQL 17.11 database at

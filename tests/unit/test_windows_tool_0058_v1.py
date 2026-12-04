@@ -1423,6 +1423,63 @@ def test_installed_demo_diagnostic_withholds_result_if_profile_changes_during_re
     assert json.loads(capsys.readouterr().out)["status"] == "REFUSED"
 
 
+@pytest.mark.parametrize("expected_mode", ["demo", "live"])
+def test_installed_demo_current_observation_uses_the_selected_profile_under_lock(
+    installed_demo_diagnostic, monkeypatch, tmp_path, capsys, expected_mode
+):
+    from app.config import settings as settings_config
+    from app.demo_automation import native_current_source_0056_v1 as source
+
+    diagnostic = installed_demo_diagnostic
+    configure = Mock(return_value=diagnostic.doc)
+    settings = profile.build_profile_settings(settings_config.Settings, diagnostic.doc)
+    monkeypatch.setattr(launcher, "configure_process", configure)
+    monkeypatch.setattr(settings_config, "get_settings", lambda: settings)
+    receipt = source.NativeCurrentSource0056ObservationV1(
+        "d" * 64, database_head="0058"
+    )
+
+    async def do_read(instrument, *, profile, profile_sha256):
+        assert instrument == "BTC-USDT-SWAP" and profile == diagnostic.path
+        assert profile_sha256 == tool.sha(diagnostic.path.read_bytes())
+        with pytest.raises(OSError), launcher.runtime_lock(tmp_path):
+            pytest.fail("source observation did not hold the runtime lock")
+        return receipt
+
+    read = AsyncMock(side_effect=do_read)
+    monkeypatch.setattr(source, "observe_installed_current_account_0058_v1", read)
+    result = launcher.main(
+        [
+            "--profile",
+            str(diagnostic.path),
+            "--expected-mode",
+            expected_mode,
+            "--observe-demo-current-account",
+            "BTC-USDT-SWAP",
+        ]
+    )
+    output = json.loads(capsys.readouterr().out)
+    diagnostic.client.assert_not_called()
+    if expected_mode == "demo":
+        configure.assert_called_once_with(diagnostic.path, expected_mode="demo")
+        diagnostic.verify_source.assert_called_once_with(tmp_path, "a" * 64)
+        diagnostic.verify_dependencies.assert_called_once_with(tmp_path)
+        read.assert_awaited_once()
+        assert result == 0
+        assert output == {
+            "status": "CURRENT_ACCOUNT_SOURCE_OBSERVED",
+            "database_head": "0058",
+            "receipt_sha256": "d" * 64,
+            "account_complete": False,
+            "execution_authority": False,
+            "admission": "DENY",
+        }
+    else:
+        configure.assert_not_called()
+        read.assert_not_awaited()
+        assert result == 1 and output["status"] == "REFUSED"
+
+
 def test_invalid_cli_refusal_does_not_echo_private_values(capsys):
     assert (
         tool.main(
