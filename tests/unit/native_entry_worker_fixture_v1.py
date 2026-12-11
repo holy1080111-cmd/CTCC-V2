@@ -333,7 +333,7 @@ class WorkerFixture:
         p.setattr(q.source, "_retained_source_identity_v1", lambda *_a, **_k: None)
         p.setattr(
             q.entry_proof.inputs,
-            "account_raw_inventory_v1",
+            "_read_account_raw_inventory_v1",
             lambda owner: sha(b"declared-account-admission-seam"),
         )
         base = engine_inputs(self.market)["policy"]

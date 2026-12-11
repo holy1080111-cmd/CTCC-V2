@@ -123,6 +123,43 @@ async def test_every_current_baseline_history_config_page_and_inventory_is_reope
 
 
 @pytest.mark.asyncio
+async def test_entry_inventory_replays_current_source_once_and_reads_original_files(
+    tmp_path, monkeypatch
+):
+    async with _captured_bank(tmp_path, monkeypatch) as (owner, state, *_):
+        expected = subject.account_raw_inventory_v1(owner)
+        observed = []
+        source_current = True
+
+        def retained(value):
+            assert value is owner
+            observed.append("retained-bank")
+
+        def replay(value, *, key):
+            assert value is owner and key is source._SOURCE_KEY
+            observed.append("current-source")
+            source._retained_source_identity_v1(value)
+            if not source_current:
+                raise ValueError("source stale")
+
+        monkeypatch.setattr(source, "_retained_source_identity_v1", retained)
+        monkeypatch.setattr(source, "_replay_owned_live_source_v1", replay)
+        assert subject.replay_entry_account_inventory_v1(owner) == expected
+        assert observed == ["current-source", "retained-bank"]
+        observed.clear()
+        assert subject.account_raw_inventory_v1(owner) == expected
+        assert observed == ["retained-bank"]
+
+        page = state["root"] / ("b" * 32) / "p-000000" / "body.raw"
+        page.write_bytes(page.read_bytes() + b" ")
+        with pytest.raises(ValueError):
+            subject.replay_entry_account_inventory_v1(owner)
+        source_current = False
+        with pytest.raises(ValueError, match="source stale"):
+            subject.replay_entry_account_inventory_v1(owner)
+
+
+@pytest.mark.asyncio
 async def test_bound_baseline_id_cannot_point_to_another_valid_current_attempt(
     tmp_path, monkeypatch
 ):

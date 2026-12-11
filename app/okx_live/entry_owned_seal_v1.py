@@ -338,11 +338,9 @@ def replay_native_entry_v1(owner, record, state, *, key, completing=False):
         proof_owner, proof = _proof(owner, record, state, active=not completing)
         value = proof["value"]
         _need(record["facts"].intent_readback == proof["intent_readback"])
-        q.source._replay_owned_live_source_v1(
-            state["source_owner"], key=q.source._SOURCE_KEY
-        )
+        _need(inputs.source is q.source)
         _need(
-            inputs.account_raw_inventory_v1(state["source_owner"])
+            inputs.replay_entry_account_inventory_v1(state["source_owner"])
             == proof["account_inventory_sha256"]
         )
         _need(proof.get("reader_active", False) is False)

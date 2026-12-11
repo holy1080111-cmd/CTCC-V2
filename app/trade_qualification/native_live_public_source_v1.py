@@ -438,6 +438,18 @@ def _inventory(directory):
     return tuple(files), digest.hexdigest(), total
 
 
+def _require_same_raw_files(directory, files):
+    """Reopen the full inventory and compare the exact bytes just verified."""
+    names = directory.names()
+    _need(
+        all(type(name) is str for name in names)
+        and sorted(names) == [item.name for item in files]
+    )
+    for item in files:
+        raw = directory.read(item.name, journal.MAX_RAW)
+        _need(type(raw) is bytes and raw == item.raw)
+
+
 def _audit(raw_root, *, root_identity, plan_sha256, journal_sha256, params, not_before):
     readback = production._read_global_public_capture_audit_v2(
         raw_root,
@@ -1271,7 +1283,7 @@ def _replay_owned_live_raw_quote_v1(owner, *, key, qualification_owner, purpose)
                     report_id=params.report_id,
                     at=at,
                 )
-                _need(_inventory(directory)[1] == inventory)
+                _require_same_raw_files(directory, files)
             _need(
                 transport._native_recheck_root_identity(state["raw_root"])
                 == state["raw_identity"]
@@ -1351,9 +1363,9 @@ def _recheck_owned_initial_entry_bytes_v1(owner, qualification_owner, *, key):
                     transport._native_recheck_root_identity(state["raw_root"])
                     == state["raw_identity"]
                 )
-                inventory = _inventory(directory)[1]
+                files, inventory, _size = _inventory(directory)
                 _need(inventory == state["inventory_sha256"])
-                _need(_inventory(directory)[1] == inventory)
+                _require_same_raw_files(directory, files)
             _need(
                 transport._native_recheck_root_identity(state["raw_root"])
                 == state["raw_identity"]

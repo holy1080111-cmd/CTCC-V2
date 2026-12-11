@@ -115,3 +115,23 @@ The reader improvement is real but insufficient for the full normal route.
 These are optimistic measurements: real source guards, account/credential
 admission, SQL round trips and venue latency are still outside this synthetic
 harness. No whole-route or configured-runtime PASS is inferred.
+
+## December 12 Windows repeat
+
+Entry proof replay verifies the current account bank once per guard and then
+independently opens every original account-custody file. Initial and current
+public-journal replays compute the canonical inventory digest on their first
+read. The second read enumerates the exact filenames and compares every
+freshly opened file byte for byte. The initial seal, each independent guard,
+and the five-second freshness checks still run.
+
+The Windows loopback repeat refused both fresh-data cases before opening TCP.
+The observed case reached the original proof clock check and finished 5.211
+seconds after the fresh account observation. The stale-instrument case passed
+its expected cancellation. All three cases recorded zero venue writes and
+zero actual database connections. The fresh-route timing result remains FAIL.
+
+A separate diagnostic observed eight complete exact input DAG traversals
+taking about 1.03 seconds in total. In-memory byte comparison of a retained
+210-file public journal took a median 0.068 milliseconds per second readback
+comparison. That measurement excludes filesystem I/O and the submit path.

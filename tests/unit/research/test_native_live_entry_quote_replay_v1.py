@@ -122,3 +122,37 @@ async def test_initial_bank_is_reopened_as_old_evidence_without_retiming_its_quo
     with pytest.raises(subject.LivePublicSourceError):
         subject._recheck_owned_initial_entry_bytes_v1(owner, qualification, key=key)
     assert owner not in subject._OWNERS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ("initial", "post_g12"))
+async def test_reader_refuses_same_size_byte_change_between_inventory_reads(
+    live_source, monkeypatch, stage
+):
+    _, _, raw, harness, key, request = live_source
+    opaque, _ = request(stage)
+    owner = await subject.capture_owned_live_public_v1(opaque, key=key)
+    qualification = _declared_admission(monkeypatch, owner)
+    before = len(harness.requests), len(harness.connections)
+    read_inventory = subject._inventory
+    reads = []
+
+    def change_after_first_read(directory):
+        observed = read_inventory(directory)
+        reads.append(directory)
+        name = next(name for name in raw.content if name.endswith(".raw"))
+        original = raw.content[name]
+        raw.content[name] = bytes((original[0] ^ 1,)) + original[1:]
+        return observed
+
+    monkeypatch.setattr(subject, "_inventory", change_after_first_read)
+    replay = (
+        subject._recheck_owned_initial_entry_bytes_v1
+        if stage == "initial"
+        else subject._replay_owned_live_entry_quote_v1
+    )
+    with pytest.raises(subject.LivePublicSourceError):
+        replay(owner, qualification, key=key)
+    assert len(reads) == 1
+    assert owner not in subject._OWNERS
+    assert before == (len(harness.requests), len(harness.connections))

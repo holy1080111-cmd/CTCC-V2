@@ -126,6 +126,18 @@ def _attempt_bytes(base, *, module, attempt_id, digest, pages, evidence, budget)
 def account_raw_inventory_v1(owner):
     """Read every genuine current/history/baseline attempt, including prefixes."""
     source._retained_source_identity_v1(owner)
+    return _read_account_raw_inventory_v1(owner)
+
+
+def replay_entry_account_inventory_v1(owner):
+    """Replay the current source and read its complete raw custody synchronously."""
+    # Current source replay already verifies the retained bank, along with the
+    # current lease, clock and financial tail. Raw custody still reopens every file.
+    source._replay_owned_live_source_v1(owner, key=source._SOURCE_KEY)
+    return _read_account_raw_inventory_v1(owner)
+
+
+def _read_account_raw_inventory_v1(owner):
     chain, seen = [], set()
     cursor = owner
     while cursor is not None:
