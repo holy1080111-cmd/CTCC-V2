@@ -613,9 +613,14 @@ def validate_outbox_view(value):
 
 
 @contextmanager
-def _root_context(root):
-    context = storage._windows_root if os.name == "nt" else storage._posix_root
-    with context(root) as directory:
+def _root_context(root, *, read_only=False):
+    root_context = storage._windows_root if os.name == "nt" else storage._posix_root
+    lease = (
+        storage._windows_root(root, read_only=True)
+        if read_only and os.name == "nt"
+        else root_context(root)
+    )
+    with lease as directory:
         yield directory
 
 
@@ -767,9 +772,13 @@ def recover_incomplete_enqueue(
         return _view(loaded, events, clock)
 
 
+def _read_job(directory, report_id, clock) -> OutboxView:
+    return _view(*_load(directory, report_id), clock)
+
+
 def read_job(root: Path, report_id: str, *, clock=actual_utc) -> OutboxView:
     with _transaction(root, report_id) as directory:
-        return _view(*_load(directory, report_id), clock)
+        return _read_job(directory, report_id, clock)
 
 
 def _claim(view):

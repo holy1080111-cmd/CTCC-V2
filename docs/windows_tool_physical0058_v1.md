@@ -204,6 +204,24 @@ history, exposure reconciliation, flat start and order permission require
 their own checks. No API or scheduler starts. Add `-DryRun` to validate the
 package locally before attempting collection.
 
+### Export a public snapshot on Windows
+
+Run this from the installer for the exact installed release. Close any tool
+running from that same release first so the exporter can hold its runtime lock.
+
+```powershell
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode ExportAnalysisSnapshot -Tool analysis -Instrument BTC-USDT-SWAP -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity
+```
+
+Use `ETH-USDT-SWAP` to capture ETH instead. Add `-DryRun` to verify the installed
+release and runtime without creating private directories or making a request.
+The capture makes one anonymous attempt at the fixed Global OKX public REST and
+WebSocket origins. It opens no account or database. The success result gives
+the snapshot, receipt and raw journal locations. Select the snapshot and
+receipt together in Analysis or Paper. Keep the raw journal for verification.
+Failed captures preserve any journal or files already written and withhold
+the success result. [Snapshot and receipt validation](local_analysis_installation.md#export-an-okx-public-snapshot-for-local-analysis)
+
 ### Persistent Paper on Windows
 
 Use the installed package with a fresh, dedicated PostgreSQL 17.11 database at

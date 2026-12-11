@@ -159,10 +159,18 @@ def _arguments(arguments):
         choices=tuple(sorted(public_runtime_journal.GLOBAL_INSTRUMENTS)),
         required=True,
     )
-    parser.add_argument("--journal", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--journal", type=Path)
+    parser.add_argument("--output", type=Path)
     mode = parser.add_subparsers(dest="mode", required=True)
     mode.add_parser("capture", help="Make one anonymous capture; no automatic retry.")
+    installed = mode.add_parser(
+        "installed-capture",
+        allow_abbrev=False,
+        help="Export using an installed Windows release.",
+    )
+    installed.add_argument("--package", type=Path, required=True)
+    installed.add_argument("--identity-sha256", type=_sha256, required=True)
+    installed.add_argument("--dry-run", action="store_true")
     replay = mode.add_parser(
         "replay", help="Export an already captured journal without network."
     )
@@ -173,7 +181,13 @@ def _arguments(arguments):
         action="store_true",
         help="Publish the missing receipt for an exact snapshot already in the output.",
     )
-    return parser.parse_args(arguments)
+    args = parser.parse_args(arguments)
+    if args.mode == "installed-capture":
+        if args.journal is not None or args.output is not None:
+            parser.error("installed capture creates its own private directories")
+    elif args.journal is None or args.output is None:
+        parser.error("--journal and --output are required")
+    return args
 
 
 def _export(args) -> dict:
@@ -211,10 +225,54 @@ def _export(args) -> dict:
         return receipt
 
 
+def _export_installed(args) -> dict:
+    from scripts import windows_tool_0058_v1 as package
+    from scripts.launch_windows_tool_0058_v1 import (
+        _require_installed_runtime,
+        runtime_lock,
+    )
+    from scripts.local_analysis_private_dir import create_private_work
+
+    root = args.package.absolute()
+    package._directory(root)
+    package.need(package.regular(root / "runtime-operation.lock", 1) == b"0")
+    with runtime_lock(root):
+        identity = package.verify(root, args.identity_sha256)
+        _require_installed_runtime({"package_root": str(root)})
+        if args.dry_run:
+            return {
+                "status": "PUBLIC_ANALYSIS_SNAPSHOT_CAPTURE_READY",
+                "source_commit": identity["source_commit"],
+                "instrument_id": args.instrument,
+                "execution_authority": False,
+            }
+        journal = create_private_work()
+        output = create_private_work()
+        _export(
+            argparse.Namespace(
+                mode="capture",
+                instrument=args.instrument,
+                journal=journal,
+                output=output,
+            )
+        )
+        return {
+            "status": "PUBLIC_ANALYSIS_SNAPSHOT_EXPORTED",
+            "journal_directory": str(journal),
+            "snapshot_file": str(output / _SNAPSHOT_FILENAME),
+            "receipt_file": str(output / _RECEIPT_FILENAME),
+            "execution_authority": False,
+        }
+
+
 def main(arguments=None) -> int:
     args = _arguments(arguments)
     try:
-        receipt = _export(args)
+        receipt = (
+            _export_installed(args)
+            if args.mode == "installed-capture"
+            else _export(args)
+        )
     except SnapshotExportRefused as exc:
         print(str(exc), file=sys.stderr)
         return 1

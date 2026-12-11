@@ -1,19 +1,18 @@
 # CTCC V2 2.0.0 — Manual Tools and Durable Recovery
 
 **V2.0 production acceptance is incomplete.** The final-completion branch is
-undergoing new source-bound validation (2026-11-21 update); [current status and boundaries](docs/final_completion_validation.md)
-distinguish engineering checks from real Demo, OOS and Micro Live acceptance.
-Live remains default OFF and requires contemporaneous operator authorization.
+undergoing source-bound validation. Live remains default OFF and requires
+contemporaneous operator authorization.
+[Engineering validation history](docs/final_completion_validation.md)
 
 The current tool work uses a separate [exact-source Windows installer](docs/windows_tool_physical0058_v1.md)
 for the offline analysis viewer, canonical manual Demo interface and dedicated
 default-OFF manual Live interface. The optional Demo HighVol profile uses the
 same qualification and execution boundary. The [five-component PostgreSQL
 validation](docs/current0058_parallel_validation.md) preserves every case and
-requires a complete matching-source union. These changes remain under final
-integration; they are not the installed deployment or release acceptance.
-By the user's revised scope, Gate3 and real trading examples are deferred;
-neither is reported as passed, and no profitability claim is made.
+requires a complete matching-source union. Gate 3 and actual trading examples
+remain deferred. Demo account acceptance and Micro Live acceptance require
+independent venue evidence.
 
 After installing and configuring a reviewed Windows release, double-click
 `source/Open-CTCC.cmd` for Analysis, Demo or Live and choose that release's
@@ -25,14 +24,13 @@ not configure an account or supply trading authorization.
 
 ## Windows analysis and Paper
 
-The `cdc2b85c` analysis package has completed native Windows backend start,
-saved-snapshot import and owned shutdown. Manual Paper has also completed real
-local PostgreSQL 0058 connectivity, a simulated fill, persisted ledger readback
-across a restart and owned shutdown. Use the
+Analysis supports saved BTC and ETH snapshots with optional receipt verification
+and an owned shutdown. Manual Paper persists simulated fills in a dedicated
+PostgreSQL ledger and recovers that ledger on restart. Use the Windows setup to
+provision a fresh Paper database. For an existing ledger, use its reviewed
+recovery procedure. Give every profile its own private settings and stop the
+current tool before launching another from the same installation.
 [Windows Paper setup](docs/windows_tool_physical0058_v1.md#persistent-paper-on-windows)
-with a dedicated fresh Paper database. Give every profile its own private
-settings and stop the current tool before launching another from the same
-installation. Demo and Live require their own account and runtime acceptance.
 
 ## Use CTCC analysis with a saved market snapshot
 
@@ -477,11 +475,12 @@ POST /api/okx-live/automation/stop
 POST /api/okx-live/automation/run-once
 ```
 
-The current V2 completion branch rejects `POST /api/okx-live/arm` with
-`okx_live_qualification_authority_unavailable`. Status reports
-`qualification_authority_available=false`. The Live qualification issuer,
-complete account source, and operator's final Micro Live approval are still
-required; no Live entry order is eligible.
+The legacy route rejects `POST /api/okx-live/arm` with
+`okx_live_qualification_authority_unavailable`. Its status reports
+`qualification_authority_available=false`. The dedicated Live tool uses its own
+source-owned qualification, recheck and durable intent. Its configured runtime
+and Micro Live acceptance remain pending.
+[Dedicated Live tool](docs/native_live_manual_tool_v1.md)
 
 Account IDs and raw OKX payloads are excluded from API response models. The
 database mirror stores one-way account fingerprints so a changed account cannot
@@ -527,26 +526,23 @@ The reconciled history of reported CTCC-V2 defects, operator-command failures,
 closed regressions, and still-unproven claims is maintained in
 [docs/ctccv2_conversation_issue_audit.md](docs/ctccv2_conversation_issue_audit.md).
 
-## Staged real-account activation
+## Dedicated Live preflight and Micro Live
 
-Do not jump directly from installation to automation:
+1. Configure the dedicated Live profile for the exact installed release and
+   direct TLS runtime. Use a dedicated, IP-bound Read + Trade key with Withdraw
+   disabled. Keep the legacy Live flags OFF.
+2. Open the local tool and confirm the durable stopped state. Run the read-only
+   preflight for the selected instrument and direction. Verify the exact account,
+   flat positions, pending orders, protection, local holds and financial limits.
+3. Complete the configured-runtime checks and account reconciliation before any
+   Micro Live attempt. The dedicated tool requires a fresh one-shot challenge and
+   the operator's exact confirmation for the current Arm.
+4. Verify the single order, fill, leverage, margin and active TP/SL from exchange
+   readback. Controlled close requires its own exact consent. Reconcile the final
+   account, verify disarm and check restart recovery before recording acceptance.
 
-1. Use a dedicated, IP-bound Read + Trade key with Withdraw disabled.
-2. Enable Live read mode only and run `verify_okx_live_readonly.ps1`.
-3. Review the account fingerprint pin, equity, positions, orders, and Algo
-   orders in OKX itself.
-4. Enable Live writes while leaving Live automation false.
-5. Run one operator-controlled micro order with
-   `execute_okx_live_micro_order.ps1`; independently verify fill and TP/SL on
-   OKX.
-6. Explicitly close or cancel through the operator endpoint if required and
-   reconcile again.
-7. Only after the manual evidence passes, enable Live automation and first use
-   `run_okx_live_automation_once.ps1`. Scheduled automation remains separately
-   armed and process-local.
-
-See [docs/live_execution_v1.6.9.md](docs/live_execution_v1.6.9.md) for the exact
-configuration and runbook.
+[Dedicated Live workflow](docs/native_live_manual_tool_v1.md) ·
+[Exact-source Windows setup](docs/windows_tool_physical0058_v1.md)
 
 ## Existing Demo and Paper systems
 

@@ -988,6 +988,135 @@ def test_uncertain_delivery_preserves_receipt_if_local_journal_append_fails(
     assert _journal_bytes(root, REPORT) == initial_journal
 
 
+def _queue_files(root):
+    return {
+        path.relative_to(root): (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def _forbid_local_inspection_side_effects(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("local queue inspection attempted a side effect")
+
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(runtime, "get_settings", forbidden)
+    monkeypatch.setattr(runtime.NotionOutboxRuntime, "start", forbidden)
+    monkeypatch.setattr(setup, "load_private_token", forbidden)
+    monkeypatch.setattr(setup, "load_destination", forbidden)
+    monkeypatch.setattr(reporting_control, "reporting_lease", forbidden)
+    for directory in (storage._WindowsDirectory, storage._PosixDirectory):
+        monkeypatch.setattr(directory, "publish", forbidden)
+        monkeypatch.setattr(directory, "mkdir", forbidden)
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_local_queue_inspection_counts_verified_states_and_preserves_bytes(
+    tmp_path, monkeypatch, capsys, empty
+):
+    root = _private_root_path(tmp_path)
+    if not empty:
+        clock = Clock()
+        outbox.enqueue(root, payload(), clock=clock)
+        report_id = "synthetic-uncertain-report"
+        outbox.enqueue(root, payload(report_id=report_id), clock=clock)
+        claim = outbox.claim_job(root, report_id, worker_id="test-worker", clock=clock)
+        token = outbox.begin_dispatch(root, claim, clock=clock)
+        outbox.finish_dispatch(root, token, outcome(token, "uncertain"), clock=clock)
+    before = _queue_files(root)
+    _forbid_local_inspection_side_effects(monkeypatch)
+    setup.main(["--inspect-local", "--outbox-root", str(root)])
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "status": "LOCAL_OUTBOX_STATUS_VERIFIED",
+        "execution_authority": False,
+        "total": 0 if empty else 2,
+        "counts": {
+            "queued": 0 if empty else 1,
+            "claimed": 0,
+            "dispatching": 0,
+            "retry_wait": 0,
+            "delivered": 0,
+            "exhausted": 0,
+            "uncertain": 0 if empty else 1,
+        },
+    }
+    assert captured.err == ""
+    assert _queue_files(root) == before
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["orphan", "malformed", "noncontiguous", "unknown_status", "case_alias", "limit"],
+)
+def test_local_queue_inspection_refuses_unverified_counts(
+    tmp_path, monkeypatch, capsys, invalid
+):
+    root = _private_root_path(tmp_path)
+    outbox.enqueue(root, payload(), clock=Clock())
+    envelope = root / f"{REPORT}.json"
+    first = root / f"{REPORT}.state" / "00000001.json"
+    if invalid == "orphan":
+        envelope.unlink()
+    elif invalid == "malformed":
+        envelope.write_bytes(b"{broken")
+    elif invalid == "noncontiguous":
+        first.rename(first.with_name("00000002.json"))
+    elif invalid == "unknown_status":
+        event = json.loads(first.read_bytes())
+        event["status"] = "unknown"
+        first.write_text(json.dumps(event), encoding="utf-8")
+    elif invalid == "case_alias":
+        (root / "synthetic-alias.JSON").write_bytes(b"{}")
+        (root / "synthetic-alias.STATE").mkdir()
+    elif invalid == "limit":
+        monkeypatch.setattr(runtime, "MAX_LOCAL_STATUS_JOBS", 0)
+    before = _queue_files(root)
+    _forbid_local_inspection_side_effects(monkeypatch)
+    with pytest.raises(SystemExit) as refused:
+        setup.main(["--inspect-local", "--outbox-root", str(root)])
+    assert refused.value.code == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "status": "LOCAL_OUTBOX_STATUS_REFUSED",
+        "execution_authority": False,
+    }
+    assert captured.err == ""
+    assert _queue_files(root) == before
+
+
+def test_local_queue_inspection_refuses_busy_native_queue(
+    tmp_path, monkeypatch, capsys
+):
+    root = _private_root_path(tmp_path)
+    _forbid_local_inspection_side_effects(monkeypatch)
+    with outbox._root_context(root), pytest.raises(SystemExit) as refused:
+        setup.main(["--inspect-local", "--outbox-root", str(root)])
+    assert refused.value.code == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["status"] == "LOCAL_OUTBOX_STATUS_REFUSED"
+    assert captured.err == ""
+    assert list(root.iterdir()) == []
+
+
+def test_local_queue_inspection_rejects_private_binding_arguments(tmp_path, capsys):
+    with pytest.raises(SystemExit) as refused:
+        setup.main(
+            [
+                "--inspect-local",
+                "--outbox-root",
+                str(tmp_path),
+                "--token-file",
+                str(tmp_path / "synthetic-do-not-open.token"),
+            ]
+        )
+    assert refused.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == "NOTION_OUTBOX_ARGUMENTS_REFUSED\n"
+    assert captured.out == ""
+
+
 def test_verify_existing_command_uses_two_gets_preserves_files_and_redacts(
     tmp_path, monkeypatch, capsys
 ):

@@ -9,11 +9,20 @@ analysis without Docker or Paper state.
 
 ## Prepare and check
 
-Use Windows with Python 3.12. Create a separate, detached Git worktree at the
-reviewed deployment commit. Choose a permanent absolute path outside your
-development checkout and use it for this installation.
+Use the absolute local path to `runtime\Scripts\python.exe` from a verified CTCC
+Windows installation, or another reviewed CPython 3.12 executable. Use that
+same executable for the PowerShell commands on this page. Create a separate,
+detached Git worktree at the reviewed deployment commit. Choose a permanent
+absolute path outside your development checkout and use it for this installation.
 
 ```powershell
+$CtccPython = 'C:\path\to\verified-ctcc-installation\runtime\Scripts\python.exe'
+if ($CtccPython -notmatch '^[A-Za-z]:[\\/]' -or -not (Test-Path -LiteralPath $CtccPython -PathType Leaf)) {
+    throw 'Set CtccPython to the exact reviewed Python executable'
+}
+& $CtccPython -I -B -c "import sys; raise SystemExit(sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 12))"
+if ($LASTEXITCODE -ne 0) { throw 'CTCC requires CPython 3.12' }
+
 $Repository = 'C:\path\to\CTCC-V2'
 $DeploymentCommit = '<reviewed full Git commit SHA>'
 $DeploymentSource = 'C:\CTCC-Paper-' + $DeploymentCommit.Substring(0, 8)
@@ -23,15 +32,15 @@ Set-Location -LiteralPath "$DeploymentSource" -ErrorAction Stop
 ```
 
 Keep this worktree clean and at its original path. The installer records the
-resolved checkout path and exact commit. Run all installer commands from
-that same checkout, including after opening a new PowerShell session. For an
-existing installation, use the deployment checkout recorded when it was
-prepared.
+resolved checkout path and exact commit. In each new PowerShell session, set
+`$CtccPython` to the same reviewed executable and `$DeploymentSource` to the
+deployment checkout. For an existing installation, use the deployment checkout
+recorded when it was prepared. Return to that checkout before running commands.
 
 Prepare a new private installation directory from the deployment worktree.
 
 ```powershell
-py -3.12 -B -m scripts.prepare_local_analysis_installation --prepare
+& $CtccPython -B -m scripts.prepare_local_analysis_installation --prepare
 ```
 
 The installer verifies the Git commit, tree, and `MANIFEST.sha256`. It creates
@@ -50,7 +59,8 @@ endpoint. Run both checks before each normal start.
 $Install = '<installation_root>'
 $Project = '<project_name>'
 $DockerEngine = 'npipe:////./pipe/dockerDesktopLinuxEngine'
-py -3.12 -B -m scripts.prepare_local_analysis_installation --check "$Install"
+Set-Location -LiteralPath $DeploymentSource -ErrorAction Stop
+& $CtccPython -B -m scripts.prepare_local_analysis_installation --check "$Install"
 docker --host "$DockerEngine" compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" config --quiet
 ```
 
@@ -64,7 +74,7 @@ Start local Docker Desktop in Linux-container mode on an amd64 engine. Run
 first-time provisioning explicitly for the new prepared directory.
 
 ```powershell
-py -3.12 -B -m scripts.prepare_local_analysis_installation --provision-fresh "$Install"
+& $CtccPython -B -m scripts.prepare_local_analysis_installation --provision-fresh "$Install"
 ```
 
 The command rechecks the installation and exact source, builds the application
@@ -122,7 +132,7 @@ engine and works with the project stopped. Run it from the installer’s exact
 deployment checkout when that checkout includes the inspector.
 
 ```powershell
-py -3.12 -B -m scripts.inspect_paper58_docker_tls_v1 "$Install"
+& $CtccPython -B -m scripts.inspect_paper58_docker_tls_v1 "$Install"
 ```
 
 For the reviewed `37213845` installation, run the inspector from the reviewed
@@ -130,7 +140,13 @@ source that contains it and supply that installation’s original deployment
 checkout.
 
 ```powershell
-py -3.12 -B -m scripts.inspect_paper58_docker_tls_v1 "$Install" --deployment-source "$DeploymentSource"
+$InspectorSource = 'C:\path\to\reviewed-inspector-checkout'
+Push-Location -LiteralPath $InspectorSource -ErrorAction Stop
+try {
+    & $CtccPython -B -m scripts.inspect_paper58_docker_tls_v1 "$Install" --deployment-source "$DeploymentSource"
+} finally {
+    Pop-Location
+}
 ```
 
 The JSON result gives the observed UTC validity interval for each certificate.
@@ -160,7 +176,7 @@ helper creates these directories with the same owner-only permissions as a
 local installation. On Linux, create them with mode `0700`.
 
 ```powershell
-python -B -m scripts.export_public_analysis_snapshot --instrument BTC-USDT-SWAP --journal "<private journal directory>" --output "<private output directory>" capture
+& $CtccPython -B -m scripts.export_public_analysis_snapshot --instrument BTC-USDT-SWAP --journal "<private journal directory>" --output "<private output directory>" capture
 ```
 
 The command also supports `ETH-USDT-SWAP`. It makes one anonymous attempt at the
@@ -217,7 +233,7 @@ and keep the project stopped throughout recovery.
 From the exact checkout that prepared this installation, run the following.
 
 ```powershell
-py -3.12 -B -m scripts.prepare_local_analysis_installation --recover-socket "$Install"
+& $CtccPython -B -m scripts.prepare_local_analysis_installation --recover-socket "$Install"
 ```
 
 This command checks that the project and socket volume are detached, verifies
@@ -243,7 +259,9 @@ checkout. On Windows, use the existing
 owner-protected working directory. On Linux, use a directory owned by the
 operator with mode `0700`.
 
-    python -B -m scripts.paper_portable_ledger export --token-file "<original Paper directory>\api_token" --directory "<private output directory>"
+```powershell
+& $CtccPython -B -m scripts.paper_portable_ledger export --token-file "<original Paper directory>\api_token" --directory "<private output directory>"
+```
 
 Record the returned export SHA-256 with the file. The tool makes two
 authenticated reads of the same persistent local runtime and verifies that
@@ -252,7 +270,9 @@ identifiers in `paper-state.json`. The token and its raw installation
 binding stay out of the export. Existing files are preserved. Use an export
 only after the tool reports verification.
 
-    python -B -m scripts.paper_portable_ledger inspect --directory "<private output directory>" --sha256 "<recorded export SHA-256>"
+```powershell
+& $CtccPython -B -m scripts.paper_portable_ledger inspect --directory "<private output directory>" --sha256 "<recorded export SHA-256>"
+```
 
 Inspection works with Paper stopped. It checks the file against the
 recorded digest, validates order-to-position links, recalculates statistics

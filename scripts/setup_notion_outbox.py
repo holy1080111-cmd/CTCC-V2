@@ -1,4 +1,4 @@
-"""Set up the private Notion binding or check an uncertain delivery.
+"""Set up the Notion binding or inspect delivery state.
 
 The delivery check only reads Notion, with an optional verified local journal append.
 Creates no Notion pages/database/properties and never enables a worker or trades.
@@ -35,7 +35,7 @@ from app.trade_evidence.notion_binding import (
     save_private_token,
     verify_binding,
 )
-from app.trade_evidence.runtime import isolated_client
+from app.trade_evidence.runtime import inspect_local_queue, isolated_client
 
 
 def choose(entries, *, prompt, input_fn=input):
@@ -332,6 +332,9 @@ def main(argv=None):
     parser = _PrivateArgumentParser(description=__doc__, allow_abbrev=False)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify-existing", action="store_true")
+    action.add_argument(
+        "--inspect-local", action="store_true", help="Count verified local queue states"
+    )
     action.add_argument("--inspect-uncertain", metavar="REPORT_ID")
     action.add_argument("--reconcile-delivered", metavar="REPORT_ID")
     parser.add_argument("--token-file", type=Path)
@@ -359,6 +362,42 @@ def main(argv=None):
     )
     verify_arguments = (args.token_file, args.destination_file, args.destination_sha256)
     delivery_pins = (args.envelope_sha256, args.uncertain_event_sha256)
+    if args.inspect_local:
+        if args.outbox_root is None or any(
+            value is not None
+            for value in (
+                *setup_options,
+                *verify_arguments,
+                *delivery_pins,
+                args.receipt_file,
+            )
+        ):
+            parser.error("local status requires only the private outbox root")
+        try:
+            counts = inspect_local_queue(args.outbox_root)
+        except (Exception, KeyboardInterrupt):  # noqa: BLE001 -- Queue data stays private.
+            print(
+                json.dumps(
+                    {
+                        "status": "LOCAL_OUTBOX_STATUS_REFUSED",
+                        "execution_authority": False,
+                    },
+                    sort_keys=True,
+                )
+            )
+            raise SystemExit(1) from None
+        print(
+            json.dumps(
+                {
+                    "status": "LOCAL_OUTBOX_STATUS_VERIFIED",
+                    "execution_authority": False,
+                    "total": sum(counts.values()),
+                    "counts": counts,
+                },
+                sort_keys=True,
+            )
+        )
+        return
     review_id = args.inspect_uncertain or args.reconcile_delivered
     if review_id is not None:
         if (

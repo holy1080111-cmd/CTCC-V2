@@ -170,6 +170,24 @@ files before printing a redacted result. It leaves the files, queue, Notion
 database and worker unchanged. `EXISTING_BINDING_VERIFIED` records read-only
 schema access at that observation time. A failure returns a fixed refusal.
 
+### Inspect the local queue
+
+From the installed source directory, use the packaged Python to verify the
+existing private queue and count its durable states.
+
+```powershell
+python -B -m scripts.setup_notion_outbox --inspect-local `
+  --outbox-root '<absolute private outbox root>'
+```
+
+`LOCAL_OUTBOX_STATUS_VERIFIED` includes the total number of verified jobs and a
+count for every outbox state. A total of zero identifies an empty queue.
+An incomplete pair, broken journal, busy queue, or more than 64 jobs returns
+`LOCAL_OUTBOX_STATUS_REFUSED` and exit code 1. The command publishes no partial
+counts. Inspection leaves queue bytes intact and makes no PostgreSQL or Notion
+request. An uncertain job remains uncertain, including after restart. These
+counts record local journal state and grant no delivery or order authority.
+
 ### Check or reconcile an uncertain delivery
 
 Use the report ID, the envelope SHA256 and the current uncertain event SHA256

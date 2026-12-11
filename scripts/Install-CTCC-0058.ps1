@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'ObserveDemoCurrentAccount', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
+    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'ObserveDemoCurrentAccount', 'ExportAnalysisSnapshot', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
     [string] $Mode = 'Plan',
     [Parameter(Mandatory = $true)] [string] $PackageRoot,
     [string] $PackageIdentitySha256,
@@ -60,7 +60,11 @@ try {
     if ($Mode -in @('CheckDemoConnection', 'ObserveDemoCurrentAccount') -and ($Tool -ne 'demo' -or (-not $PromptDemoConnection -and [string]::IsNullOrWhiteSpace($ProfileFile)))) {
         throw 'CTCC_STOP:DEMO_OBSERVATION_PROFILE_REQUIRED'
     }
-    if ($Mode -eq 'ObserveDemoCurrentAccount') {
+    if ($Mode -eq 'ExportAnalysisSnapshot') {
+        if ($Tool -ne 'analysis' -or $PSBoundParameters.ContainsKey('ProfileFile') -or $Instrument -cnotin @('BTC-USDT-SWAP', 'ETH-USDT-SWAP')) {
+            throw 'CTCC_STOP:ANALYSIS_SNAPSHOT_ARGUMENTS_REFUSED'
+        }
+    } elseif ($Mode -eq 'ObserveDemoCurrentAccount') {
         if ([string]::IsNullOrWhiteSpace($Instrument)) { throw 'CTCC_STOP:DEMO_OBSERVATION_INSTRUMENT_REQUIRED' }
     } elseif ($PSBoundParameters.ContainsKey('Instrument')) {
         throw 'CTCC_STOP:DEMO_OBSERVATION_MODE_REQUIRED'
@@ -83,7 +87,7 @@ try {
         exit 0
     }
     Invoke-CTCCPython $Python $SourceRoot 'scripts.windows_tool_0058_v1' @('verify', '--package', $PackageRoot, '--identity-sha256', $PackageIdentitySha256)
-    if ($Mode -in @('Verify', 'Rollback') -or ($DryRun -and $Mode -notin @('Install', 'Reinstall'))) {
+    if ($Mode -in @('Verify', 'Rollback') -or ($DryRun -and $Mode -notin @('Install', 'Reinstall', 'ExportAnalysisSnapshot'))) {
         # Rollback only verifies a preserved release. Its matching PRIVATE
         # profile must then be launched explicitly. No DB downgrade or switch.
         exit 0
@@ -97,6 +101,12 @@ try {
     }
     $RuntimePython = Join-Path $PackageRoot 'runtime\Scripts\python.exe'
     $RuntimeSource = Join-Path $PackageRoot 'source'
+    if ($Mode -eq 'ExportAnalysisSnapshot') {
+        $SnapshotArguments = @('--instrument', $Instrument, 'installed-capture', '--package', $PackageRoot, '--identity-sha256', $PackageIdentitySha256)
+        if ($DryRun) { $SnapshotArguments += '--dry-run' }
+        Invoke-CTCCPython $RuntimePython $RuntimeSource 'scripts.export_public_analysis_snapshot' $SnapshotArguments
+        exit 0
+    }
     if ($Mode -eq 'Configure' -or $PromptDemoConnection) {
         $ConfigurationArguments = @('--package', $PackageRoot, '--identity-sha256', $PackageIdentitySha256, '--mode', $Tool, '--port', $Port.ToString())
         if ($PromptDemoConnection) { $ConfigurationArguments += '--check-demo-connection' }

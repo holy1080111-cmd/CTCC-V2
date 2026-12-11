@@ -12,6 +12,7 @@ import logging
 import threading
 import uuid
 from pathlib import Path
+from typing import get_args
 
 import httpx
 
@@ -22,6 +23,7 @@ from app.trade_evidence import (
     outbox_worker,
     storage,
 )
+from app.trade_evidence.native_outbox_root_pin_v1 import pin_outbox_root_v1
 from app.trade_evidence.notion_binding import (
     NotionBindingError,
     load_destination,
@@ -29,6 +31,7 @@ from app.trade_evidence.notion_binding import (
 )
 
 logger = logging.getLogger(__name__)
+MAX_LOCAL_STATUS_JOBS = 64
 SAFE_CODES = frozenset(
     {
         "notion_outbox_configuration_missing",
@@ -65,34 +68,52 @@ def isolated_client():
     return httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=3)
 
 
+def _discover_jobs(directory) -> tuple[str, ...]:
+    names = directory.names()
+    if len(names) > outbox.MAX_ROOT_ENTRIES:
+        raise NotionBindingError("notion_outbox_directory_limit")
+    if len({name.casefold() for name in names}) != len(names):
+        raise NotionBindingError("notion_outbox_case_alias")
+    reports, journals = set(), set()
+    suffixes = (".json", ".state")
+    for name in names:
+        if name.casefold().endswith(suffixes) and not name.endswith(suffixes):
+            raise NotionBindingError("notion_outbox_case_alias")
+        if name.endswith(".json"):
+            report_id = name[:-5]
+            outbox._name(report_id)
+            reports.add(report_id)
+        elif name.endswith(".state"):
+            report_id = name[:-6]
+            outbox._name(report_id)
+            journals.add(report_id)
+    if reports != journals:
+        # A late publisher failure can leave the first event without its
+        # envelope. Preserve the journal and refuse until recovery completes it.
+        raise NotionBindingError("notion_outbox_job_pair_incomplete")
+    return tuple(sorted(reports))
+
+
 def discover_jobs(root: Path) -> tuple[str, ...]:
     checked = storage._root_path(root)
     with outbox._root_context(checked) as directory:
-        names = directory.names()
-        if len(names) > outbox.MAX_ROOT_ENTRIES:
-            raise NotionBindingError("notion_outbox_directory_limit")
-        if len({name.casefold() for name in names}) != len(names):
-            raise NotionBindingError("notion_outbox_case_alias")
-        reports, journals = set(), set()
-        for name in names:
-            if name.endswith(".json"):
-                report_id = name[:-5]
-                outbox._name(report_id)
-                reports.add(report_id)
-            elif name.endswith(".state"):
-                report_id = name[:-6]
-                outbox._name(report_id)
-                journals.add(report_id)
-        if reports != journals:
-            # A late publisher failure may have left a durable first event
-            # without its envelope. Keep that evidence and stop this queue;
-            # another complete report is not permission to skip the orphan.
-            # Recheck later so source-owned spool recovery can complete it;
-            # no HTTP is possible while the pair remains incomplete.
-            raise NotionBindingError("notion_outbox_job_pair_incomplete")
-        # Ordering is scheduler fairness only. The existing worker independently
-        # verifies every complete journal, lease and envelope before dispatch.
-        return tuple(sorted(reports))
+        return _discover_jobs(directory)
+
+
+def inspect_local_queue(root: Path) -> dict[outbox.Status, int]:
+    """Count verified durable states under one native queue lease."""
+    counts = dict.fromkeys(get_args(outbox.Status), 0)
+    with (
+        pin_outbox_root_v1(root) as pin,
+        outbox._root_context(pin.root, read_only=True) as directory,
+    ):
+        reports = _discover_jobs(directory)
+        if len(reports) > MAX_LOCAL_STATUS_JOBS:
+            raise NotionBindingError("notion_local_outbox_job_limit")
+        for report_id in reports:
+            view = outbox._read_job(directory, report_id, outbox.actual_utc)
+            counts[view.status] += 1
+    return counts
 
 
 class NotionOutboxRuntime:
