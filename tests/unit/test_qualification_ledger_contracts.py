@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from decimal import ROUND_DOWN, Context, Decimal, Inexact, localcontext
 from fractions import Fraction
+from importlib import import_module
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -453,6 +454,9 @@ def test_event_key_independent_of_report_and_scope_separated(fixture):
 async def test_legacy_reserve_checks_uid_event_tombstone_before_risk(
     fixture, monkeypatch
 ):
+    # The lazy import pins the original journal hook before this test replaces it.
+    import_module("app.trade_qualification.native_ledger_runtime_v2")
+
     class Session:
         async def __aenter__(self):
             return self
