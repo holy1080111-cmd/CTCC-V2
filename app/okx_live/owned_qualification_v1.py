@@ -1372,13 +1372,13 @@ async def run_owned_live_operator_once_v1(session):
             )
             await _control(session, "refresh")
             current_local = await _local(session)
-            current_owner = await public.complete_owned_live_post_g12_public_v2(
+            (
+                current_owner,
+                current_public,
+            ) = await public.complete_owned_live_post_g12_public_v2(
                 stage, key=_PUBLIC_SOURCE_KEY_V1
             )
             state["public_owners"].append(current_owner)
-            current_public = public._replay_owned_live_public_v1(
-                current_owner, key=_PUBLIC_SOURCE_KEY_V1
-            )
         current_inputs, current_keys = _risk_inputs(
             state, fresh_facts, fresh_instrument, current_public, current_local
         )

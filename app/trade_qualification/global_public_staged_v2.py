@@ -332,21 +332,16 @@ async def complete_global_public_v2(
     runtime._sample(source)
     encoded = packet.packet_json
     journal._append(attempt, "packet", {"bundle_sha256": sha(encoded)}, encoded)
-    pin = journal._seal(
+    plan_raw, summary_raw, packet_raw = journal._seal_with_readback(
         attempt, success=True, stamp=transport_state["last"], packet_sha256=sha(encoded)
     )
-    plan_raw, summary_raw, packet_raw = journal._sealed_readback(attempt)
     replayed = runtime._replay_captured_packet(plan_raw, summary_raw, packet_raw)
-    if (
-        packet_raw != encoded
-        or replayed.packet_json != encoded
-        or sha(summary_raw) != pin
-    ):
+    if packet_raw != encoded or replayed.packet_json != encoded:
         raise StagedGlobalPublicError("global_public_stage_readback_changed")
     state["finished"] = True
     # Retire the publisher lease before the outer producer independently reopens
     # this immutable complete journal. This never releases risk/entry authority.
     state["journal_stack"].close()
     return production.GlobalPublicCaptureV1(
-        "initial_global_public_captured", sha(plan_raw), pin, replayed
+        "initial_global_public_captured", sha(plan_raw), sha(summary_raw), replayed
     )

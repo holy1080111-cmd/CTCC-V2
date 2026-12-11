@@ -107,6 +107,12 @@ def live_account_lock_key_v1(uid: str) -> int:
 
 
 def exact_live_intent_document_v1(value):
+    _, reservation_id, raw, digest = checked_live_intent_document_v1(value)
+    return reservation_id, raw, digest
+
+
+def checked_live_intent_document_v1(value):
+    """Validate caller DATA and return the checked model and its exact document."""
     value = checked_live_intent_data_v1(value)
     reservation_id = sha(
         canonical(
@@ -149,4 +155,4 @@ def exact_live_intent_document_v1(value):
     raw = canonical(document)
     if len(raw) > 65536:
         raise ValueError("native_live_intent_data_bound")
-    return reservation_id, raw, sha(raw)
+    return value, reservation_id, raw, sha(raw)

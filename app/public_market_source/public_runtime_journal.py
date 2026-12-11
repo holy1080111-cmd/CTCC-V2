@@ -231,6 +231,14 @@ def _record_clock(attempt, stage, carrier):
 
 
 def _seal(attempt, *, success, stamp, packet_sha256=None):
+    _, summary_raw, _ = _seal_with_readback(
+        attempt, success=success, stamp=stamp, packet_sha256=packet_sha256
+    )
+    return sha(summary_raw)
+
+
+def _seal_with_readback(attempt, *, success, stamp, packet_sha256=None):
+    """Return the exact bounded bytes from the seal's semantic readback."""
     state = _state(attempt)
     if type(success) is not bool or state["sealed"]:
         raise PublicReceiptError("runtime_seal_invalid")
@@ -265,24 +273,33 @@ def _seal(attempt, *, success, stamp, packet_sha256=None):
         state["directory"].publish("summary.json", encoded)
         if state["directory"].read("summary.json", MAX_RAW) != encoded:
             raise PublicReceiptError("runtime_summary_readback_failed")
-        replay_runtime_attempt(
+        _, _, readback = _replay_runtime_attempt_with_bytes(
             state["directory"], expected_plan_sha256=state["plan_sha256"]
         )
+        if readback[1] != encoded:
+            raise PublicReceiptError("runtime_summary_readback_failed")
     except BaseException:
         state["poisoned"] = True
         raise
     state["sealed"] = True
-    return sha(encoded)
+    return readback
 
 
 def replay_runtime_attempt(directory, *, expected_plan_sha256):
+    summary, events, _ = _replay_runtime_attempt_with_bytes(
+        directory, expected_plan_sha256=expected_plan_sha256
+    )
+    return summary, events
+
+
+def _replay_runtime_attempt_with_bytes(directory, *, expected_plan_sha256):
     plan_raw = directory.read("plan.json", MAX_RAW)
     plan = decode(plan_raw)
     if canonical(plan) != plan_raw or sha(plan_raw) != expected_plan_sha256:
         raise PublicReceiptError("runtime_plan_pin_mismatch")
     _validate_plan(plan)
-    raw = directory.read("summary.json", MAX_RAW)
-    summary = decode(raw)
+    summary_raw = directory.read("summary.json", MAX_RAW)
+    summary = decode(summary_raw)
     keys = {
         "schema_version",
         "plan_sha256",
@@ -297,7 +314,7 @@ def replay_runtime_attempt(directory, *, expected_plan_sha256):
         "account_complete",
     }
     if (
-        canonical(summary) != raw
+        canonical(summary) != summary_raw
         or set(summary) != keys
         or summary["schema_version"] != "ctcc.public.runtime_summary.v1"
         or summary["plan_sha256"] != expected_plan_sha256
@@ -319,7 +336,7 @@ def replay_runtime_attempt(directory, *, expected_plan_sha256):
     expected, previous, total, events, clocks, payloads = (
         {"plan.json", "summary.json"},
         expected_plan_sha256,
-        len(plan_raw) + len(raw),
+        len(plan_raw) + len(summary_raw),
         [],
         {},
         [],
@@ -405,7 +422,8 @@ def replay_runtime_attempt(directory, *, expected_plan_sha256):
     elif summary["disposition"] != "rejected" or summary["packet_sha256"] is not None:
         raise PublicReceiptError("runtime_summary_invalid")
     _replay_semantics(plan, summary, events, payloads)
-    return summary, tuple(events)
+    packet_raw = payloads[-1] if summary["disposition"] == "captured" else None
+    return summary, tuple(events), (plan_raw, summary_raw, packet_raw)
 
 
 def _sealed_readback(attempt):

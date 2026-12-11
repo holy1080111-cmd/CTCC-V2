@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 
 from app.database.repositories import native_live_ledger_v1 as ledger
 from app.domain.native_live_intent_v1 import (
-    checked_live_intent_data_v1,
+    checked_live_intent_document_v1,
     exact_live_intent_document_v1,
     live_account_lock_key_v1,
 )
@@ -262,8 +262,7 @@ def _facts(owner, api, *, spent=False):
     module = api[0]
     value = _api_call(api, 2 if spent else 0, owner)
     _need(type(value) is module.LiveQualifiedExecutionFactsV1)
-    intent = checked_live_intent_data_v1(value.intent_data)
-    rid, raw, _ = exact_live_intent_document_v1(intent)
+    intent, rid, raw, _ = checked_live_intent_document_v1(value.intent_data)
     doc = decode(raw, maximum=65536)
     _need(
         value.reservation_id == rid

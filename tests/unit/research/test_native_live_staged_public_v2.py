@@ -90,10 +90,16 @@ async def test_staged_exact_wire_ohlc_then_account_then_mutable_and_full_replay(
         ]
         account = ready(stage, params)
         assert account.completed.monotonic_ns > data.completed.monotonic_ns
-        owner = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
+        owner, value = await subject.complete_owned_live_post_g12_public_v2(
+            stage, key=key
+        )
         with pytest.raises(subject.LivePublicSourceError):
             await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
-    value = subject._replay_owned_live_public_v1(owner, key=key)
+    replay = subject._replay_owned_live_public_v1(owner, key=key)
+    assert replay.raw_files == value.raw_files
+    assert replay.receipt_json == value.receipt_json
+    assert replay.packet.packet_json == value.packet.packet_json
+    assert replay.evaluated_at >= value.evaluated_at
     assert value.packet.environment == journal.GLOBAL_ENVIRONMENT
     assert value.packet.report_id != value.report_id == params.report_id
     assert value.execution_authority is value.account_complete is False
@@ -154,6 +160,40 @@ async def test_staged_exact_wire_ohlc_then_account_then_mutable_and_full_replay(
     subject._replay_owned_live_public_v1(owner, key=key)
     assert before == (len(harness.requests), len(harness.connections))
     assert clock.last is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish_name", ["summary.json", subject._FILE])
+async def test_stage_completion_refuses_raw_mutation_during_publish(
+    staged_source, monkeypatch, publish_name
+):
+    _clock, parent, raw, _harness, key, issue, ready = staged_source
+    request, params = issue()
+    directory = raw if publish_name == "summary.json" else parent
+    publish = directory.publish
+
+    def publish_and_change_raw(name, data):
+        publish(name, data)
+        if name == publish_name:
+            target = next(item for item in raw.content if item.endswith(".raw"))
+            value = raw.content[target]
+            raw.content[target] = bytes([value[0] ^ 1]) + value[1:]
+
+    monkeypatch.setattr(directory, "publish", publish_and_change_raw)
+    expected_error = (
+        journal.PublicReceiptError
+        if publish_name == "summary.json"
+        else subject.LivePublicSourceError
+    )
+    with pytest.raises(expected_error):
+        async with subject.begin_owned_live_post_g12_public_v2(
+            request, key=key
+        ) as stage:
+            ready(stage, params)
+            await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
+    assert (subject._FILE in parent.content) == (publish_name == subject._FILE)
+    assert "summary.json" in raw.content
+    assert not subject._OWNERS
 
 
 @pytest.mark.asyncio
@@ -302,7 +342,7 @@ async def test_full_staged_journal_rejects_rehashed_changed_phase_evidence(
     async with subject.begin_owned_live_post_g12_public_v2(request, key=key) as stage:
         data = subject.replay_owned_live_public_ohlc_stage_v2(stage, key=key)
         ready(stage, params)
-        owner = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
+        owner, _ = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
     value = subject._replay_owned_live_public_v1(owner, key=key)
     if changed == "initial_schema":
         plan = decode(raw.content["plan.json"])
@@ -360,7 +400,7 @@ async def test_staged_native_paced_complete_source_and_replay_fit_unchanged_fres
     async with subject.begin_owned_live_post_g12_public_v2(request, key=key) as stage:
         data = subject.replay_owned_live_public_ohlc_stage_v2(stage, key=key)
         ready(stage, params)
-        owner = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
+        owner, _ = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
     capture_seconds = perf_counter() - begin
     value = subject._replay_owned_live_public_v1(owner, key=key)
     final = paced_stamp()
@@ -402,7 +442,7 @@ async def test_staged_native_directory_releases_publisher_before_independent_rea
         assert partial.raw_files
         assert not (params.root / "raw" / "summary.json").exists()
         ready(stage, params)
-        owner = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
+        owner, _ = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
     value = subject._replay_owned_live_public_v1(owner, key=key)
     assert value.packet.candles == partial.candles
     assert value.execution_authority is False
@@ -460,7 +500,7 @@ async def test_staged_caller_mutation_never_replaces_retained_original_candle_by
         two = subject.replay_owned_live_public_ohlc_stage_v2(stage, key=key)
         assert two.candles.frames[0].confirmed[0].close == original
         ready(stage, params)
-        owner = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
+        owner, _ = await subject.complete_owned_live_post_g12_public_v2(stage, key=key)
     complete = subject._replay_owned_live_public_v1(owner, key=key)
     assert complete.packet.candles == two.candles
 

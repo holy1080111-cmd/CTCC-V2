@@ -36,7 +36,13 @@ Its wire-policy hash describes component limits; it does not claim a schedule.
    between phases refuses the original OHLC; it never refetches a replacement.
 7. Exchange-time post-bracket, native clock, no-clobber journal publication and
    independent readback precede the complete private public-source owner. The
-   raw publisher lease is retired before that independent readback.
+   seal returns the exact plan, summary and packet bytes it just replayed.
+   The raw publisher lease is retired before the separate full journal audit.
+8. The coordinator receives the source owner and its evaluation together.
+   Envelope publication and readback include a fresh enumeration and byte
+   comparison of every audited raw file. The producer samples the clock and
+   checks the quote before it creates the owner. The R7 math then independently
+   verifies the journal, envelope and projected inputs.
 
 The open stage belongs to its original task, process, thread, loop and invocation.
 It cannot be constructed, copied, pickled, loaded from saved files or resumed

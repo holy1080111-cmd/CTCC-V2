@@ -126,6 +126,31 @@ def test_exact_intent_retains_original_prices_and_fixed_fok_payload_without_auth
     assert value.model_dump(mode="python") == before
 
 
+def test_checked_intent_document_validates_caller_once_and_keeps_exact_wire(
+    monkeypatch,
+):
+    value = _value()
+    expected = intent.exact_live_intent_document_v1(value)
+    original_check = intent.checked_live_intent_data_v1
+    observed = []
+
+    def checked(candidate):
+        observed.append(candidate)
+        return original_check(candidate)
+
+    monkeypatch.setattr(intent, "checked_live_intent_data_v1", checked)
+    checked_model, rid, raw, digest = intent.checked_live_intent_document_v1(value)
+    assert len(observed) == 1 and observed[0] is value
+    assert checked_model is not value and checked_model == value
+    assert (rid, raw, digest) == expected
+
+    invalid = value.model_copy(
+        update={"deadline": value.deadline + timedelta(seconds=1)}
+    )
+    with pytest.raises(ValidationError):
+        intent.checked_live_intent_document_v1(invalid)
+
+
 @pytest.mark.parametrize(
     "changes",
     (

@@ -937,7 +937,7 @@ def replay_owned_live_public_ohlc_stage_v2(stage, *, key):
 
 
 async def complete_owned_live_post_g12_public_v2(stage, *, key):
-    """Fresh account replay precedes the single mutable quote/aux/WS attempt."""
+    """Return the owner and its evaluation from the independently read-back capture."""
     from app.trade_qualification import global_public_staged_v2 as staged_runtime
 
     _coordinator(key)
@@ -1032,6 +1032,13 @@ async def complete_owned_live_post_g12_public_v2(stage, *, key):
             "execution_authority": False,
         }
     )
+    state.update(
+        plan_sha256=captured.plan_sha256,
+        journal_sha256=captured.journal_sha256,
+        packet_sha256=packet_sha256,
+        inventory_sha256=inventory_pin,
+        receipt=receipt,
+    )
     with transport._reopen_runtime_journal(params.root) as directory:
         _need(set(directory.names()) == {"raw"})
         _need(
@@ -1043,18 +1050,53 @@ async def complete_owned_live_post_g12_public_v2(stage, *, key):
             directory.read(_FILE, 16384) == receipt
             and set(directory.names()) == {"raw", _FILE}
         )
-    state.update(
-        plan_sha256=captured.plan_sha256,
-        journal_sha256=captured.journal_sha256,
-        packet_sha256=packet_sha256,
-        inventory_sha256=inventory_pin,
-        receipt=receipt,
-    )
+        # Reopen every audited byte after publishing the envelope. The full
+        # semantic audit already ran in this synchronous section, after the
+        # publisher retired. Sample freshness after this final readback.
+        with transport._reopen_runtime_journal(state["raw_root"]) as raw:
+            _require_same_raw_files(raw, files)
+        _need(
+            transport._native_recheck_root_identity(state["raw_root"])
+            == state["raw_identity"]
+            and transport._native_recheck_root_identity(params.root)
+            == state["root_identity"]
+        )
+        evaluation = _complete_evaluation(state, packet, files, inventory_pin, series)
     _current(state)
     owner = object.__new__(OwnedLivePublicSourceV1)
     _OWNERS[owner] = state
     state["completed_owner"] = owner
-    return owner
+    return owner, evaluation
+
+
+def _complete_evaluation(state, packet, files, inventory_pin, series):
+    params = state["params"]
+    at = utc_from_ns(_current(state)["utc_ns"])
+    market, quote, reference = _project(
+        packet, report_id=params.report_id, at=at, replayed_series=series
+    )
+    return LivePublicEvaluationV1(
+        params.invocation,
+        params.report_id,
+        params.instrument_id,
+        params.stage,
+        params.candidate_sha256,
+        params.publication_receipt_sha256,
+        None
+        if params.publication_barrier is None
+        else ClockStamp.model_validate(_barrier(params.publication_barrier)),
+        market,
+        quote,
+        reference,
+        packet,
+        files,
+        state["receipt"],
+        state["plan_sha256"],
+        state["journal_sha256"],
+        inventory_pin,
+        at,
+        state["expires_at"],
+    )
 
 
 def _replay_owned_live_public_v1(owner, *, key):
@@ -1087,36 +1129,7 @@ def _replay_owned_live_public_v1(owner, *, key):
                 packet.bundle_sha256 == state["packet_sha256"]
                 and inventory_pin == state["inventory_sha256"]
             )
-            stamp = _current(state)
-            at = utc_from_ns(stamp["utc_ns"])
-            market, quote, reference = _project(
-                packet,
-                report_id=params.report_id,
-                at=at,
-                replayed_series=series,
-            )
-        return LivePublicEvaluationV1(
-            params.invocation,
-            params.report_id,
-            params.instrument_id,
-            params.stage,
-            params.candidate_sha256,
-            params.publication_receipt_sha256,
-            None
-            if params.publication_barrier is None
-            else ClockStamp.model_validate(_barrier(params.publication_barrier)),
-            market,
-            quote,
-            reference,
-            packet,
-            files,
-            state["receipt"],
-            state["plan_sha256"],
-            state["journal_sha256"],
-            inventory_pin,
-            at,
-            state["expires_at"],
-        )
+            return _complete_evaluation(state, packet, files, inventory_pin, series)
     except asyncio.CancelledError:
         _OWNERS.pop(owner, None)
         raise
