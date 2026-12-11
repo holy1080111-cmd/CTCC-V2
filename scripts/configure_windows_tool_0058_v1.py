@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import getpass
 import re
 import secrets
 import sys
+import warnings
 from pathlib import Path, PosixPath, WindowsPath
 from uuid import uuid4
 
 from app.config.windows_tool_profile_0058_v1 import REPORT_MODES
 from scripts import local_analysis_private_dir as acl
 from scripts import windows_tool_0058_v1 as package
+
+_DEMO_CREDENTIAL_PROMPTS = (
+    ("okx_demo_api_key", "Demo API key"),
+    ("okx_demo_api_secret", "Demo API secret"),
+    ("okx_demo_api_passphrase", "Demo API passphrase"),
+)
 
 
 def create_private_root():
@@ -226,16 +234,59 @@ def _configure_paper(package_root, identity, port):
     return profile
 
 
-def configure(package_root, identity, mode, port):
-    package.verify(package_root, identity)
-    package.need(package_root / "source" == package._SOURCE)
-    package.verify_dependencies(package_root)
+def _require_interactive_setup(mode, port):
     package.need(
         mode in ("analysis", "demo", "demo-recovery", "live", "paper", *REPORT_MODES)
         and type(port) is int
         and 1024 <= port <= 65535
     )
     package.need(sys.stdin.isatty() and sys.stderr.isatty())
+
+
+def _check_prompted_demo_connection(package_root, identity, mode, port):
+    from scripts.check_okx_demo_connection import _STOPPED, check_demo_connection
+
+    try:
+        from app.config.settings import Settings
+        from app.config.windows_tool_profile_0058_v1 import build_profile_settings
+        from scripts.launch_windows_tool_0058_v1 import (
+            _require_installed_runtime,
+            runtime_lock,
+        )
+
+        package.need(mode == "demo")
+        _require_interactive_setup(mode, port)
+        package._directory(package_root)
+        # Installation creates this lock. Hold it while prompting and reading.
+        package.need(
+            package.regular(package_root / "runtime-operation.lock", 1) == b"0"
+        )
+        with runtime_lock(package_root):
+            package.verify(package_root, identity)
+            _require_installed_runtime({"package_root": str(package_root)})
+            with warnings.catch_warnings(
+                action="error", category=getpass.GetPassWarning
+            ):
+                values = {
+                    name: _secret(label) for name, label in _DEMO_CREDENTIAL_PROMPTS
+                }
+            settings = build_profile_settings(
+                Settings, {"mode": "demo-recovery", "port": port, "settings": values}
+            )
+            result = asyncio.run(
+                check_demo_connection(settings=settings, include_key_policy=True)
+            )
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):  # noqa: BLE001 -- never reveal input or provider details.
+        result = {**_STOPPED, "status": "CHECK_UNAVAILABLE"}
+    print(package.canonical(result).decode("ascii"), flush=True)
+    return 0 if result["status"] == "SIGNED_CONFIG_OBSERVED" else 1
+
+
+def configure(package_root, identity, mode, port):
+    package.verify(package_root, identity)
+    package.need(package_root / "source" == package._SOURCE)
+    package.verify_dependencies(package_root)
+    _require_interactive_setup(mode, port)
     if mode == "paper":
         return _configure_paper(package_root, identity, port)
 
@@ -261,9 +312,7 @@ def configure(package_root, identity, mode, port):
             ("database_url", "Demo 限權寫入角色連線"),
             ("okx_demo_native_custody_database_url", "Demo custody 角色連線"),
             ("okx_demo_native_frame_reader_database_url", "Demo frame-reader 角色連線"),
-            ("okx_demo_api_key", "Demo API key"),
-            ("okx_demo_api_secret", "Demo API secret"),
-            ("okx_demo_api_passphrase", "Demo API passphrase"),
+            *_DEMO_CREDENTIAL_PROMPTS,
         ):
             values[name] = _secret(label)
         ca = _path("已核對的 PostgreSQL CA 檔案")
@@ -353,7 +402,12 @@ def main(arguments=None):
         choices=("analysis", "demo", "demo-recovery", "live", "paper", *REPORT_MODES),
     )
     parser.add_argument("--port", required=True, type=int)
+    parser.add_argument("--check-demo-connection", action="store_true")
     args = parser.parse_args(arguments)
+    if args.check_demo_connection:
+        return _check_prompted_demo_connection(
+            args.package.absolute(), args.identity_sha256, args.mode, args.port
+        )
     try:
         configure(args.package.absolute(), args.identity_sha256, args.mode, args.port)
         return 0

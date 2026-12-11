@@ -19,6 +19,7 @@ import uvicorn
 
 from app.config import settings as configuration
 from app.config import windows_tool_profile_0058_v1 as profile
+from scripts import check_okx_demo_connection as demo_connection
 from scripts import configure_windows_tool_0058_v1 as wizard
 from scripts import launch_windows_tool_0058_v1 as launcher
 from scripts import manifest
@@ -551,6 +552,109 @@ def test_live_wizard_validates_the_private_binding_before_creating_files(
         write.assert_not_called()
     output = capsys.readouterr()
     assert all(secret not in output.out for secret in secrets)
+
+
+@pytest.mark.parametrize("status", ["SIGNED_CONFIG_OBSERVED", "IP_NOT_WHITELISTED"])
+def test_prompted_demo_connection_reads_once_with_closed_settings(
+    monkeypatch, tmp_path, capsys, status
+):
+    lock = tmp_path / "runtime-operation.lock"
+    lock.write_bytes(b"0")
+    env_file = tmp_path / ".env"
+    env_file.write_text("OKX_DEMO_AUTO_EXECUTION=true\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OKX_DEMO_ALLOW_ORDER_WRITES", "true")
+    monkeypatch.setenv("OKX_LIVE_ENABLED", "true")
+    monkeypatch.setattr(wizard.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(wizard.sys, "stderr", SimpleNamespace(isatty=lambda: True))
+    verify, runtime = Mock(), Mock()
+    monkeypatch.setattr(tool, "verify", verify)
+    monkeypatch.setattr(launcher, "_require_installed_runtime", runtime)
+    configure = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(wizard, "configure", configure)
+    supplied = ("synthetic-key", "synthetic-secret", "synthetic-passphrase")
+    prompt = Mock(side_effect=supplied)
+    monkeypatch.setattr(wizard, "_secret", prompt)
+    result = {**demo_connection._STOPPED, "status": status}
+    if status == "IP_NOT_WHITELISTED":
+        result["okx_code"] = "50110"
+    probe = AsyncMock(return_value=result)
+    monkeypatch.setattr(demo_connection, "check_demo_connection", probe)
+
+    assert wizard.main(
+        [
+            "--package",
+            str(tmp_path),
+            "--identity-sha256",
+            "a" * 64,
+            "--mode",
+            "demo",
+            "--port",
+            "8128",
+            "--check-demo-connection",
+        ]
+    ) == (0 if status == "SIGNED_CONFIG_OBSERVED" else 1)
+
+    verify.assert_called_once_with(tmp_path, "a" * 64)
+    runtime.assert_called_once_with({"package_root": str(tmp_path)})
+    configure.assert_not_called()
+    assert [call.args[0] for call in prompt.call_args_list] == [
+        "Demo API key",
+        "Demo API secret",
+        "Demo API passphrase",
+    ]
+    probe.assert_awaited_once()
+    kwargs = probe.await_args.kwargs
+    assert kwargs["include_key_policy"] is True
+    settings = kwargs["settings"]
+    assert settings.okx_demo_credentials_configured
+    assert settings.okx_demo_rest_base_url == "https://openapi.okx.com"
+    assert settings.okx_demo_read_max_retries == 0
+    assert settings.okx_demo_enabled is True
+    assert (
+        settings.okx_demo_allow_order_writes
+        is settings.okx_demo_auto_execution
+        is False
+    )
+    assert settings.okx_live_enabled is settings.okx_ws_enabled is False
+    assert settings.notion_outbox_enabled is settings.submission_outbox_enabled is False
+    assert {path.name for path in tmp_path.iterdir()} == {lock.name, env_file.name}
+    assert lock.read_bytes() == b"0"
+    assert capsys.readouterr() == (tool.canonical(result).decode("ascii") + "\n", "")
+
+
+@pytest.mark.parametrize("fault", ["mode", "tty", "lock", "package", "runtime"])
+def test_prompted_demo_connection_refuses_before_secrets_or_network(
+    monkeypatch, tmp_path, capsys, fault
+):
+    if fault != "lock":
+        (tmp_path / "runtime-operation.lock").write_bytes(b"0")
+    monkeypatch.setattr(
+        wizard.sys, "stdin", SimpleNamespace(isatty=lambda: fault != "tty")
+    )
+    monkeypatch.setattr(wizard.sys, "stderr", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(
+        tool, "verify", Mock(side_effect=ValueError if fault == "package" else None)
+    )
+    monkeypatch.setattr(
+        launcher,
+        "_require_installed_runtime",
+        Mock(side_effect=ValueError if fault == "runtime" else None),
+    )
+    prompt, probe = Mock(), AsyncMock()
+    monkeypatch.setattr(wizard, "_secret", prompt)
+    monkeypatch.setattr(demo_connection, "check_demo_connection", probe)
+
+    mode = "live" if fault == "mode" else "demo"
+    assert wizard._check_prompted_demo_connection(tmp_path, "a" * 64, mode, 8128) == 1
+
+    prompt.assert_not_called()
+    probe.assert_not_called()
+    assert (tmp_path / "runtime-operation.lock").exists() is (fault != "lock")
+    assert json.loads(capsys.readouterr().out) == {
+        **demo_connection._STOPPED,
+        "status": "CHECK_UNAVAILABLE",
+    }
 
 
 @pytest.mark.parametrize(

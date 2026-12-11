@@ -56,7 +56,8 @@ try {
     } elseif ($PSBoundParameters.ContainsKey('ConfigurationIntentId') -or $ResolveConfiguration) {
         throw 'CTCC_STOP:CONFIGURATION_RECOVERY_MODE_REQUIRED'
     }
-    if ($Mode -in @('CheckDemoConnection', 'ObserveDemoCurrentAccount') -and ($Tool -ne 'demo' -or [string]::IsNullOrWhiteSpace($ProfileFile))) {
+    $PromptDemoConnection = $Mode -eq 'CheckDemoConnection' -and -not $PSBoundParameters.ContainsKey('ProfileFile')
+    if ($Mode -in @('CheckDemoConnection', 'ObserveDemoCurrentAccount') -and ($Tool -ne 'demo' -or (-not $PromptDemoConnection -and [string]::IsNullOrWhiteSpace($ProfileFile)))) {
         throw 'CTCC_STOP:DEMO_OBSERVATION_PROFILE_REQUIRED'
     }
     if ($Mode -eq 'ObserveDemoCurrentAccount') {
@@ -96,8 +97,10 @@ try {
     }
     $RuntimePython = Join-Path $PackageRoot 'runtime\Scripts\python.exe'
     $RuntimeSource = Join-Path $PackageRoot 'source'
-    if ($Mode -eq 'Configure') {
-        Invoke-CTCCPython $RuntimePython $RuntimeSource 'scripts.configure_windows_tool_0058_v1' @('--package', $PackageRoot, '--identity-sha256', $PackageIdentitySha256, '--mode', $Tool, '--port', $Port.ToString())
+    if ($Mode -eq 'Configure' -or $PromptDemoConnection) {
+        $ConfigurationArguments = @('--package', $PackageRoot, '--identity-sha256', $PackageIdentitySha256, '--mode', $Tool, '--port', $Port.ToString())
+        if ($PromptDemoConnection) { $ConfigurationArguments += '--check-demo-connection' }
+        Invoke-CTCCPython $RuntimePython $RuntimeSource 'scripts.configure_windows_tool_0058_v1' $ConfigurationArguments
         exit 0
     }
     if ([string]::IsNullOrWhiteSpace($ProfileFile)) { throw 'CTCC_STOP:PRIVATE_PROFILE_REQUIRED' }
