@@ -1494,7 +1494,7 @@ _KNOWN_SOURCE_HASHES = {
     "app/trade_qualification/demo_public_origin.py": "14ea0410408d308257f87443045caa557ffbbc8a3d0ac3c1dc74a6c3595d8f20",
     "app/trade_qualification/public_market_collector.py": "6742a28ccbf1937a772a946c0ffc4b3c36524bb91e93b2554c3053abf6e113bf",
     "app/trade_qualification/public_market_collector_v2.py": "3a34151d1a7e418f8efc2c456cd48fc294652f1fe80a2fe8e4caf1d942d7fedd",
-    "app/public_market_source/public_runtime_journal.py": "f92e8253eb6f40f86c56a85088b3f7d4ba5198b60f81767b396d2500a5547a84",
+    "app/public_market_source/public_runtime_journal.py": "2a0660353b569637a6e5e5361ae3a4b59bc2da6a04e4a8c16aad75fce1b4897e",
 }
 
 # These are existing engineering caps, not caller choices or new tolerances.

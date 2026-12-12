@@ -93,7 +93,9 @@ def shared_history_original_tls_contexts(tmp_path_factory, record_testsuite_prop
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=3,
+            # Git for Windows can take several seconds on a cold runner.
+            # Give this setup probe the same bound as certificate generation.
+            timeout=15,
             check=False,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
