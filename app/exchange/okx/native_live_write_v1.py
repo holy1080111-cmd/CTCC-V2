@@ -259,8 +259,12 @@ def _same_facts(value, other):
 
 
 def _facts(owner, api, *, spent=False):
-    module = api[0]
     value = _api_call(api, 2 if spent else 0, owner)
+    _check_facts(value, api[0])
+    return value
+
+
+def _check_facts(value, module):
     _need(type(value) is module.LiveQualifiedExecutionFactsV1)
     intent, rid, raw, _ = checked_live_intent_document_v1(value.intent_data)
     doc = decode(raw, maximum=65536)
@@ -297,7 +301,7 @@ def _facts(owner, api, *, spent=False):
     )
     view = ledger._source(intent, value.source_owner)
     _hard_micro(intent, view)
-    return value
+    return view
 
 
 def _number(row, name):
@@ -866,6 +870,30 @@ async def _held_readback(record):
     _HELD[session] = record
 
 
+def _held_dispatch_record_v1(owner, facts, *, consumed):
+    """Verify the unique held transaction and gate scope without a decision replay."""
+    held = [record for record in _HELD.values() if record["owner"] is owner]
+    if len(held) != 1:
+        return None
+    (record,) = held
+    session, transaction = record["session"], record["transaction"]
+    if not (
+        record["facts"] is facts
+        and _HELD.get(session) is record
+        and record.get("legacy_fence_held") is True
+        and record.get("consumed", False) is consumed
+        and type(session) is AsyncSession
+        and type(transaction) is AsyncSessionTransaction
+        and session.in_transaction()
+        and session.get_transaction() is transaction
+    ):
+        return None
+    gate = _ACTIVE.get()
+    if gate is None:
+        return record if "gate" not in record else None
+    return record if consumed and _record(gate) is record else None
+
+
 class _PhysicalLiveWriteGateV1:
     __slots__ = ("__weakref__",)
 
@@ -1094,10 +1122,22 @@ def _require_entry_response_ready_v2(gate, *, key):
 
 def _new_gate(record):
     _need(len(_GATES) < 16, "native_live_retained_response_capacity")
-    _need(_HELD.get(record["session"]) is record and record.get("consumed") is True)
-    _same_facts(record["facts"], _facts(record["owner"], record["api"], spent=True))
-    module, _calls = _require_api_integrity_v2(record["api"])
-    qualified = module._QUALIFIED.get(record["owner"])
+    owner, facts = record["owner"], record["facts"]
+    _need(_held_dispatch_record_v1(owner, facts, consumed=False) is record)
+    # The one-use transition replays the current qualification under the SQL
+    # fence. Verify its lineage and limits in the same synchronous call.
+    consumed = _api_call(record["api"], 1, owner)
+    _need(consumed is facts)
+    record["consumed"] = True
+    module = record["api"][0]
+    view = _check_facts(consumed, module)
+    _need(
+        len(view["current_pages"]) > 0
+        and _held_dispatch_record_v1(owner, facts, consumed=True) is record
+    )
+    record["origin"] = source._SOURCES[facts.source_owner]["lease"]._pin.origin
+    _need(record["origin"] in ("https://openapi.okx.com", "https://eea.okx.com"))
+    qualified = module._QUALIFIED.get(owner)
     _need(
         type(qualified) is dict
         and qualified["facts"] is record["facts"]
@@ -1468,29 +1508,13 @@ async def submit_owned_live_fok_v1(owner):
                     "transaction": transaction,
                 }
                 await _held_readback(record)
-                consumed = _api_call(api, 1, owner)
-                _same_facts(facts, consumed)
-                record["consumed"] = True
-                view = source._replay_owned_live_source_v1(
-                    facts.source_owner, key=source._SOURCE_KEY
-                )
-                record["origin"] = source._SOURCES[facts.source_owner][
-                    "lease"
-                ]._pin.origin
-                _need(
-                    record["origin"]
-                    in ("https://openapi.okx.com", "https://eea.okx.com")
-                )
                 gate = _new_gate(record)
                 token = _ACTIVE.set(gate)
                 try:
                     material = source._owned_live_credential_material_v1(
                         facts.source_owner, key=_CREDENTIAL_SOURCE_KEY_V1
                     )
-                    _need(
-                        material.origin == record["origin"]
-                        and len(view["current_pages"]) > 0
-                    )
+                    _need(material.origin == record["origin"])
                     request = _request(record, material)
                     owned_transport = transport._create_transport_v1(
                         gate, key=_INTENT_KEY

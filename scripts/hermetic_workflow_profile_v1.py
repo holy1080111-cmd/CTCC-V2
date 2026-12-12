@@ -42,6 +42,7 @@ PG3_NATIVE_SLOT_SOURCE_FILES = (
 )
 _SELECTOR = "scripts/current0058_collection_v1.py"
 _WORKFLOW = ".github/workflows/ctcc-v2-ci.yml"
+_DEMO_SOURCE_GUARD = "app/trade_qualification/postpublication_sources_v1.py"
 _NATIVE_JOB = re.compile(rb"(?m)^  linux-postgres-native:[ \t]*\r?$")
 _LANE_MATRIX = re.compile(
     rb"(?m)^        lane: \$\{\{ fromJSON\(needs\.source-profile\.outputs\.native-pg3-lanes\) \}\}[ \t]*\r?$"
@@ -85,6 +86,41 @@ def _selector_literals(stream, files):
     except (SyntaxError, ValueError, TypeError):
         raise ValueError("hermetic_workflow_native_pg3_incomplete") from None
     return literals
+
+
+def _verify_demo_source_pins(stream, files):
+    if _DEMO_SOURCE_GUARD not in files:
+        return
+    try:
+        source = ast.parse(_read_source_member(stream, _DEMO_SOURCE_GUARD))
+        (declaration,) = (
+            statement
+            for statement in source.body
+            if isinstance(statement, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "_KNOWN_SOURCE_HASHES"
+                for target in statement.targets
+            )
+        )
+        if len(declaration.targets) != 1 or not isinstance(declaration.value, ast.Dict):
+            raise ValueError
+        pins = ast.literal_eval(declaration.value)
+        if (
+            not pins
+            or len(pins) != len(declaration.value.keys)
+            or any(
+                type(path) is not str
+                or type(digest) is not str
+                or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+                for path, digest in pins.items()
+            )
+        ):
+            raise ValueError
+    except (SyntaxError, TypeError, ValueError):
+        raise ValueError("hermetic_workflow_demo_source_pins_invalid") from None
+    for path, digest in pins.items():
+        if files.get(path, {}).get("sha256") != digest:
+            raise ValueError(f"hermetic_workflow_demo_source_pin_mismatch:{path!r}")
 
 
 def _native_pg3_lanes(stream, head, files):
@@ -135,6 +171,7 @@ def profile(raw, *, commit, tree, archive_sha256):
         if stream.pax_headers.get("comment") != commit or archive_tree(stream) != tree:
             raise ValueError("hermetic_workflow_exact_git_required")
         head, files = _archive_head(stream), archive_files(stream)
+        _verify_demo_source_pins(stream, files)
         native_lanes = _native_pg3_lanes(stream, head, files)
     if head == 58:
         from scripts.current0058_hermetic_contract_v1 import migration_digest

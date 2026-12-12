@@ -174,8 +174,8 @@ async def shared_history_original_tls_harness(
     openapi host/port and delegates real TCP only to this loopback listener.
     Native CURRENT additionally admits the signed selector and the unauthenticated
     public time probe. An exchange_time entry with None returns a live local clock
-    sample. request_timing contains listener UTC nanoseconds and parsed signed UTC
-    timestamps (None for public reads), available to the change callback.
+    sample. request_timing contains listener UTC nanoseconds from the same
+    test clock and parsed signed UTC timestamps (None for public reads).
     """
     assert type(native_current) is bool
     server_context, public_ca = contexts
@@ -212,7 +212,7 @@ async def shared_history_original_tls_harness(
         state.accepted.set()
         try:
             raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
-            received_ns = time.time_ns()
+            received_ns = state.public_time_ns()
             assert len(raw) <= 8192
             lines = raw[:-4].split(b"\r\n")
             method, target, version = lines[0].decode("ascii").split()
@@ -265,9 +265,15 @@ async def shared_history_original_tls_harness(
             replacement = change(stream, index, data)
             payload = data if replacement is None else replacement
             if public_time and payload is None:
-                # Ensure millisecond rounding cannot place the value before the request.
-                await asyncio.sleep(0.002)
-                payload = [{"ts": str(state.public_time_ns() // 1_000_000)}]
+                # A timer may wake on the same coarse Windows clock tick. Wait
+                # for the observed clock to reach a new whole millisecond.
+                next_ms = received_ns // 1_000_000 + 1
+                async with asyncio.timeout(2):
+                    while (
+                        observed_ms := state.public_time_ns() // 1_000_000
+                    ) < next_ms:
+                        await asyncio.sleep(0.002)
+                payload = [{"ts": str(observed_ms)}]
             body = payload if type(payload) is bytes else wire(payload)
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"

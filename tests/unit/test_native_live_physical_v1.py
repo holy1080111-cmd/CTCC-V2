@@ -10,6 +10,7 @@ from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.source_primitives import canonical, sha
 from app.exchange.okx import native_live_transport_v1 as transport
@@ -110,6 +111,61 @@ def test_live_wire_refuses_header_body_route_or_method_substitution(mutation):
     changed = httpx.Request(method, url, headers=headers, content=body)
     with pytest.raises(subject.NativeLiveWriteError):
         subject._bind_request(record, changed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    (
+        "missing",
+        "replaced_record",
+        "duplicate",
+        "replaced_transaction",
+        "lost_fence",
+        "already_consumed",
+        "already_bound",
+        "other_active_gate",
+    ),
+)
+async def test_gate_birth_refuses_invalid_hold_before_consuming(monkeypatch, fault):
+    monkeypatch.setattr(subject, "_api_call", lambda *a: pytest.fail("spent owner"))
+    async with (
+        AsyncSession() as session,
+        AsyncSession() as other,
+        session.begin() as transaction,
+        other.begin() as other_transaction,
+    ):
+        record = {
+            "owner": object(),
+            "facts": object(),
+            "session": session,
+            "transaction": transaction,
+            "legacy_fence_held": True,
+        }
+        if fault != "missing":
+            monkeypatch.setitem(subject._HELD, session, record)
+        if fault == "replaced_record":
+            monkeypatch.setitem(subject._HELD, session, dict(record))
+        elif fault == "duplicate":
+            monkeypatch.setitem(
+                subject._HELD,
+                other,
+                dict(record, session=other, transaction=other_transaction),
+            )
+        elif fault == "replaced_transaction":
+            record["transaction"] = other_transaction
+        elif fault == "lost_fence":
+            record["legacy_fence_held"] = False
+        elif fault == "already_consumed":
+            record["consumed"] = True
+        elif fault == "already_bound":
+            record["gate"] = object()
+        token = subject._ACTIVE.set(object() if fault == "other_active_gate" else None)
+        try:
+            with pytest.raises(subject.NativeLiveWriteError):
+                subject._new_gate(record)
+        finally:
+            subject._ACTIVE.reset(token)
 
 
 @pytest.mark.asyncio

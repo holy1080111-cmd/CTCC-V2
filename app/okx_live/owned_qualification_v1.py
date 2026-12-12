@@ -834,22 +834,10 @@ def _consume_owned_live_qualification_v1(owner, *, key):
 def _verify_spent_live_final_dispatch_v1(owner, *, key):
     _need(key is physical._QUALIFICATION_SOURCE_KEY_V1)
     record, _ = _qualified(owner, spent=True)
-    gate = physical._ACTIVE.get()
-    held = [
-        item
-        for item in physical._HELD.values()
-        if item["owner"] is owner
-        and item["facts"] is record["facts"]
-        and item.get("consumed") is True
-    ]
     _need(
-        len(held) == 1
-        and held[0]["session"].get_transaction() is held[0]["transaction"]
+        physical._held_dispatch_record_v1(owner, record["facts"], consumed=True)
+        is not None
     )
-    if gate is not None:
-        _need(physical._record(gate) is held[0])
-    else:
-        _need("gate" not in held[0])
     return record["facts"]
 
 

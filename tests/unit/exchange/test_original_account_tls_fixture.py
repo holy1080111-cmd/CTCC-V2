@@ -74,13 +74,35 @@ async def test_native_current_loopback_authenticates_selector_and_public_time(
 ):
     # Keep this TLS and HMAC test independent of the Windows precision probe.
     # Client and synthetic venue use the same monotonic test timeline.
-    wall_start, monotonic_start = time.time_ns(), time.monotonic_ns()
+    wall_start = time.time_ns() // 1_000_000 * 1_000_000 + 1
+    monotonic_start = time.perf_counter_ns()
+    request_start = None
+    venue_reads = 0
 
     def stamp():
-        now = time.monotonic_ns()
-        return {"utc_ns": wall_start + now - monotonic_start, "monotonic_ns": now}
+        elapsed = time.perf_counter_ns() - monotonic_start
+        elapsed = elapsed // 1_000_000 * 1_000_000
+        return {
+            "utc_ns": wall_start + elapsed,
+            "monotonic_ns": monotonic_start + elapsed,
+        }
 
-    monkeypatch.setattr(account_time_probe, "native_stamp", stamp)
+    def request_stamp():
+        nonlocal request_start
+        observed = stamp()
+        if request_start is None:
+            request_start = observed["utc_ns"]
+        return observed
+
+    def venue_time():
+        # At receipt and the first post-receipt read the coarse timer can
+        # still be on the request's fractional millisecond.
+        nonlocal venue_reads
+        assert request_start is not None
+        venue_reads += 1
+        return request_start if venue_reads <= 2 else stamp()["utc_ns"]
+
+    monkeypatch.setattr(account_time_probe, "native_stamp", request_stamp)
     demo = credentials()
     client = OkxDemoPrivateRestClient(
         settings=Settings(
@@ -100,13 +122,13 @@ async def test_native_current_loopback_authenticates_selector_and_public_time(
         change=lambda stream, index, data: None,
         native_current=True,
     ) as state:
-        state.public_time_ns = lambda: stamp()["utc_ns"]
         state.script = [("account_config", [config()]), ("exchange_time", None)]
         with client.pinned_read_session():
             observed = await client.account_config_selector_v2()
         assert observed.data == (config(),)
         assert observed.account_complete is observed.execution_authority is False
 
+        state.public_time_ns = venue_time
         plan = account_time_probe.AccountTimeProbePlanV1(created_ns=stamp()["utc_ns"])
         async with account_time_probe._new_client() as public:
             receipt, payload = await account_time_probe._fetch_time(public, plan)
@@ -114,7 +136,8 @@ async def test_native_current_loopback_authenticates_selector_and_public_time(
         measured = account_time_probe.verify_account_time(plan, receipt, payload)
         assert state.request_timing[0][1] is not None
         assert state.request_timing[1][1] is None
-        assert state.request_timing[1][0] <= measured
+        assert state.request_timing[1][0] == receipt.request_start["utc_ns"] < measured
+        assert venue_reads >= 3
         assert state.requests == [
             ("account_config", "/api/v5/account/config"),
             ("exchange_time", "/api/v5/public/time"),

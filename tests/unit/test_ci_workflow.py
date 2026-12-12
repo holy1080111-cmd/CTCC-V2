@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import os
 import re
@@ -378,16 +379,76 @@ def test_native_pg3_oci_refusal_redacts_unrecognized_stderr(
     assert str(refused.value) == "native_pg3_provision_refused"
 
 
-def _native_lanes_from_members(members):
+def _source_members_archive(members, *, commit=None):
     raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w") as stream:
+    with tarfile.open(
+        fileobj=raw,
+        mode="w",
+        format=tarfile.PAX_FORMAT,
+        pax_headers={"comment": commit} if commit is not None else None,
+    ) as stream:
         for name, data in members.items():
             member = tarfile.TarInfo(name)
             member.size = len(data)
             stream.addfile(member, io.BytesIO(data))
-    raw.seek(0)
-    with tarfile.open(fileobj=raw, mode="r:") as stream:
+    return raw.getvalue()
+
+
+def _native_lanes_from_members(members):
+    with tarfile.open(fileobj=io.BytesIO(_source_members_archive(members))) as stream:
         return topology._native_pg3_lanes(stream, 58, members)
+
+
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    (
+        ("none", None),
+        ("archive_without_guard", None),
+        ("source_drift", "hermetic_workflow_demo_source_pin_mismatch"),
+        ("missing_source", "hermetic_workflow_demo_source_pin_mismatch"),
+        ("duplicate_pin", "hermetic_workflow_demo_source_pins_invalid"),
+        ("dynamic_pins", "hermetic_workflow_demo_source_pins_invalid"),
+    ),
+)
+def test_workflow_checks_demo_source_pins_from_exact_archive_without_import(
+    change, refusal
+):
+    journal = "app/public_market_source/public_runtime_journal.py"
+    guard = "app/trade_qualification/postpublication_sources_v1.py"
+    journal_raw = b"# pinned journal fixture\n"
+    digest = hashlib.sha256(journal_raw).hexdigest()
+    entry = f"{journal!r}: {digest!r}"
+    declaration = {
+        "duplicate_pin": f"{{{entry}, {entry}}}",
+        "dynamic_pins": f"dict({{{entry}}})",
+    }.get(change, f"{{{entry}}}")
+    members = {
+        journal: journal_raw,
+        guard: (
+            "raise AssertionError('archive code must never execute')\n"
+            f"_KNOWN_SOURCE_HASHES = {declaration}\n"
+        ).encode(),
+    }
+    if change == "archive_without_guard":
+        del members[guard]
+    elif change == "source_drift":
+        members[journal] = journal_raw.replace(b"pinned", b"edited")
+    elif change == "missing_source":
+        del members[journal]
+    commit = "a" * 40
+    raw = _source_members_archive(members, commit=commit)
+    with tarfile.open(fileobj=io.BytesIO(raw)) as stream:
+        tree = topology.archive_tree(stream)
+    identity = {
+        "commit": commit,
+        "tree": tree,
+        "archive_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if refusal:
+        with pytest.raises(ValueError, match=refusal):
+            topology.profile(raw, **identity)
+    else:
+        assert topology.profile(raw, **identity)["validation_admission"] is False
 
 
 def test_archive_topology_requires_closed_stop_adoption():

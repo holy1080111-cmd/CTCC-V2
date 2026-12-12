@@ -33,6 +33,13 @@ second data/cash bounds, candidate, event, SL/TP, policy and Arm expiry remain
 unchanged. The stale-instrument negative waits six real seconds before its new
 account refresh and retains the original spec; it never retimes old data.
 
+At gate creation the physical submitter verifies the unique held SQL transaction
+before spending the qualification. It replays the current qualification once
+and checks the exact intent, deadline, account source and micro limits in the
+same synchronous call. It verifies the held transaction again before creating
+the TLS context. Credential admission, the held readback after TLS setup, and
+the plaintext and socket writes each still require fresh authority.
+
 The normal timing case has no global profiler. The observation case uses CPython
 3.12 local LINE events at the original refusal helper's raise line, and starts
 local PY_START guard counts only after the synthetic committed-intent readback.
