@@ -99,6 +99,47 @@ def _bytes(chain):
     )
 
 
+async def _read_stopped_history_control_0058(session, scope, selection):
+    """Read the same signed Demo UID under the installed writer transaction."""
+    from app.core.native_locked_demo_control_0056_v1 import (
+        NativeLockedDemoControl0056V1,
+        read_locked_demo_control_0056_v1,
+    )
+    from app.demo_automation import native_server_selectors_v2 as selectors
+    from app.domain import native_database_profile_v1 as profiles
+    from app.trade_qualification.demo_control import ControlScope
+
+    factories = selection.factories
+    roles = selectors._history_bootstrap_roles_0058(selection)
+    control_scope = ControlScope("demo", selection.scope_config.expected_uid)
+    if (scope.environment, scope.account_id, scope.settlement_currency) != (
+        "demo",
+        control_scope.account_id,
+        "USDT",
+    ):
+        observed.deny("observation_0058_bootstrap_scope_changed")
+    stopped = await read_locked_demo_control_0056_v1(
+        factories, session, control_scope, profile=profiles.DB0058
+    )
+    if (
+        type(stopped) is not NativeLockedDemoControl0056V1
+        or stopped.database_head != "0058"
+        or stopped.control.state.scope != control_scope
+        or stopped.control.state.emergency_stop is not True
+        or stopped.control.state.arm_request_id is not None
+        or stopped.issuance_authority is not False
+        or stopped.execution_authority is not False
+        or stopped.server_incarnation_sha256 != roles.server_incarnation_sha256
+        or stopped.role_route_sha256 != roles.role_route_sha256
+        or stopped.writer_catalog.native_definitions_sha256
+        != roles.observation.inherited_native_definitions_sha256
+        or selection.factories is not factories
+        or selectors._history_bootstrap_roles_0058(selection) is not roles
+    ):
+        observed.deny("observation_0058_bootstrap_stop_required")
+    return stopped
+
+
 class AccountObservationIndexRepository:
     def __init__(self, session_factory, *, clock):
         self.session_factory, self.clock = session_factory, clock
@@ -746,7 +787,14 @@ class AccountObservationIndexRepository:
             ) from None
 
     async def _append(
-        self, scope, reference, window, expected_revision, require_hwm_prefix=False
+        self,
+        scope,
+        reference,
+        window,
+        expected_revision,
+        require_hwm_prefix=False,
+        *,
+        _stopped_history_0058=None,
     ):
         observed.reference_document(reference)
         observed.window_document(window)
@@ -769,6 +817,8 @@ class AccountObservationIndexRepository:
                 )
                 await self._require_hwm_prefix_locked(session, scope, latest)
         if existing:
+            if _stopped_history_0058 is not None:
+                observed.deny("observation_0058_bootstrap_already_recorded")
             data = self._checked_document(existing, scope)
             if (
                 data["reference"] != observed.reference_document(reference)
@@ -795,6 +845,25 @@ class AccountObservationIndexRepository:
         )
         previous = None if latest is None else latest.event_sha256
         async with self.session_factory() as session, session.begin():
+            if _stopped_history_0058 is not None:
+                selection, before = _stopped_history_0058
+                stopped = await _read_stopped_history_control_0058(
+                    session, scope, selection
+                )
+                if (
+                    type(before) is not type(stopped)
+                    or expected_revision != 0
+                    or stopped.control.state != before.control.state
+                    or stopped.control.event_sha256 != before.control.event_sha256
+                    or stopped.control.observed_at < before.control.observed_at
+                    or stopped.writer_catalog != before.writer_catalog
+                    or stopped.server_incarnation_sha256
+                    != before.server_incarnation_sha256
+                    or stopped.role_route_sha256 != before.role_route_sha256
+                ):
+                    observed.deny("observation_0058_bootstrap_stop_changed")
+            # The stopped-history check keeps the UID/Control locks held in
+            # this transaction. The existing per-account journal lock follows.
             await self.journal._lock(session, scope)
             latest = await session.scalar(
                 select(Batch)

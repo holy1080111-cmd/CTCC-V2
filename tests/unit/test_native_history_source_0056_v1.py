@@ -14,17 +14,20 @@ from app.trade_qualification import native_demo_control_owner_v2 as control_owne
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("bootstrap_only", "stopped", "control_changed"),
+    ("bootstrap_only", "stopped", "control_changed", "physical_0058"),
     [
-        (False, False, False),
-        (False, False, True),
-        (True, True, False),
-        (True, True, True),
-        (True, False, False),
+        (False, False, False, False),
+        (False, False, True, False),
+        (True, True, False, False),
+        (True, True, True, False),
+        (True, False, False, False),
+        (True, True, False, True),
+        (True, True, True, True),
+        (True, False, False, True),
     ],
 )
 async def test_history_uses_one_pinned_selection_and_withholds_changed_endpoint(
-    monkeypatch, tmp_path, bootstrap_only, stopped, control_changed
+    monkeypatch, tmp_path, bootstrap_only, stopped, control_changed, physical_0058
 ):
     factories = SimpleNamespace(writer_factory=object())
     role_evidence = object()
@@ -54,9 +57,22 @@ async def test_history_uses_one_pinned_selection_and_withholds_changed_endpoint(
     reopen = Mock(return_value="f" * 64)
     dispose = AsyncMock()
     monkeypatch.setattr(source, "OkxDemoPrivateRestClient", Mock(return_value=client))
-    monkeypatch.setattr(
-        source.selectors, "select_configured_demo_source_identity_0056_v1", selector
-    )
+    if physical_0058:
+        monkeypatch.setattr(
+            source.selectors,
+            "select_configured_demo_history_identity_0058_v1",
+            selector,
+        )
+        monkeypatch.setattr(source.selectors, "_record", Mock(return_value=object()))
+        monkeypatch.setattr(
+            source.selectors,
+            "_history_bootstrap_roles_0058",
+            Mock(return_value=role_evidence),
+        )
+    else:
+        monkeypatch.setattr(
+            source.selectors, "select_configured_demo_source_identity_0056_v1", selector
+        )
     monkeypatch.setattr(source, "_observe_control", observe)
     monkeypatch.setattr(source, "_readback_control", compare)
     monkeypatch.setattr(
@@ -68,16 +84,25 @@ async def test_history_uses_one_pinned_selection_and_withholds_changed_endpoint(
     if control_changed or (bootstrap_only and not stopped):
         with pytest.raises(ValueError):
             await source._capture(
-                object(), "BTC-USDT-SWAP", tmp_path, bootstrap_only=bootstrap_only
+                object(),
+                "BTC-USDT-SWAP",
+                tmp_path,
+                bootstrap_only=bootstrap_only,
+                physical_0058=physical_0058,
             )
         reopen.assert_not_called()
     else:
         receipt = decode(
             await source._capture(
-                object(), "BTC-USDT-SWAP", tmp_path, bootstrap_only=bootstrap_only
+                object(),
+                "BTC-USDT-SWAP",
+                tmp_path,
+                bootstrap_only=bootstrap_only,
+                physical_0058=physical_0058,
             )
         )
         assert receipt["history_bundle_sha256"] == "f" * 64
+        assert receipt["database_head"] == ("0058" if physical_0058 else "0056")
         assert receipt.get("measured_genesis_sha256") == (
             "a" * 64 if bootstrap_only else None
         )
@@ -110,6 +135,11 @@ async def test_history_uses_one_pinned_selection_and_withholds_changed_endpoint(
     assert compare.call_args_list[0].args == (before, after)
     if bootstrap_only and not control_changed:
         assert observe.await_count == compare.call_count + 1 == 3
+        assert all(
+            call.kwargs
+            == ({"profile": source.profiles.DB0058} if physical_0058 else {})
+            for call in observe.await_args_list
+        )
         assert compare.call_args_list[1].args == (after, after)
         genesis.assert_awaited_once_with(
             factories.writer_factory,
@@ -118,6 +148,47 @@ async def test_history_uses_one_pinned_selection_and_withholds_changed_endpoint(
     else:
         assert observe.await_count == compare.call_count + 1 == 2
         genesis.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_installed_history_publishes_only_after_unchanged_profile(
+    monkeypatch, tmp_path, changed
+):
+    profile = tmp_path / "tool-profile.json"
+    settings = object()
+    require = Mock(side_effect=[settings, object() if changed else settings])
+    capture = AsyncMock(return_value=b"synthetic receipt")
+    publish = Mock(return_value="d" * 64)
+    retain = Mock()
+    monkeypatch.setattr(source, "_installed_source_settings_0058", require)
+    monkeypatch.setattr(source, "_attempt", Mock(return_value=tmp_path))
+    monkeypatch.setattr(source, "_capture", capture)
+    monkeypatch.setattr(source, "_publish_history_receipt", publish)
+    monkeypatch.setattr(source, "_retain_incomplete", retain)
+    if changed:
+        with pytest.raises(
+            source.NativeHistorySource0056Error, match="bootstrap_refused"
+        ):
+            await source.bootstrap_installed_demo_history_0058_v1(
+                "BTC-USDT-SWAP", profile=profile, profile_sha256="a" * 64
+            )
+        publish.assert_not_called()
+        retain.assert_called_once_with(tmp_path)
+    else:
+        result = await source.bootstrap_installed_demo_history_0058_v1(
+            "BTC-USDT-SWAP", profile=profile, profile_sha256="a" * 64
+        )
+        assert result.database_head == "0058" and result.admission == "DENY"
+        assert result.account_complete is result.execution_authority is False
+        publish.assert_called_once_with(
+            tmp_path, capture.return_value, "db0058-measured-history-genesis.json"
+        )
+        retain.assert_not_called()
+    capture.assert_awaited_once_with(
+        settings, "BTC-USDT-SWAP", tmp_path, bootstrap_only=True, physical_0058=True
+    )
+    assert require.call_count == 2
 
 
 @pytest.mark.parametrize("revision", [31, 63, 95])

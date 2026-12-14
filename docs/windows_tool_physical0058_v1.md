@@ -204,6 +204,32 @@ history, exposure reconciliation, flat start and order permission require
 their own checks. No API or scheduler starts. Add `-DryRun` to validate the
 package locally before attempting collection.
 
+### Establish the first measured Demo history observation
+
+Run this once against a freshly provisioned **DB0058** history index and its
+private Demo profile. Close the tool and confirm the account's persisted Stop
+and absence of an Arm before beginning.
+
+```powershell
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode BootstrapDemoHistory -Tool demo -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $DemoProfile -Instrument BTC-USDT-SWAP
+```
+
+The bootstrap uses the exact installed dependencies and the original signed
+Demo account and history collector. It persists the raw evidence and the first
+account observation. The append transaction requires the same stopped Control
+event and an empty original index. After commit, the tool independently rereads
+sequence one, the measured balance evidence, and the private source bundle.
+It also verifies the unchanged configuration before publishing a receipt.
+
+The output gives the SHA256 of the private
+`db0058-measured-history-genesis.json` receipt with
+`MEASURED_HISTORY_GENESIS_OBSERVED`. Admission remains `DENY` and the
+receipt marks the history tail and account completeness as unverified. There
+are zero order writes. A late refusal preserves committed observations and raw
+evidence. A further bootstrap against an existing sequence one refuses. Use
+`-DryRun` to verify the package without opening a provider session or writing
+an observation.
+
 ### Export a public snapshot on Windows
 
 Run this from the installer for the exact installed release. Close any tool

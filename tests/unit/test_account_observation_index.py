@@ -1,6 +1,7 @@
 """B3 real source semantics over synthetic owned captures; never real acceptance."""
 
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -9,15 +10,20 @@ from uuid import UUID
 
 import pytest
 
+from app.core import native_locked_demo_control_0056_v1 as locked
 from app.database.repositories.account_observation_index import (
     AccountObservationIndexRepository,
 )
+from app.demo_automation import native_server_selectors_v2 as selectors
+from app.domain import native_database_profile_v1 as profiles
 from app.trade_qualification import account_bootstrap_runtime as bootstrap
 from app.trade_qualification import account_capture as capture
 from app.trade_qualification import account_capture_journal as journal
 from app.trade_qualification import account_observation_index as observed
 from app.trade_qualification import account_observation_runtime as runtime
+from app.trade_qualification.demo_control import ControlScope, stopped_genesis
 from app.trade_qualification.reservations import LedgerScope
+from tests.native_role_profile_fixtures_v1 import restricted_roles_fixture
 from tests.unit.test_account_history_query_verifier_contracts import (
     captured_history,
     rewrite,
@@ -418,6 +424,106 @@ async def test_changed_persisted_policy_is_rejected_before_new_b3_source_or_appe
         await repo.append(SCOPE, reference, WINDOW, expected_revision=1)
     repo._batch.assert_awaited_once()
     repo._derive.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "stop_event", "role"])
+async def test_physical0058_genesis_rechecks_stop_in_its_append_transaction(
+    monkeypatch, change
+):
+    roles = restricted_roles_fixture(profiles.DB0058)
+    factories = object()
+    selection = SimpleNamespace(
+        factories=factories, scope_config=SimpleNamespace(expected_uid=UID)
+    )
+    monkeypatch.setattr(selectors, "_history_bootstrap_roles_0058", lambda _: roles)
+    control_scope = ControlScope("demo", UID)
+    control = locked.ControlObservation(
+        stopped_genesis(control_scope, NOW), "e" * 64, NOW
+    )
+    before = locked.NativeLockedDemoControl0056V1(
+        control,
+        locked.writer56.NativeWriter0056ObservationV1(
+            roles.observation.inherited_native_definitions_sha256,
+            "f" * 64,
+            database_head="0058",
+        ),
+        roles.server_incarnation_sha256,
+        roles.role_route_sha256,
+        database_head="0058",
+    )
+    calls = []
+    sessions = []
+
+    class Session:
+        async def __aenter__(self):
+            sessions.append(self)
+            self.active = self.locked_stop = False
+            return self
+
+        async def __aexit__(self, *_):
+            assert not self.active
+
+        @asynccontextmanager
+        async def begin(self):
+            self.active = True
+            try:
+                yield
+            finally:
+                self.active = False
+
+        async def scalar(self, _):
+            return None
+
+        def add(self, result):
+            assert self.active and self.locked_stop and result.sequence == 1
+            calls.append("insert")
+
+        async def flush(self):
+            assert self.active and self.locked_stop
+
+    async def read_stop(selected, session, scope, *, profile):
+        assert selected is factories and profile is profiles.DB0058
+        assert session is sessions[1] and session.active and scope == control_scope
+        session.locked_stop = True
+        calls.append("stop")
+        if change == "stop_event":
+            return replace(before, control=replace(control, event_sha256="a" * 64))
+        if change == "role":
+            return replace(before, role_route_sha256="a" * 64)
+        return before
+
+    async def journal_lock(session, scope):
+        assert session.active and scope == SCOPE
+        if session is not sessions[0]:
+            assert session.locked_stop
+        calls.append("journal")
+
+    repo = AccountObservationIndexRepository.__new__(AccountObservationIndexRepository)
+    repo.session_factory = Session
+    repo.journal = SimpleNamespace(_lock=journal_lock)
+    repo._batch = AsyncMock(return_value=None)
+    document = b"{}"
+    repo._derive = AsyncMock(
+        return_value=(document, SimpleNamespace(receipt_json=document), (), (), (), ())
+    )
+    repo.read = AsyncMock(return_value=[SimpleNamespace(document_json=document)])
+    monkeypatch.setattr(locked, "read_locked_demo_control_0056_v1", read_stop)
+    reference = observed.CaptureReference("a" * 32, *("b" * 64 for _ in range(4)))
+    append = repo._append(
+        SCOPE, reference, WINDOW, 0, _stopped_history_0058=(selection, before)
+    )
+    if change == "none":
+        assert (await append).document_json == document
+        assert calls == ["journal", "stop", "journal", "insert"]
+        repo.read.assert_awaited_once_with(SCOPE, after=0, limit=1)
+    else:
+        with pytest.raises(
+            observed.AccountObservationError, match="0058_bootstrap_stop"
+        ):
+            await append
+        assert calls == ["journal", "stop"]
+        repo.read.assert_not_awaited()
 
 
 @pytest.mark.asyncio

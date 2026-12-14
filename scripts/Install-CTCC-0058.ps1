@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'ObserveDemoCurrentAccount', 'ExportAnalysisSnapshot', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
+    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'ObserveDemoCurrentAccount', 'BootstrapDemoHistory', 'ExportAnalysisSnapshot', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
     [string] $Mode = 'Plan',
     [Parameter(Mandatory = $true)] [string] $PackageRoot,
     [string] $PackageIdentitySha256,
@@ -57,14 +57,15 @@ try {
         throw 'CTCC_STOP:CONFIGURATION_RECOVERY_MODE_REQUIRED'
     }
     $PromptDemoConnection = $Mode -eq 'CheckDemoConnection' -and -not $PSBoundParameters.ContainsKey('ProfileFile')
-    if ($Mode -in @('CheckDemoConnection', 'ObserveDemoCurrentAccount') -and ($Tool -ne 'demo' -or (-not $PromptDemoConnection -and [string]::IsNullOrWhiteSpace($ProfileFile)))) {
+    $DemoObservationModes = @('ObserveDemoCurrentAccount', 'BootstrapDemoHistory')
+    if (($Mode -eq 'CheckDemoConnection' -or $Mode -in $DemoObservationModes) -and ($Tool -ne 'demo' -or (-not $PromptDemoConnection -and [string]::IsNullOrWhiteSpace($ProfileFile)))) {
         throw 'CTCC_STOP:DEMO_OBSERVATION_PROFILE_REQUIRED'
     }
     if ($Mode -eq 'ExportAnalysisSnapshot') {
         if ($Tool -ne 'analysis' -or $PSBoundParameters.ContainsKey('ProfileFile') -or $Instrument -cnotin @('BTC-USDT-SWAP', 'ETH-USDT-SWAP')) {
             throw 'CTCC_STOP:ANALYSIS_SNAPSHOT_ARGUMENTS_REFUSED'
         }
-    } elseif ($Mode -eq 'ObserveDemoCurrentAccount') {
+    } elseif ($Mode -in $DemoObservationModes) {
         if ([string]::IsNullOrWhiteSpace($Instrument)) { throw 'CTCC_STOP:DEMO_OBSERVATION_INSTRUMENT_REQUIRED' }
     } elseif ($PSBoundParameters.ContainsKey('Instrument')) {
         throw 'CTCC_STOP:DEMO_OBSERVATION_MODE_REQUIRED'
@@ -127,6 +128,7 @@ try {
         'Check' { '--check' }
         'CheckDemoConnection' { '--check-demo-connection' }
         'ObserveDemoCurrentAccount' { '--observe-demo-current-account' }
+        'BootstrapDemoHistory' { '--bootstrap-demo-history' }
         default { '--serve' }
     }
     $ReportTools = @('report-0063', 'report-0064')
@@ -136,7 +138,7 @@ try {
         default { 'scripts.launch_windows_tool_0058_v1' }
     }
     $LaunchArguments = @('--profile', ([IO.Path]::GetFullPath($ProfileFile)), $Operation)
-    if ($Mode -eq 'ObserveDemoCurrentAccount') {
+    if ($Mode -in $DemoObservationModes) {
         $LaunchArguments += $Instrument
     }
     if ($Tool -eq 'report-0064') {

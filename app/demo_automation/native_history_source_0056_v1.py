@@ -7,7 +7,9 @@ from pathlib import Path
 
 from app.demo_automation import native_server_selectors_v2 as selectors
 from app.demo_automation.native_current_source_0056_v1 import (
+    NativeCurrentSource0056ObservationV1,
     _attempt,
+    _installed_source_settings_0058,
     _need,
     _observe_control,
     _readback_control,
@@ -18,6 +20,7 @@ from app.demo_automation.native_source_only_v1 import (
     _retain_incomplete,
     _settings,
 )
+from app.domain import native_database_profile_v1 as profiles
 from app.domain.source_primitives import canonical, sha
 from app.exchange.okx.private_rest import OkxDemoPrivateRestClient
 from app.trade_evidence.native_private_root_v2 import require_private_evidence_base_v2
@@ -27,6 +30,7 @@ from app.trade_qualification.demo_control import ControlScope
 
 _PARTS = ("history-raw", "history-companion")
 _RECEIPT = "db0056-current-history-observation.json"
+_BOOTSTRAP_RECEIPT_0058 = "db0058-measured-history-genesis.json"
 
 
 class NativeHistorySource0056Error(ValueError):
@@ -34,21 +38,43 @@ class NativeHistorySource0056Error(ValueError):
 
 
 async def _capture(
-    settings, instrument_id: str, root: Path, *, bootstrap_only: bool = False
+    settings,
+    instrument_id: str,
+    root: Path,
+    *,
+    bootstrap_only: bool = False,
+    physical_0058: bool = False,
 ) -> bytes:
+    _need(
+        type(physical_0058) is bool and (not physical_0058 or bootstrap_only is True),
+        "native_history_0058_bootstrap_purpose_required",
+    )
+    profile = profiles.DB0058 if physical_0058 else profiles.DB0056
+    select = (
+        selectors.select_configured_demo_history_identity_0058_v1
+        if physical_0058
+        else selectors.select_configured_demo_source_identity_0056_v1
+    )
     selection = factories = None
     client = OkxDemoPrivateRestClient(settings=settings)
     try:
         with client.pinned_read_session() as lease:
-            selection = await selectors.select_configured_demo_source_identity_0056_v1(
+            selection = await select(
                 private_client=client,
                 read_session=lease,
                 instrument_ids=(instrument_id,),
             )
             factories = selection.factories
-            role_evidence = selection.source_roles_0056
+            original = selectors._record(selection) if physical_0058 else None
+            role_evidence = (
+                selectors._history_bootstrap_roles_0058(selection)
+                if physical_0058
+                else selection.source_roles_0056
+            )
             scope = ControlScope("demo", selection.scope_config.expected_uid)
-            before = await _observe_control(factories, scope, role_evidence)
+            before = await _observe_control(
+                factories, scope, role_evidence, **profiles.arguments(profile)
+            )
             if bootstrap_only:
                 _need(
                     before.control.state.emergency_stop is True,
@@ -62,7 +88,9 @@ async def _capture(
                 companion_root=root / _PARTS[1],
                 bootstrap_only=bootstrap_only,
             )
-            after = await _observe_control(factories, scope, role_evidence)
+            after = await _observe_control(
+                factories, scope, role_evidence, **profiles.arguments(profile)
+            )
             _readback_control(before, after)
             if bootstrap_only:
                 from app.trade_qualification.native_demo_control_owner_v2 import (
@@ -76,20 +104,30 @@ async def _capture(
                         account_id=scope.account_id, settlement_currency="USDT"
                     ),
                 )
-                final = await _observe_control(factories, scope, role_evidence)
+                final = await _observe_control(
+                    factories, scope, role_evidence, **profiles.arguments(profile)
+                )
                 _readback_control(after, final)
                 after = final
             _need(
                 selection.factories is factories
-                and selection.source_roles_0056 is role_evidence
+                and (
+                    selectors._record(selection) is original
+                    and selectors._history_bootstrap_roles_0058(selection)
+                    is role_evidence
+                    if physical_0058
+                    else selection.source_roles_0056 is role_evidence
+                )
                 and _history_bundle_hash(root / _PARTS[0]) == digest,
                 "native_history_source_0056_readback_changed",
             )
             lease.verify_current()
         return canonical(
             {
-                "schema": "ctcc.demo.db0056.current_history_observation.v1",
-                "database_head": "0056",
+                "schema": profiles.schema(
+                    profile, "ctcc.demo.db0056.current_history_observation.v1"
+                ),
+                "database_head": profiles.head(profile),
                 "admission": "DENY",
                 "history_bundle_sha256": digest,
                 **(
@@ -117,6 +155,16 @@ async def _capture(
         await _dispose(selection, factories)
 
 
+def _publish_history_receipt(root, receipt, name):
+    with storage._root_context(root) as directory:
+        directory.publish(name, receipt)
+        _need(
+            directory.read(name, len(receipt)) == receipt,
+            "native_history_source_0056_receipt_changed",
+        )
+    return sha(receipt)
+
+
 async def observe_configured_current_history_0056_v1(
     instrument_id: str, *, bootstrap_only: bool = False
 ) -> str:
@@ -133,13 +181,7 @@ async def observe_configured_current_history_0056_v1(
             receipt = await _capture(
                 settings, instrument_id, root, bootstrap_only=bootstrap_only
             )
-        with storage._root_context(root) as directory:
-            directory.publish(_RECEIPT, receipt)
-            _need(
-                directory.read(_RECEIPT, len(receipt)) == receipt,
-                "native_history_source_0056_receipt_changed",
-            )
-        return sha(receipt)
+        return _publish_history_receipt(root, receipt, _RECEIPT)
     except asyncio.CancelledError:
         if root is not None:
             _retain_incomplete(root)
@@ -153,3 +195,41 @@ async def observe_configured_current_history_0056_v1(
                     "db0056_current_history_retention_uncertain"
                 ) from None
         raise NativeHistorySource0056Error("db0056_current_history_refused") from None
+
+
+async def bootstrap_installed_demo_history_0058_v1(
+    instrument_id: str, *, profile: Path, profile_sha256: str
+) -> NativeCurrentSource0056ObservationV1:
+    """Create and independently read sequence one for the stopped DB0058 account."""
+    root = None
+    try:
+        settings = _installed_source_settings_0058(
+            instrument_id, profile=profile, profile_sha256=profile_sha256
+        )
+        root = _attempt(settings, leaf_prefix="db0058-history-", parts=_PARTS)
+        async with asyncio.timeout(120):
+            receipt = await _capture(
+                settings, instrument_id, root, bootstrap_only=True, physical_0058=True
+            )
+        _need(
+            _installed_source_settings_0058(
+                instrument_id, profile=profile, profile_sha256=profile_sha256
+            )
+            is settings,
+            "native_history_0058_settings_changed",
+        )
+        digest = _publish_history_receipt(root, receipt, _BOOTSTRAP_RECEIPT_0058)
+        return NativeCurrentSource0056ObservationV1(digest, database_head="0058")
+    except asyncio.CancelledError:
+        if root is not None:
+            _retain_incomplete(root)
+        raise
+    except Exception:  # noqa: BLE001 -- private custody and provider details stay local.
+        if root is not None:
+            try:
+                _retain_incomplete(root)
+            except Exception:  # noqa: BLE001 -- a late failure can leave existing evidence.
+                raise NativeHistorySource0056Error(
+                    "db0058_history_bootstrap_retention_uncertain"
+                ) from None
+        raise NativeHistorySource0056Error("db0058_history_bootstrap_refused") from None

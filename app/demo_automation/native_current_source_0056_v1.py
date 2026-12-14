@@ -485,6 +485,37 @@ async def observe_configured_qualification_preflight_0056_v1(
         ) from None
 
 
+def _installed_source_settings_0058(
+    instrument_id: str,
+    *,
+    profile: Path,
+    profile_sha256: str,
+):
+    from app.config.settings import get_settings
+    from app.config.windows_tool_profile_0058_v1 import ENVIRONMENT_NAME, _private
+    from app.core.native_manual_demo_lifespan_0056_v1 import (
+        require_manual_demo_settings_0056_v1,
+    )
+
+    _need(
+        os.environ.get(ENVIRONMENT_NAME) == str(profile)
+        and sha(_private(profile)) == profile_sha256,
+        "native_current_0058_profile_changed",
+    )
+    settings = get_settings()
+    require_manual_demo_settings_0056_v1(settings)
+    _need(
+        settings.okx_demo_credentials_configured is True
+        and bool(settings.ctcc_native_pg_tls_ca_sha256)
+        and settings.okx_demo_read_max_retries == 0
+        and type(instrument_id) is str
+        and instrument_id in settings.okx_demo_allowed_symbol_list,
+        "native_current_0058_settings_refused",
+    )
+    require_private_evidence_base_v2(settings.okx_demo_native_evidence_root)
+    return settings
+
+
 async def observe_installed_current_account_0058_v1(
     instrument_id: str,
     *,
@@ -492,37 +523,18 @@ async def observe_installed_current_account_0058_v1(
     profile_sha256: str,
 ) -> NativeCurrentSource0056ObservationV1:
     """Sample exact DB0058 Control around one original, durably replayed CURRENT chain."""
-    from app.config.settings import get_settings
-    from app.config.windows_tool_profile_0058_v1 import ENVIRONMENT_NAME, _private
-    from app.core.native_manual_demo_lifespan_0056_v1 import (
-        require_manual_demo_settings_0056_v1,
-    )
-
-    def require_profile():
-        _need(
-            os.environ.get(ENVIRONMENT_NAME) == str(profile)
-            and sha(_private(profile)) == profile_sha256,
-            "native_current_0058_profile_changed",
-        )
-
     try:
-        require_profile()
-        settings = get_settings()
-        require_manual_demo_settings_0056_v1(settings)
-        _need(
-            settings.okx_demo_credentials_configured is True
-            and bool(settings.ctcc_native_pg_tls_ca_sha256)
-            and settings.okx_demo_read_max_retries == 0
-            and type(instrument_id) is str
-            and instrument_id in settings.okx_demo_allowed_symbol_list,
-            "native_current_0058_settings_refused",
+        settings = _installed_source_settings_0058(
+            instrument_id, profile=profile, profile_sha256=profile_sha256
         )
-        require_private_evidence_base_v2(settings.okx_demo_native_evidence_root)
         async with asyncio.timeout(120):
             root, document = await _capture(settings, instrument_id, physical_0058=True)
         _need(
             document.get("database_head") == "0058"
-            and get_settings() is settings
+            and _installed_source_settings_0058(
+                instrument_id, profile=profile, profile_sha256=profile_sha256
+            )
+            is settings
             and all(
                 type(value) is str and _DIGEST.fullmatch(value) is not None
                 for key, value in document.items()
@@ -530,7 +542,6 @@ async def observe_installed_current_account_0058_v1(
             ),
             "native_current_0058_source_changed",
         )
-        require_profile()
         return _publish(root, document, name=_CURRENT_RECEIPT_0058)
     except (asyncio.CancelledError, NativeCurrentSource0056Error):
         raise

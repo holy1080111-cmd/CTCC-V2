@@ -25,6 +25,7 @@ from app.database.repositories.account_history_partition import (
 )
 from app.database.repositories.account_observation_index import (
     AccountObservationIndexRepository,
+    _read_stopped_history_control_0058,
 )
 from app.database.repositories.qualification_ledger import QualificationLedgerRepository
 from app.domain.account_history_partition_v1 import HistoryPartitionScopeV1
@@ -799,6 +800,32 @@ async def acquire_native_history_current_source_v2(
     )
 
 
+def _configured_history_source_record_0056(
+    selection, read_session, private_client, *, bootstrap_only
+):
+    from app.demo_automation.native_server_selectors_v2 import (
+        _HISTORY_BOOTSTRAP_0058,
+        _SOURCE_ONLY_0056,
+        _history_bootstrap_roles_0058,
+        _record,
+    )
+
+    selected = _record(selection)
+    purpose = selected["purpose_0056"]
+    history_0058 = purpose is _HISTORY_BOOTSTRAP_0058
+    if (
+        selected["read_session"] is not read_session
+        or selected["private_client"] is not private_client
+        or selected["source_roles_0056"] is None
+        or (purpose is not _SOURCE_ONLY_0056 and not history_0058)
+        or (history_0058 and bootstrap_only is not True)
+    ):
+        _deny("native_history_0056_original_selector_required")
+    if history_0058:
+        _history_bootstrap_roles_0058(selection)
+    return selected, history_0058
+
+
 async def acquire_configured_history_current_source_0056_v1(
     *,
     selection,
@@ -808,22 +835,14 @@ async def acquire_configured_history_current_source_0056_v1(
     companion_root,
     bootstrap_only=False,
 ):
-    """Collect and immediately burn the configured DB0056 diagnostic owner."""
+    """Collect one configured history source and immediately burn its owner."""
     if type(bootstrap_only) is not bool:
         _deny("native_history_0056_source_purpose_required")
-    from app.demo_automation.native_server_selectors_v2 import (
-        _SOURCE_ONLY_0056,
-        _record,
-    )
+    from app.demo_automation.native_server_selectors_v2 import _record
 
-    selected = _record(selection)
-    if (
-        selected["read_session"] is not read_session
-        or selected["private_client"] is not private_client
-        or selected["purpose_0056"] is not _SOURCE_ONLY_0056
-        or selected["source_roles_0056"] is None
-    ):
-        _deny("native_history_0056_original_selector_required")
+    selected, _history_0058 = _configured_history_source_record_0056(
+        selection, read_session, private_client, bootstrap_only=bootstrap_only
+    )
     factories = selected["factories"]
     owner = await _acquire_native_history_source(
         read_session=read_session,
@@ -901,6 +920,7 @@ async def _acquire_native_history_source(
         partition_reader_type = AccountHistoryPartitionRepository
         controlled56 = None
         source56 = None
+        history_0058 = False
         if _source_bootstrap_only_0056 is not False and (
             _source_bootstrap_only_0056 is not True or _source_selection_0056 is None
         ):
@@ -912,18 +932,14 @@ async def _acquire_native_history_source(
                 or _partition_key is not _PARTITION_CURRENT_V2
             ):
                 _deny("native_history_0056_source_purpose_required")
-            from app.demo_automation.native_server_selectors_v2 import (
-                _SOURCE_ONLY_0056,
-                _record,
+            source56, history_0058 = _configured_history_source_record_0056(
+                _source_selection_0056,
+                read_session,
+                private_client,
+                bootstrap_only=_source_bootstrap_only_0056,
             )
-
-            source56 = _record(_source_selection_0056)
             if (
-                source56["purpose_0056"] is not _SOURCE_ONLY_0056
-                or source56["source_roles_0056"] is None
-                or source56["read_session"] is not read_session
-                or source56["private_client"] is not private_client
-                or source56["evidence"].scope_config is not scope_config
+                source56["evidence"].scope_config is not scope_config
                 or source56["factories"].writer_factory is not session_factory
                 or source56["factories"].custody_factory is not custody_session_factory
             ):
@@ -996,6 +1012,15 @@ async def _acquire_native_history_source(
             read_session=read_session, plan=plan, expected_plan_sha256=pin
         )
         scope = LedgerScope(account_id=plan.expected_uid, settlement_currency="USDT")
+        before_stop = None
+        if history_0058:
+            async with factory() as stop_session, stop_session.begin():
+                before_stop = await _checked_await(
+                    state,
+                    _read_stopped_history_control_0058(
+                        stop_session, scope, _source_selection_0056
+                    ),
+                )
         with (
             storage._companion_attempt(raw_root) as raw_dir,
             storage._companion_attempt(companion_root) as clock_dir,
@@ -1175,12 +1200,19 @@ async def _acquire_native_history_source(
                     window = observed.ExecutionWindow(
                         plan.history_start, plan.history_end - timedelta(seconds=300)
                     )
-                    await _checked_await(
-                        state,
-                        index_repo.append(
+                    if history_0058:
+                        append = index_repo._append(
+                            scope,
+                            reference,
+                            window,
+                            revision,
+                            _stopped_history_0058=(_source_selection_0056, before_stop),
+                        )
+                    else:
+                        append = index_repo.append(
                             scope, reference, window, expected_revision=revision
-                        ),
-                    )
+                        )
+                    await _checked_await(state, append)
                     population = await _population(
                         state,
                         index_repo,

@@ -49,6 +49,7 @@ _SELECTING = {}
 _MAX_SELECTIONS = 16
 _SOURCE_ONLY_0056 = object()
 _SOURCE_ONLY_0058 = object()
+_HISTORY_BOOTSTRAP_0058 = object()
 _CONTROLLED_0056 = object()
 _RUNTIME_CONTROLLED = object()
 _RUNTIME_HISTORY = object()
@@ -260,7 +261,8 @@ def _record(selection):
     )
     profile = state.get("database_profile")
     _need(
-        state["purpose_0056"] is not _SOURCE_ONLY_0058 or profile is profiles.DB0058,
+        state["purpose_0056"] not in (_SOURCE_ONLY_0058, _HISTORY_BOOTSTRAP_0058)
+        or profile is profiles.DB0058,
         "native_demo_selector_0058_database_profile_refused",
     )
     _need(
@@ -374,6 +376,7 @@ async def select_configured_demo_identity_v2(
                     for purpose in (
                         _SOURCE_ONLY_0056,
                         _SOURCE_ONLY_0058,
+                        _HISTORY_BOOTSTRAP_0058,
                         _CONTROLLED_0056,
                         _RUNTIME_CONTROLLED,
                         _RUNTIME_HISTORY,
@@ -392,7 +395,7 @@ async def select_configured_demo_identity_v2(
         artifact = _route_artifact()
         factories = select_configured_native_demo_factories_v2()
         database_profile = profiles.DB0056
-        if _source_use is _SOURCE_ONLY_0058:
+        if _source_use in (_SOURCE_ONLY_0058, _HISTORY_BOOTSTRAP_0058):
             head = await _observe_runtime_database_head_v2(factories)
             _need(head == "0058", "native_demo_selector_0058_database_profile_refused")
             database_profile = profiles.DB0058
@@ -453,7 +456,7 @@ async def select_configured_demo_identity_v2(
             source_roles_0056 = await _source_roles_before_get_0056(
                 factories, **profiles.arguments(database_profile)
             )
-            if _source_use is _SOURCE_ONLY_0058:
+            if _source_use in (_SOURCE_ONLY_0058, _HISTORY_BOOTSTRAP_0058):
                 _need(
                     _profile_for_original_roles_0056(source_roles_0056)
                     is profiles.DB0058,
@@ -566,6 +569,8 @@ async def select_configured_demo_identity_v2(
                         if _source_use is _RUNTIME_RESTART_OBSERVE_0062
                         else "configured_demo_current_source_selector_0058"
                         if _source_use is _SOURCE_ONLY_0058
+                        else "configured_demo_history_bootstrap_selector_0058"
+                        if _source_use is _HISTORY_BOOTSTRAP_0058
                         else "configured_demo_route_selector_v2"
                     ),
                     "route_artifact_sha256": _ROUTE_ARTIFACT_SHA,
@@ -881,6 +886,30 @@ async def select_configured_demo_source_identity_0058_v1(
         instrument_ids=instrument_ids,
         _source_use=_SOURCE_ONLY_0058,
     )
+
+
+async def select_configured_demo_history_identity_0058_v1(
+    *, private_client, read_session, instrument_ids
+):
+    """Select the exact physical DB0058 and signed identity for history genesis."""
+    return await select_configured_demo_identity_v2(
+        private_client=private_client,
+        read_session=read_session,
+        instrument_ids=instrument_ids,
+        _source_use=_HISTORY_BOOTSTRAP_0058,
+    )
+
+
+def _history_bootstrap_roles_0058(selection):
+    entry = _record(selection)
+    roles = entry["source_roles_0056"]
+    _need(
+        entry["purpose_0056"] is _HISTORY_BOOTSTRAP_0058
+        and entry["database_profile"] is profiles.DB0058
+        and _profile_for_original_roles_0056(roles) is profiles.DB0058,
+        "native_demo_selector_0058_history_bootstrap_required",
+    )
+    return roles
 
 
 async def _select_configured_demo_controlled_identity_0056(

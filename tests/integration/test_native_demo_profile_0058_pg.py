@@ -241,6 +241,97 @@ async def test_actual0058_restricted_demo_profile_retains_full_graph_and_protect
     await record_profile_if_requested(owner, selected, case=request.node.name)
 
 
+async def test_actual0058_history_genesis_holds_stop_through_b3_append(
+    _actual58_demo_lab, monkeypatch
+):
+    """Synthetic identity/source inputs with the actual restricted TLS writer and UID lock."""
+    from app.database.repositories import account_observation_index as index
+    from app.demo_automation import native_server_selectors_v2 as selectors
+    from tests.integration.test_account_observation_index_repository import (
+        additional_capture,
+        now,
+    )
+
+    owner, selected, _ = _actual58_demo_lab
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0058
+    )
+    scope = LedgerScope(
+        environment="demo", account_id="730058", settlement_currency="USDT"
+    )
+    control_scope = ControlScope(scope.environment, scope.account_id)
+    owner_factory = async_sessionmaker(owner, autoflush=False, expire_on_commit=False)
+    control_repo = DemoControlRepository(owner_factory, clock=now)
+    await control_repo.latch_stop(control_scope, command_id="a" * 64)
+    await QualificationLedgerRepository(
+        owner_factory, clock=now
+    ).initialize_capture_scope(scope)
+    reference, window = await additional_capture(
+        monkeypatch,
+        index.AccountObservationIndexRepository(owner_factory, clock=now),
+        scope,
+        [],
+    )
+    selection = SimpleNamespace(
+        factories=selected, scope_config=SimpleNamespace(expected_uid=scope.account_id)
+    )
+
+    def signed_selector_fixture(value):
+        assert value is selection
+        return roles
+
+    monkeypatch.setattr(
+        selectors, "_history_bootstrap_roles_0058", signed_selector_fixture
+    )
+    read_stopped = index._read_stopped_history_control_0058
+    async with selected.writer_factory() as session, session.begin():
+        first = await read_stopped(session, scope, selection)
+
+    await control_repo.latch_stop(control_scope, command_id="b" * 64)
+    repo = index.AccountObservationIndexRepository(selected.writer_factory, clock=now)
+    with pytest.raises(
+        observed.AccountObservationError, match="0058_bootstrap_stop_changed"
+    ):
+        await repo._append(
+            scope, reference, window, 0, _stopped_history_0058=(selection, first)
+        )
+    assert await repo._batch(scope) is None
+    async with selected.writer_factory() as session, session.begin():
+        current = await read_stopped(session, scope, selection)
+    assert current.control.event_sha256 != first.control.event_sha256
+
+    held_before_write = []
+
+    async def observe_competing_writer(session, measured_scope, selected_source):
+        stopped = await read_stopped(session, measured_scope, selected_source)
+        assert session.in_transaction()
+        async with owner_factory() as other, other.begin():
+            acquired = await other.scalar(
+                text("SELECT pg_catalog.pg_try_advisory_xact_lock(:key)"),
+                {"key": control.account_lock_key(control_scope)},
+            )
+        assert acquired is False
+        held_before_write.append(stopped.control.event_sha256)
+        return stopped
+
+    monkeypatch.setattr(
+        index, "_read_stopped_history_control_0058", observe_competing_writer
+    )
+    admitted = await repo._append(
+        scope, reference, window, 0, _stopped_history_0058=(selection, current)
+    )
+    assert held_before_write == [current.control.event_sha256]
+    assert admitted.sequence == 1 and admitted.execution_authority is False
+    async with owner_factory() as other, other.begin():
+        assert (
+            await other.scalar(
+                text("SELECT pg_catalog.pg_try_advisory_xact_lock(:key)"),
+                {"key": control.account_lock_key(control_scope)},
+            )
+            is True
+        )
+
+
 async def test_actual0058_leverage_catalog_and_journal_keep_the_original_writer(
     _actual58_demo_lab,
 ):

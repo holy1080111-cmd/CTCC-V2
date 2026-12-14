@@ -1528,11 +1528,18 @@ def test_installed_demo_diagnostic_withholds_result_if_profile_changes_during_re
 
 
 @pytest.mark.parametrize("expected_mode", ["demo", "live"])
-def test_installed_demo_current_observation_uses_the_selected_profile_under_lock(
-    installed_demo_diagnostic, monkeypatch, tmp_path, capsys, expected_mode
+@pytest.mark.parametrize("bootstrap_history", [False, True])
+def test_installed_demo_observation_uses_the_selected_profile_under_lock(
+    installed_demo_diagnostic,
+    monkeypatch,
+    tmp_path,
+    capsys,
+    expected_mode,
+    bootstrap_history,
 ):
     from app.config import settings as settings_config
     from app.demo_automation import native_current_source_0056_v1 as source
+    from app.demo_automation import native_history_source_0056_v1 as history
 
     diagnostic = installed_demo_diagnostic
     configure = Mock(return_value=diagnostic.doc)
@@ -1551,14 +1558,21 @@ def test_installed_demo_current_observation_uses_the_selected_profile_under_lock
         return receipt
 
     read = AsyncMock(side_effect=do_read)
-    monkeypatch.setattr(source, "observe_installed_current_account_0058_v1", read)
+    if bootstrap_history:
+        monkeypatch.setattr(history, "bootstrap_installed_demo_history_0058_v1", read)
+    else:
+        monkeypatch.setattr(source, "observe_installed_current_account_0058_v1", read)
     result = launcher.main(
         [
             "--profile",
             str(diagnostic.path),
             "--expected-mode",
             expected_mode,
-            "--observe-demo-current-account",
+            (
+                "--bootstrap-demo-history"
+                if bootstrap_history
+                else "--observe-demo-current-account"
+            ),
             "BTC-USDT-SWAP",
         ]
     )
@@ -1571,12 +1585,21 @@ def test_installed_demo_current_observation_uses_the_selected_profile_under_lock
         read.assert_awaited_once()
         assert result == 0
         assert output == {
-            "status": "CURRENT_ACCOUNT_SOURCE_OBSERVED",
+            "status": (
+                "MEASURED_HISTORY_GENESIS_OBSERVED"
+                if bootstrap_history
+                else "CURRENT_ACCOUNT_SOURCE_OBSERVED"
+            ),
             "database_head": "0058",
             "receipt_sha256": "d" * 64,
             "account_complete": False,
             "execution_authority": False,
             "admission": "DENY",
+            **(
+                {"history_tail_closed": False, "order_writes": 0}
+                if bootstrap_history
+                else {}
+            ),
         }
     else:
         configure.assert_not_called()

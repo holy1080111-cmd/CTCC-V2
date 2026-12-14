@@ -359,7 +359,7 @@ def _check_installed_demo_connection(profile):
     return 0 if result["status"] == "SIGNED_CONFIG_OBSERVED" else 1
 
 
-def _observe_installed_demo_current_account(profile, instrument):
+def _observe_installed_demo_account(profile, instrument, *, bootstrap_history=False):
     from app.config.settings import Settings, get_settings
     from app.config.windows_tool_profile_0058_v1 import _private, build_profile_settings
 
@@ -368,25 +368,37 @@ def _observe_installed_demo_current_account(profile, instrument):
         package.need(_private(profile) == selected)
         package.need(configure_process(profile, expected_mode="demo") == document)
         package.need(get_settings() == build_profile_settings(Settings, document))
-        from app.demo_automation.native_current_source_0056_v1 import (
-            observe_installed_current_account_0058_v1,
-        )
+        if bootstrap_history:
+            from app.demo_automation.native_history_source_0056_v1 import (
+                bootstrap_installed_demo_history_0058_v1 as observe,
+            )
+        else:
+            from app.demo_automation.native_current_source_0056_v1 import (
+                observe_installed_current_account_0058_v1 as observe,
+            )
 
         receipt = asyncio.run(
-            observe_installed_current_account_0058_v1(
-                instrument, profile=profile, profile_sha256=package.sha(selected)
-            )
+            observe(instrument, profile=profile, profile_sha256=package.sha(selected))
         )
         package.need(_private(profile) == selected and receipt.database_head == "0058")
     print(
         package.canonical(
             {
-                "status": "CURRENT_ACCOUNT_SOURCE_OBSERVED",
+                "status": (
+                    "MEASURED_HISTORY_GENESIS_OBSERVED"
+                    if bootstrap_history
+                    else "CURRENT_ACCOUNT_SOURCE_OBSERVED"
+                ),
                 "database_head": receipt.database_head,
                 "receipt_sha256": receipt.receipt_sha256,
                 "account_complete": receipt.account_complete,
                 "execution_authority": receipt.execution_authority,
                 "admission": receipt.admission,
+                **(
+                    {"history_tail_closed": False, "order_writes": 0}
+                    if bootstrap_history
+                    else {}
+                ),
             }
         ).decode("ascii"),
         flush=True,
@@ -404,6 +416,7 @@ def main(arguments=None):
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--check-demo-connection", action="store_true")
     mode.add_argument("--observe-demo-current-account", metavar="INSTRUMENT")
+    mode.add_argument("--bootstrap-demo-history", metavar="INSTRUMENT")
     mode.add_argument("--serve", action="store_true")
     mode.add_argument("--configuration-intent-id")
     parser.add_argument("--resolve-configuration", action="store_true")
@@ -421,8 +434,13 @@ def main(arguments=None):
             return _check_installed_demo_connection(profile)
         if args.observe_demo_current_account is not None:
             package.need(args.expected_mode in (None, "demo"))
-            return _observe_installed_demo_current_account(
+            return _observe_installed_demo_account(
                 profile, args.observe_demo_current_account
+            )
+        if args.bootstrap_demo_history is not None:
+            package.need(args.expected_mode in (None, "demo"))
+            return _observe_installed_demo_account(
+                profile, args.bootstrap_demo_history, bootstrap_history=True
             )
         # FileIO.readline does not read beyond the startup frame into the
         # control channel. Everything after that frame must be EOF.

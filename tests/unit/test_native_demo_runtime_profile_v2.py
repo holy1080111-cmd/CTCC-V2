@@ -141,31 +141,42 @@ def physical0058_source_selector(monkeypatch):
     monkeypatch.setattr(selectors, "_source_roles_before_get_0056", witness)
     monkeypatch.setattr(selectors, "prepare_demo_config_reader_v2", Mock())
 
-    async def select():
-        return await selectors.select_configured_demo_source_identity_0058_v1(
+    async def select(*, history_bootstrap=False):
+        operation = (
+            selectors.select_configured_demo_history_identity_0058_v1
+            if history_bootstrap
+            else selectors.select_configured_demo_source_identity_0058_v1
+        )
+        return await operation(
             private_client=client,
             read_session=lease,
             instrument_ids=("BTC-USDT-SWAP",),
         )
 
     return SimpleNamespace(
-        calls=calls, backend=backend, client=client, factories=factories, select=select
+        calls=calls,
+        backend=backend,
+        client=client,
+        factories=factories,
+        lease=lease,
+        select=select,
     )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("history_bootstrap", [False, True])
 @pytest.mark.parametrize(
     "heads", [["0055"], ["0056"], ["0057"], ["0059"], ["0062"], [], ["0058", "0058"]]
 )
 async def test_physical0058_wrong_writer_head_refuses_before_roles_and_get(
-    physical0058_source_selector, heads
+    physical0058_source_selector, heads, history_bootstrap
 ):
     fixture = physical0058_source_selector
     fixture.backend.heads = heads
     with pytest.raises(
         selectors.NativeDemoCallerReadinessErrorV2, match="database_profile_refused"
     ):
-        await fixture.select()
+        await fixture.select(history_bootstrap=history_bootstrap)
     assert fixture.calls == [
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
         "SELECT version_num FROM public.alembic_version",
@@ -176,15 +187,16 @@ async def test_physical0058_wrong_writer_head_refuses_before_roles_and_get(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("history_bootstrap", [False, True])
 async def test_physical0058_wrong_role_witness_refuses_before_get(
-    physical0058_source_selector,
+    physical0058_source_selector, history_bootstrap
 ):
     fixture = physical0058_source_selector
     fixture.backend.roles = restricted_roles_fixture(profiles.DB0057)
     with pytest.raises(
         selectors.NativeDemoCallerReadinessErrorV2, match="0058_role_preflight_refused"
     ):
-        await fixture.select()
+        await fixture.select(history_bootstrap=history_bootstrap)
     assert fixture.calls[-1] == "role witness"
     fixture.client.account_config_selector_v2.assert_not_awaited()
     fixture.factories.frame_reader_engine.dispose.assert_awaited_once()
@@ -210,6 +222,8 @@ async def test_physical0058_current_selector_has_no_other_purpose(
         assert selection.source_roles_0058 is fixture.backend.roles
         assert selection.source_roles_0058.execution_authority is False
         assert selection.route_evidence.registered_site_proven is False
+        with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+            selectors._history_bootstrap_roles_0058(selection)
         with pytest.raises(
             selectors.NativeDemoCallerReadinessErrorV2, match="0056_source_required"
         ):
@@ -229,6 +243,44 @@ async def test_physical0058_current_selector_has_no_other_purpose(
             selectors._replay_configured_demo_identity_selection_v2(
                 selection, key=owner._SOURCE_KEY
             )
+    finally:
+        selection.close()
+
+
+@pytest.mark.asyncio
+async def test_physical0058_history_selector_is_bound_to_stopped_bootstrap(
+    physical0058_source_selector, monkeypatch, tmp_path
+):
+    fixture = physical0058_source_selector
+    selection = await fixture.select(history_bootstrap=True)
+    acquire = AsyncMock()
+    monkeypatch.setattr(history, "_acquire_native_history_source", acquire)
+    try:
+        assert fixture.calls[-2:] == ["role witness", "signed GET"]
+        assert (
+            selectors._history_bootstrap_roles_0058(selection) is fixture.backend.roles
+        )
+        assert selection.scope_config.expected_uid == "123"
+        assert selection.scope_config.expected_main_uid == "456"
+        with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+            _ = selection.source_roles_0058
+        with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+            selectors._runtime_selection_database_head_v2(selection, history_only=True)
+        with pytest.raises(selectors.NativeDemoCallerReadinessErrorV2):
+            selectors._controlled_identity_0056(selection)
+        for lease, bootstrap in [(fixture.lease, False), (object(), True)]:
+            with pytest.raises(
+                history.NativeHistorySourceError, match="original_selector"
+            ):
+                await history.acquire_configured_history_current_source_0056_v1(
+                    selection=selection,
+                    read_session=lease,
+                    private_client=fixture.client,
+                    raw_root=tmp_path / "raw",
+                    companion_root=tmp_path / "companion",
+                    bootstrap_only=bootstrap,
+                )
+        acquire.assert_not_awaited()
     finally:
         selection.close()
 
