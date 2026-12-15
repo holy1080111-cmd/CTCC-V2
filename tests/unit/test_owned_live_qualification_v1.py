@@ -14,8 +14,9 @@ from app.trade_qualification.native_continuation_guard_v1 import (
 )
 
 
-def test_all_four_physical_hooks_are_actual_plain_source_functions():
+def test_all_five_physical_hooks_are_actual_plain_source_functions():
     subject._NATIVE_GUARD()
+    assert len(subject.physical._API) == 5
     for name in subject.physical._API:
         call = getattr(subject, name)
         assert type(call) is FunctionType and call.__module__ == subject.__name__
@@ -72,6 +73,7 @@ async def test_every_physical_hook_refuses_forged_owner_even_with_actual_module_
         subject._replay_owned_live_qualification_v1,
         subject._consume_owned_live_qualification_v1,
         subject._verify_spent_live_final_dispatch_v1,
+        subject._initial_owned_live_qualification_facts_v1,
     ):
         with pytest.raises(subject.OwnedLiveQualificationError):
             call(owner, key=key)

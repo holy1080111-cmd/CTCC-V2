@@ -427,6 +427,8 @@ class CallgraphObservation:
         self.counting = False
         functions = {
             "qualified": q._qualified,
+            "initial_handoff": q._initial_owned_live_qualification_facts_v1,
+            "entry_replay": q.entry_proof.replay_native_entry_v1,
             "facts": physical._facts,
             "physical_gate": physical._require_physical_gate_v1,
             "final_clock": q.entry_proof.require_native_final_clock_v1,

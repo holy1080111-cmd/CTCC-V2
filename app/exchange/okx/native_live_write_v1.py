@@ -84,6 +84,7 @@ _API = (
     "_consume_owned_live_qualification_v1",
     "_verify_spent_live_final_dispatch_v1",
     "_inhibit_owned_live_qualification_v1",
+    "_initial_owned_live_qualification_facts_v1",
 )
 
 
@@ -1489,7 +1490,9 @@ async def submit_owned_live_fok_v1(owner):
     success = False
     try:
         api = _coordinator_api()
-        facts = _facts(owner, api)
+        initial = _api_call(api, 4, owner)
+        _check_facts(initial, api[0])
+        facts = initial
         ledger._factory(facts.session_factory, facts.role_pins)
         async with facts.session_factory() as session:
             transaction = await session.begin()

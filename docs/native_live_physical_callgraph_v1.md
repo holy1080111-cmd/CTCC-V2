@@ -33,6 +33,12 @@ second data/cash bounds, candidate, event, SL/TP, policy and Arm expiry remain
 unchanged. The stale-instrument negative waits six real seconds before its new
 account refresh and retains the original spec; it never retimes old data.
 
+The original coordinator completes one full replay of the committed intent
+before the physical submitter opens its first SQL transaction. The submitter
+checks the same call stack, owner, intent, current time, quote and Control,
+then consumes the one-use handoff. The complete proof is reopened under
+the SQL fence after the first await.
+
 At gate creation the physical submitter verifies the unique held SQL transaction
 before spending the qualification. It replays the current qualification once
 and checks the exact intent, deadline, account source and micro limits in the

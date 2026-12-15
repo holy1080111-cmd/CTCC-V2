@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, Context, Decimal, localcontext
 from pathlib import Path
 from threading import get_ident
+from types import BuiltinFunctionType
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import text
@@ -824,6 +825,49 @@ def _replay_owned_live_qualification_v1(owner, *, key):
     return record["facts"]
 
 
+def _initial_owned_live_qualification_facts_v1(owner, *, key):
+    """Read completed facts for the original submitter's first SQL transaction."""
+    _need(
+        key is physical._QUALIFICATION_SOURCE_KEY_V1
+        and type(owner) is OwnedLiveQualificationV1
+        and type(sys._getframe) is BuiltinFunctionType
+        and sys._getframe.__module__ == "sys"
+    )
+    call = sys._getframe(1)
+    _need(
+        call.f_code is physical._api_call.__code__
+        and call.f_globals is vars(physical)
+        and call.f_locals.get("owner") is owner
+        and call.f_locals.get("index") == 4
+    )
+    writer = call.f_back
+    _need(
+        writer is not None
+        and writer.f_code is physical.submit_owned_live_fok_v1.__code__
+        and writer.f_globals is vars(physical)
+        and writer.f_locals.get("owner") is owner
+    )
+    caller = writer.f_back
+    record = _QUALIFIED.get(owner)
+    _need(
+        caller is not None
+        and caller.f_code is _ENTRY_RUN_BODY_SOURCE_V1.__code__
+        and caller.f_globals is globals()
+        and type(record) is dict
+        and record["spent"] is False
+        and record["revoked"] is False
+        and caller.f_locals.get("qualified") is owner
+        and caller.f_locals.get("session") is record["session"]
+        and caller.f_locals.get("final_facts") is record["facts"]
+    )
+    state = _session(record["session"], current=True)
+    _need(caller.f_locals.get("state") is state)
+    entry_proof.consume_completed_entry_for_initial_sql_v1(
+        owner, record, state, key=_ENTRY_PROOF_KEY_V1
+    )
+    return record["facts"]
+
+
 def _consume_owned_live_qualification_v1(owner, *, key):
     _need(key is physical._QUALIFICATION_SOURCE_KEY_V1)
     record, _ = _qualified(owner, spent=False)
@@ -1436,8 +1480,8 @@ async def run_owned_live_operator_once_v1(session):
         entry_proof.complete_native_entry_v1(
             session, qualified, key=_ENTRY_PROOF_KEY_V1
         )
-        # Completion replays the committed proof. The physical entry point
-        # then replays the sealed qualification before its first await.
+        # The physical entry point checks this same-stack completion before
+        # its first await, then independently replays under the held SQL fence.
         try:
             handle = await physical.submit_owned_live_fok_v1(qualified)
         except Exception as failure:

@@ -25,6 +25,31 @@ async def test_original_worker_prepares_proof_only_after_fixed_r7_and_seals_afte
     monkeypatch, tmp_path, market, record_property
 ):
     worker = WorkerFixture(monkeypatch, tmp_path, market)
+    physical = q.physical
+    synthetic_submit = physical.submit_owned_live_fok_v1
+    cache = physical._COORDINATOR_BINDINGS
+    initial = physical._API.index("_initial_owned_live_qualification_facts_v1")
+
+    async def foreign_submit(owner):
+        record = q._QUALIFIED[owner]
+        proof = q.entry_proof._PROOFS[q.entry_proof._SEALED[owner]]
+        assert proof["phase"] == "sealed" and record["spent"] is False
+        previous = cache[0]
+        try:
+            cache[0] = None
+            api = physical._coordinator_api()
+            # Confirm the real API can reach its genuine callback in this
+            # synthetic worker. The foreign submit frame must still refuse it.
+            physical._require_api_integrity_v2(api)
+            with pytest.raises(q.OwnedLiveQualificationError):
+                physical._api_call(api, initial, owner)
+        finally:
+            cache[0] = previous
+        assert proof["phase"] == "sealed"
+        assert record["spent"] is record["revoked"] is False
+        return await synthetic_submit(owner)
+
+    monkeypatch.setattr(physical, "submit_owned_live_fok_v1", foreign_submit)
     try:
         owner, handle = await q._ENTRY_RUN_BODY_SOURCE_V1(worker.session)
         assert handle is worker.state["physical_handle"]

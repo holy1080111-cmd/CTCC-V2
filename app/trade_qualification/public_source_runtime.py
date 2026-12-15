@@ -379,6 +379,17 @@ def _check_inputs(source, *, clock, report_id, instrument_id, barrier_completed_
         raise PublicSourceRuntimeError("public_source_scope_mismatch")
 
 
+def _public_tls_context():
+    # httpx trust_env and WS proxy settings do not protect an explicit
+    # ssl context from OpenSSL's ambient trust paths or key logging.
+    if any(
+        os.environ.get(name)
+        for name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE")
+    ):
+        raise PublicSourceRuntimeError("public_tls_environment_refused")
+    return ssl.create_default_context()
+
+
 def _new_owned_client(source, role):
     state = _state(source)
     _fence_v2_demo_transport(state)
@@ -410,7 +421,7 @@ def _new_owned_client(source, role):
             _V3_TIME_PHASES.pop(source, None)
         else:
             _require_v3_pre_market_phase(source)
-    context = ssl.create_default_context()
+    context = _public_tls_context()
     client = httpx.AsyncClient(
         verify=context, trust_env=False, follow_redirects=False, auth=None
     )
@@ -1037,7 +1048,7 @@ def _ws_options(source, started):
     if state["ws_claimed"] or started != utc_from_ns(state["last"]["utc_ns"]):
         raise PublicSourceRuntimeError("public_socket_already_claimed")
     state["ws_claimed"] = True
-    state["ws_context"] = ssl.create_default_context()
+    state["ws_context"] = _public_tls_context()
     _event(source, "ws_connect", {"endpoint": endpoint, "started": state["last"]})
     return {"ssl": state["ws_context"]}
 

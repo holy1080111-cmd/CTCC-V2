@@ -259,7 +259,9 @@ running from that same release first so the exporter can hold its runtime lock.
 Use `ETH-USDT-SWAP` to capture ETH instead. Add `-DryRun` to verify the installed
 release and runtime without creating private directories or making a request.
 The capture makes one anonymous attempt at the fixed Global OKX public REST and
-WebSocket origins. It opens no account or database. The success result gives
+WebSocket origins. The collector refuses a nonempty `SSL_CERT_FILE`,
+`SSL_CERT_DIR` or `SSLKEYLOGFILE` before opening either connection. It opens
+no account or database. The success result gives
 the snapshot, receipt and raw journal locations. Select the snapshot and
 receipt together in Analysis or Paper. Keep the raw journal for verification.
 Failed captures preserve any journal or files already written and withhold

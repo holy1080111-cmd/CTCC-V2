@@ -253,6 +253,7 @@ def complete_native_entry_v1(session, owner, *, key):
     try:
         replay_native_entry_v1(owner, record, state, key=key, completing=True)
         data["phase"] = "sealed"
+        data["initial_sql_ready"] = True
     except BaseException:
         data["phase"] = "burned"
         _SEALED.pop(owner, None)
@@ -329,6 +330,29 @@ def _time(state, proof, stamp):
     )
 
 
+def _fresh_entry_time(state, proof):
+    stamp = _coordinator()._stamp()
+    validate_stamps((state["last"].model_dump(), stamp.model_dump()))
+    state["last"] = stamp
+    _time(state, proof, stamp)
+    return utc_from_ns(stamp.utc_ns)
+
+
+def _require_entry_quote_age(quote, now):
+    q = _coordinator()
+    inspection = decode(
+        q.public.live_quote.inspect_live_executable_quote_v1(
+            quote.quote, current_time=now
+        ).receipt_json,
+        maximum=32768,
+    )
+    _need(inspection["profile_satisfied"] is True)
+    _need(
+        0 <= (now - quote.reference.source_time).total_seconds() <= 5
+        and 0 <= (now - quote.reference.received_at).total_seconds() <= 5
+    )
+
+
 def replay_native_entry_v1(owner, record, state, *, key, completing=False):
     q = _coordinator()
     _need(key is q._ENTRY_PROOF_KEY_V1 and record["revoked"] is False)
@@ -336,6 +360,7 @@ def replay_native_entry_v1(owner, record, state, *, key, completing=False):
     proof = _PROOFS.get(proof_owner)
     try:
         proof_owner, proof = _proof(owner, record, state, active=not completing)
+        proof.pop("initial_sql_ready", None)
         value = proof["value"]
         _need(record["facts"].intent_readback == proof["intent_readback"])
         _need(inputs.source is q.source)
@@ -374,23 +399,9 @@ def replay_native_entry_v1(owner, record, state, *, key, completing=False):
         _need(
             asyncio.current_task() is proof["task"] and not proof["task"].cancelling()
         )
-        stamp = q._stamp()
-        validate_stamps((state["last"].model_dump(), stamp.model_dump()))
-        state["last"] = stamp
-        now = utc_from_ns(stamp.utc_ns)
-        _time(state, proof, stamp)
+        now = _fresh_entry_time(state, proof)
         q.ledger._control(state["control"], value, now)
-        inspection = decode(
-            q.public.live_quote.inspect_live_executable_quote_v1(
-                quote.quote, current_time=now
-            ).receipt_json,
-            maximum=32768,
-        )
-        _need(inspection["profile_satisfied"] is True)
-        _need(
-            0 <= (now - quote.reference.source_time).total_seconds() <= 5
-            and 0 <= (now - quote.reference.received_at).total_seconds() <= 5
-        )
+        _require_entry_quote_age(quote, now)
         record["last_final_recheck_json"] = canonical(
             {
                 "schema": "ctcc.native_live.same_invocation_exact_entry_recheck.v1",
@@ -416,6 +427,37 @@ def replay_native_entry_v1(owner, record, state, *, key, completing=False):
         raise
 
 
+def consume_completed_entry_for_initial_sql_v1(owner, record, state, *, key):
+    """Check completion continuity only in the original pre-SQL call stack."""
+    q = _coordinator()
+    _need(
+        key is q._ENTRY_PROOF_KEY_V1
+        and record["spent"] is False
+        and record["revoked"] is False
+    )
+    _, proof = _proof(owner, record, state)
+    try:
+        _need(
+            proof.pop("initial_sql_ready", None) is True
+            and record["facts"].intent_readback == proof["intent_readback"]
+        )
+        quote = proof["last_native_quote"]
+        _need(
+            type(quote) is q.public.LiveEntryQuoteReplayV1
+            and quote.raw_inventory_sha256 == proof["current_inventory_sha256"]
+            and quote.original_packet_sha256 == proof["current_packet_sha256"]
+            and quote.quote == state["current_public"].quote
+            and quote.reference == state["current_public"].reference
+            and quote.original_publication_sha256 == sha(state["publication_json"])
+        )
+        now = _fresh_entry_time(state, proof)
+        q.ledger._control(state["control"], proof["value"], now)
+        _require_entry_quote_age(quote, now)
+    except BaseException:
+        proof["phase"] = "burned"
+        raise
+
+
 def require_native_final_clock_v1(owner, *, key):
     """One final clock check after heavy replay, directly before native IO."""
     q = _coordinator()
@@ -429,23 +471,8 @@ def require_native_final_clock_v1(owner, *, key):
     try:
         _need(proof.get("final_clock_used") is False)
         proof["final_clock_used"] = True
-        quote = proof["last_native_quote"]
-        stamp = q._stamp()
-        validate_stamps((state["last"].model_dump(), stamp.model_dump()))
-        state["last"] = stamp
-        _time(state, proof, stamp)
-        now = utc_from_ns(stamp.utc_ns)
-        inspected = decode(
-            q.public.live_quote.inspect_live_executable_quote_v1(
-                quote.quote, current_time=now
-            ).receipt_json,
-            maximum=32768,
-        )
-        _need(inspected["profile_satisfied"] is True)
-        _need(
-            0 <= (now - quote.reference.source_time).total_seconds() <= 5
-            and 0 <= (now - quote.reference.received_at).total_seconds() <= 5
-        )
+        now = _fresh_entry_time(state, proof)
+        _require_entry_quote_age(proof["last_native_quote"], now)
         return
     except BaseException:
         proof["phase"] = "burned"

@@ -269,6 +269,43 @@ async def test_forged_regional_plan_cannot_reach_direct_v2_collectors(
     assert "public_v2_attempted" not in state
 
 
+@pytest.mark.parametrize("transport", ["rest", "ws"])
+@pytest.mark.parametrize("variable", ["SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE"])
+def test_ambient_tls_override_refuses_before_owned_transport(
+    monkeypatch, transport, variable
+):
+    stamp_ns = 1_790_000_000_000_000_000
+    state = {
+        "plan": {
+            "schema_version": "ctcc.public.initial_runtime_plan.v1",
+            "rest_origin": runtime.quotes.BASE_URL,
+            "ws_origin": ws.PUBLIC_WS_URL,
+        },
+        "client_roles": set(),
+        "ws_claimed": False,
+        "last": {"utc_ns": stamp_ns},
+    }
+    monkeypatch.setattr(runtime, "_state", lambda _owner: state)
+    monkeypatch.setenv(variable, "synthetic-tls-override")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("TLS context or owned transport was created under an override")
+
+    monkeypatch.setattr(runtime.ssl, "create_default_context", forbidden)
+    monkeypatch.setattr(runtime.httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(runtime, "_event", forbidden)
+    owner = object()
+    with pytest.raises(
+        runtime.PublicSourceRuntimeError, match="^public_tls_environment_refused$"
+    ):
+        if transport == "rest":
+            runtime._new_owned_client(owner, "quote")
+        else:
+            runtime._ws_options(owner, runtime.utc_from_ns(stamp_ns))
+    assert os.environ[variable] == "synthetic-tls-override"
+    assert not state["client_roles"] and "ws_context" not in state
+
+
 @pytest.mark.parametrize("region", ["global", "us_au", "eea"])
 @pytest.mark.parametrize(
     "entry", ["client", "request", "ws", "owned_route", "ws_endpoint"]

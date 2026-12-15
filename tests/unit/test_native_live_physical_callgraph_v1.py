@@ -190,6 +190,31 @@ async def test_original_staged_worker_real_vendor_loopback_first_post_budget(
             assert observation.counter["ssl_write"] > 0
             assert observation.counter["raw_write"] > 0
             assert observation.counter["held_readback"] >= 2
+            phases = [name for name, _ in observation.events]
+            first_lock = phases.index("held_readback")
+            second_lock = phases.index("held_readback", first_lock + 1)
+            first_plaintext = phases.index("ssl_write")
+            assert observation.counter["initial_handoff"] == 1, report
+            assert phases[:first_lock].count("entry_replay") == 1, report
+            assert (
+                phases.index("entry_replay")
+                < phases.index("initial_handoff")
+                < first_lock
+            ), report
+            assert "entry_replay" in phases[first_lock + 1 : second_lock], report
+            assert phases.index("start_tls") < second_lock < first_plaintext, report
+            assert "entry_replay" in phases[second_lock + 1 : first_plaintext], report
+            write_starts = [
+                index
+                for index, name in enumerate(phases)
+                if name in ("ssl_write", "raw_write")
+            ]
+            for start, end in zip(
+                write_starts, [*write_starts[1:], len(phases)], strict=True
+            ):
+                write = phases[start + 1 : end]
+                assert "entry_replay" in write and "final_clock" in write, report
+                assert write.index("entry_replay") < write.index("final_clock"), report
         before = local["local_synthetic_http_posts"]
         with pytest.raises(ValueError):
             await q._ENTRY_RUN_BODY_SOURCE_V1(worker.session)

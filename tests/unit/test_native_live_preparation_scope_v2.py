@@ -397,7 +397,8 @@ def test_original_cell_rejects_malformed_or_changed_cache_lineage(mutation):
         elif mutation == "digest":
             cell[0] = (cached, Foreign())
         else:
-            cell[0] = ((api[0], (Foreign(),) * 4, api[2], api[3]), digest)
+            calls = (Foreign(),) * len(write._API)
+            cell[0] = ((api[0], calls, api[2], api[3]), digest)
         with pytest.raises(write.NativeLiveWriteError):
             write._coordinator_api()
         assert not invoked
