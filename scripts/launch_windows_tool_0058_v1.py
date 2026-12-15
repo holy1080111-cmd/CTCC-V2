@@ -359,7 +359,7 @@ def _check_installed_demo_connection(profile):
     return 0 if result["status"] == "SIGNED_CONFIG_OBSERVED" else 1
 
 
-def _observe_installed_demo_account(profile, instrument, *, bootstrap_history=False):
+def _observe_installed_demo_account(profile, instrument, *, operation="current"):
     from app.config.settings import Settings, get_settings
     from app.config.windows_tool_profile_0058_v1 import _private, build_profile_settings
 
@@ -368,15 +368,25 @@ def _observe_installed_demo_account(profile, instrument, *, bootstrap_history=Fa
         package.need(_private(profile) == selected)
         package.need(configure_process(profile, expected_mode="demo") == document)
         package.need(get_settings() == build_profile_settings(Settings, document))
-        if bootstrap_history:
+        if operation == "bootstrap":
             from app.demo_automation.native_history_source_0056_v1 import (
                 bootstrap_installed_demo_history_0058_v1 as observe,
             )
+
+            status = "MEASURED_HISTORY_GENESIS_OBSERVED"
+        elif operation == "verify-genesis":
+            from app.demo_automation.native_history_source_0056_v1 import (
+                verify_installed_demo_history_genesis_0058_v1 as observe,
+            )
+
+            status = "MEASURED_HISTORY_GENESIS_READBACK_VERIFIED"
         else:
+            package.need(operation == "current")
             from app.demo_automation.native_current_source_0056_v1 import (
                 observe_installed_current_account_0058_v1 as observe,
             )
 
+            status = "CURRENT_ACCOUNT_SOURCE_OBSERVED"
         receipt = asyncio.run(
             observe(instrument, profile=profile, profile_sha256=package.sha(selected))
         )
@@ -384,11 +394,7 @@ def _observe_installed_demo_account(profile, instrument, *, bootstrap_history=Fa
     print(
         package.canonical(
             {
-                "status": (
-                    "MEASURED_HISTORY_GENESIS_OBSERVED"
-                    if bootstrap_history
-                    else "CURRENT_ACCOUNT_SOURCE_OBSERVED"
-                ),
+                "status": status,
                 "database_head": receipt.database_head,
                 "receipt_sha256": receipt.receipt_sha256,
                 "account_complete": receipt.account_complete,
@@ -396,7 +402,7 @@ def _observe_installed_demo_account(profile, instrument, *, bootstrap_history=Fa
                 "admission": receipt.admission,
                 **(
                     {"history_tail_closed": False, "order_writes": 0}
-                    if bootstrap_history
+                    if operation != "current"
                     else {}
                 ),
             }
@@ -417,6 +423,7 @@ def main(arguments=None):
     mode.add_argument("--check-demo-connection", action="store_true")
     mode.add_argument("--observe-demo-current-account", metavar="INSTRUMENT")
     mode.add_argument("--bootstrap-demo-history", metavar="INSTRUMENT")
+    mode.add_argument("--verify-demo-history-genesis", metavar="INSTRUMENT")
     mode.add_argument("--serve", action="store_true")
     mode.add_argument("--configuration-intent-id")
     parser.add_argument("--resolve-configuration", action="store_true")
@@ -440,7 +447,12 @@ def main(arguments=None):
         if args.bootstrap_demo_history is not None:
             package.need(args.expected_mode in (None, "demo"))
             return _observe_installed_demo_account(
-                profile, args.bootstrap_demo_history, bootstrap_history=True
+                profile, args.bootstrap_demo_history, operation="bootstrap"
+            )
+        if args.verify_demo_history_genesis is not None:
+            package.need(args.expected_mode in (None, "demo"))
+            return _observe_installed_demo_account(
+                profile, args.verify_demo_history_genesis, operation="verify-genesis"
             )
         # FileIO.readline does not read beyond the startup frame into the
         # control channel. Everything after that frame must be EOF.

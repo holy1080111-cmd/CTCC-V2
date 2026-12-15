@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'ObserveDemoCurrentAccount', 'BootstrapDemoHistory', 'ExportAnalysisSnapshot', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
+    [ValidateSet('Plan', 'Stage', 'Install', 'Reinstall', 'Verify', 'Configure', 'Check', 'CheckDemoConnection', 'ObserveDemoCurrentAccount', 'BootstrapDemoHistory', 'VerifyDemoHistoryGenesis', 'ExportAnalysisSnapshot', 'Launch', 'RecoverConfiguration', 'Upgrade', 'Rollback')]
     [string] $Mode = 'Plan',
     [Parameter(Mandatory = $true)] [string] $PackageRoot,
     [string] $PackageIdentitySha256,
@@ -57,7 +57,7 @@ try {
         throw 'CTCC_STOP:CONFIGURATION_RECOVERY_MODE_REQUIRED'
     }
     $PromptDemoConnection = $Mode -eq 'CheckDemoConnection' -and -not $PSBoundParameters.ContainsKey('ProfileFile')
-    $DemoObservationModes = @('ObserveDemoCurrentAccount', 'BootstrapDemoHistory')
+    $DemoObservationModes = @('ObserveDemoCurrentAccount', 'BootstrapDemoHistory', 'VerifyDemoHistoryGenesis')
     if (($Mode -eq 'CheckDemoConnection' -or $Mode -in $DemoObservationModes) -and ($Tool -ne 'demo' -or (-not $PromptDemoConnection -and [string]::IsNullOrWhiteSpace($ProfileFile)))) {
         throw 'CTCC_STOP:DEMO_OBSERVATION_PROFILE_REQUIRED'
     }
@@ -129,6 +129,7 @@ try {
         'CheckDemoConnection' { '--check-demo-connection' }
         'ObserveDemoCurrentAccount' { '--observe-demo-current-account' }
         'BootstrapDemoHistory' { '--bootstrap-demo-history' }
+        'VerifyDemoHistoryGenesis' { '--verify-demo-history-genesis' }
         default { '--serve' }
     }
     $ReportTools = @('report-0063', 'report-0064')

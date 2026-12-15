@@ -245,6 +245,56 @@ async def test_single_source_membership_and_receipt_share_one_exact_replay(
     assert json.loads(result.receipt_json)["full_original_genesis_sources_replayed"]
 
 
+async def test_page_reuses_current_and_witness_hashes_only_within_its_replay(
+    monkeypatch,
+):
+    frames = originals(await original_chain(monkeypatch), count=2, witness_at={2: (1,)})
+    supplied = tuple(pages(frames, width=1))
+    baseline = replay(frames, supplied_pages=supplied)
+    original_measure = stream._chain_measure
+    calls = []
+
+    def measure(chain, **options):
+        calls.append(chain)
+        return original_measure(chain, **options)
+
+    monkeypatch.setattr(stream, "_chain_measure", measure)
+    assert replay(frames, supplied_pages=supplied).receipt_json == baseline.receipt_json
+    assert len(calls) == 3
+    assert all(
+        actual is expected
+        for actual, expected in zip(
+            calls, (frames[0].chain, frames[1].chain, frames[0].chain), strict=True
+        )
+    )
+    assert replay(frames, supplied_pages=supplied).receipt_json == baseline.receipt_json
+    assert len(calls) == 6
+
+
+@pytest.mark.parametrize("field", ("event_json", "db_recorded_at"))
+async def test_page_measure_recomputes_after_covered_bytes_or_metadata_change(
+    monkeypatch, field
+):
+    frames = originals(await original_chain(monkeypatch), count=1)
+    (page,) = pages(frames, width=1)
+    chain = frames[0].chain
+    _, ((measured,),) = stream._measure_page(page, retain=True)
+    before = measured.reread(chain)
+    point = chain[0]
+    target, changed = (
+        (point.event, point.event.event_json[:-1] + b" ")
+        if field == "event_json"
+        else (point, point.db_recorded_at + timedelta(microseconds=1))
+    )
+    original = getattr(target, field)
+    try:
+        object.__setattr__(target, field, changed)
+        assert measured.reread(chain) == stream._chain_measure(chain)
+        assert measured.reread(chain) != before
+    finally:
+        object.__setattr__(target, field, original)
+
+
 @pytest.mark.asyncio
 async def test_full_original32_then33_replays_every_raw_source_and_preserves_genesis(
     monkeypatch,

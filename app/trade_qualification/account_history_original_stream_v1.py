@@ -127,41 +127,72 @@ class OriginalHistoryStreamReplayV1:
         return False
 
 
-def _chain_measure(chain):
+@dataclass(frozen=True, slots=True, repr=False)
+class _PageChainMeasure:
+    chain: tuple
+    inputs: tuple
+    size: int
+    pin: str
+
+    def reread(self, chain):
+        # These inputs live only in the synchronous page consumer. Recompute
+        # if any field covered by the original chain hash has been replaced.
+        if chain is not self.chain:
+            return _chain_measure(chain)
+        for point, (event, original, body, packet, recorded) in zip(
+            chain, self.inputs, strict=True
+        ):
+            if (
+                point.event is not event
+                or event.event_json is not original
+                or event.raw_body is not body
+                or event.packet_payload is not packet
+                or point.db_recorded_at is not recorded
+            ):
+                return _chain_measure(chain)
+        return self.size, self.pin
+
+
+def _chain_measure(chain, *, retain=None):
     if type(chain) is not tuple or not 1 <= len(chain) <= journal.MAX_EVENTS:
         _deny("stream_original_chain_required")
     size, membership = 0, hashlib.sha256()
     for point in chain:
-        if (
-            type(point) is not journal.JournalReadback
-            or type(point.event) is not journal._JournalEvent
-        ):
+        if type(point) is not journal.JournalReadback:
+            _deny("stream_original_readback_required")
+        event, recorded = point.event, point.db_recorded_at
+        if type(event) is not journal._JournalEvent:
             _deny("stream_original_readback_required")
         # Readback timestamps are validated by the original verifier. A new
         # readback can be later; immutable event bytes and DB recording time
         # must still match when this original capture is used as a witness.
         raw_pins = []
-        for raw in (
-            point.event.event_json,
-            point.event.raw_body,
-            point.event.packet_payload,
-        ):
+        inputs = (event.event_json, event.raw_body, event.packet_payload)
+        for raw in inputs:
             if raw is not None and type(raw) is not bytes:
                 _deny("stream_original_bytes_required")
             size += 0 if raw is None else len(raw)
             if size > MAX_FRAME_BYTES:
                 _deny("stream_frame_byte_bound")
             raw_pins.append(None if raw is None else [len(raw), journal.digest(raw)])
-        if type(point.db_recorded_at) is not datetime:
+        if type(recorded) is not datetime:
             _deny("stream_original_readback_required")
-        membership.update(
-            journal.canonical([raw_pins, point.db_recorded_at.isoformat()])
-        )
+        membership.update(journal.canonical([raw_pins, recorded.isoformat()]))
         membership.update(b"\n")
+        if retain is not None:
+            retain.append((event, *inputs, recorded))
     return size, membership.hexdigest()
 
 
-def _frame_measure(frame):
+def _frame_chain_measure(chain, retain):
+    inputs = None if retain is None else []
+    size, pin = _chain_measure(chain, retain=inputs)
+    if retain is not None:
+        retain.append(_PageChainMeasure(chain, tuple(inputs), size, pin))
+    return size, pin
+
+
+def _frame_measure(frame, *, retain=None):
     if (
         type(frame) is not OriginalHistoryFrameV1
         or type(frame.batch) is not ObservationBatchReadback
@@ -170,12 +201,12 @@ def _frame_measure(frame):
         or len(frame.witnesses) >= observed.MAX_CAPTURES
     ):
         _deny("stream_exact_frame_required")
-    size, source_pin = _chain_measure(frame.chain)
+    size, source_pin = _frame_chain_measure(frame.chain, retain)
     witness_pins = []
     for witness in frame.witnesses:
         if type(witness) is not OriginalHistoryWitnessV1:
             _deny("stream_exact_witness_required")
-        original_size, original_pin = _chain_measure(witness.chain)
+        original_size, original_pin = _frame_chain_measure(witness.chain, retain)
         size += original_size
         if size > MAX_FRAME_BYTES:
             _deny("stream_frame_byte_bound")
@@ -198,6 +229,10 @@ def _frame_measure(frame):
 
 def original_history_page_sha256_v1(page):
     """Pure page identity; a matching hash grants no provenance/authority."""
+    return _measure_page(page)[0]
+
+
+def _measure_page(page, *, retain=False):
     if (
         type(page) is not OriginalHistoryPageV1
         or type(page.index) is not int
@@ -208,16 +243,19 @@ def original_history_page_sha256_v1(page):
         _deny("stream_exact_page_required")
     if page.previous_page_sha256 is not None:
         partition._hash(page.previous_page_sha256)
-    size, pins = 0, []
+    size, pins, measurements = 0, [], []
     for frame in page.frames:
-        frame_size, frame_pin = _frame_measure(frame)
+        chains = [] if retain else None
+        frame_size, frame_pin = _frame_measure(frame, retain=chains)
         size += frame_size
         if size > MAX_PAGE_BYTES:
             _deny("stream_page_byte_bound")
         pins.append(frame_pin)
+        if chains is not None:
+            measurements.append(tuple(chains))
     return journal.digest(
         journal.canonical([page.index, page.previous_page_sha256, pins])
-    )
+    ), measurements
 
 
 def _source(chain, scope):
@@ -257,7 +295,7 @@ def _retain_blockers(blockers, values, index_bytes):
     return used
 
 
-def _original_receipt(frame, document, scope, index):
+def _original_receipt(frame, document, scope, index, *, measured_witnesses=None):
     receipt = lifecycle._json(frame.batch.replay.receipt_json)
     if (
         frame.batch.event_sha256 != journal.digest(frame.batch.document_json)
@@ -280,8 +318,8 @@ def _original_receipt(frame, document, scope, index):
     ):
         _deny("stream_original_witness_binding_invalid")
     prior, last = [], 0
-    for witness, expected in zip(
-        frame.witnesses, anchor["verified_witnesses"], strict=True
+    for position, (witness, expected) in enumerate(
+        zip(frame.witnesses, anchor["verified_witnesses"], strict=True)
     ):
         number = witness.sequence
         if type(number) is not int or not last < number < document["sequence"]:
@@ -304,7 +342,12 @@ def _original_receipt(frame, document, scope, index):
         reference = _source(witness.chain, scope)
         if (
             observed.reference_document(reference) != old["reference"]
-            or _chain_measure(witness.chain)[1] != old["chain_sha256"]
+            or (
+                _chain_measure(witness.chain)[1]
+                if measured_witnesses is None
+                else measured_witnesses[position].reread(witness.chain)[1]
+            )
+            != old["chain_sha256"]
         ):
             _deny("stream_original_witness_source_changed")
         prior.append((witness.chain, reference))
@@ -569,10 +612,12 @@ def _replay_engine(
         page = yield
         if page is None:
             break
-        page_pin = original_history_page_sha256_v1(page)
+        page_pin, measurements = _measure_page(page, retain=True)
         if page.index != page_count or page.previous_page_sha256 != previous_page:
             _deny("stream_page_gap_or_reordered")
-        for frame in page.frames:
+        for frame, (current_measure, *measured_witnesses) in zip(
+            page.frames, measurements, strict=True
+        ):
             sequence += 1
             if sequence > through:
                 _deny("stream_extra_source_after_pinned_head")
@@ -597,7 +642,11 @@ def _replay_engine(
             if counts != tuple(anchor[name] for name in partition._COUNTS):
                 _deny("stream_original_cumulative_counts_changed")
             reference, facts, findings, original_blockers = _original_receipt(
-                frame, document, ledger_scope, index
+                frame,
+                document,
+                ledger_scope,
+                index,
+                measured_witnesses=measured_witnesses,
             )
             if reference.capture_id in captures:
                 _deny("stream_duplicate_original_capture")
@@ -642,7 +691,7 @@ def _replay_engine(
                 )
             finding_roots.update(journal.canonical([sequence, findings]))
             finding_roots.update(b"\n")
-            chain_size, chain_pin = _chain_measure(frame.chain)
+            chain_size, chain_pin = current_measure.reread(frame.chain)
             source_bytes += chain_size
             compact = {
                 "reference": observed.reference_document(reference),
@@ -758,6 +807,8 @@ def _replay_engine(
             )
         page_count += 1
         previous_page = page_pin
+        # Do not keep original source inputs when yielding to the next RPC.
+        del measurements, current_measure, measured_witnesses
     if sequence != through or previous_event != head:
         _deny("stream_incomplete_or_changed_pinned_head")
     if (

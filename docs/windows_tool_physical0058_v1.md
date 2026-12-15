@@ -230,6 +230,23 @@ evidence. A further bootstrap against an existing sequence one refuses. Use
 `-DryRun` to verify the package without opening a provider session or writing
 an observation.
 
+### Verify the committed first observation after a refusal
+
+Use the same installed Demo profile while stopped to independently replay
+an existing sequence one. This runs one signed account selection and
+rechecks the original database observation and its measured balance.
+
+```powershell
+.\scripts\Install-CTCC-0058.ps1 -Python $Python312 -Mode VerifyDemoHistoryGenesis -Tool demo -PackageRoot $ReleaseRoot -PackageIdentitySha256 $PackageIdentity -ProfileFile $DemoProfile -Instrument BTC-USDT-SWAP
+```
+
+`MEASURED_HISTORY_GENESIS_READBACK_VERIFIED` reports the SHA256 of a new
+private readback receipt. The receipt binds the original first batch and
+the unchanged stopped Control event. History and Control database writes
+are zero. Original acquisition evidence remains available for reconciliation.
+Complete history, custody and execution eligibility require their own evidence.
+Add `-DryRun` to verify the package locally.
+
 ### Export a public snapshot on Windows
 
 Run this from the installer for the exact installed release. Close any tool

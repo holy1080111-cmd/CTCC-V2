@@ -1528,14 +1528,35 @@ def test_installed_demo_diagnostic_withholds_result_if_profile_changes_during_re
 
 
 @pytest.mark.parametrize("expected_mode", ["demo", "live"])
-@pytest.mark.parametrize("bootstrap_history", [False, True])
+@pytest.mark.parametrize(
+    ("flag", "entrypoint", "status"),
+    [
+        (
+            "--observe-demo-current-account",
+            "observe_installed_current_account_0058_v1",
+            "CURRENT_ACCOUNT_SOURCE_OBSERVED",
+        ),
+        (
+            "--bootstrap-demo-history",
+            "bootstrap_installed_demo_history_0058_v1",
+            "MEASURED_HISTORY_GENESIS_OBSERVED",
+        ),
+        (
+            "--verify-demo-history-genesis",
+            "verify_installed_demo_history_genesis_0058_v1",
+            "MEASURED_HISTORY_GENESIS_READBACK_VERIFIED",
+        ),
+    ],
+)
 def test_installed_demo_observation_uses_the_selected_profile_under_lock(
     installed_demo_diagnostic,
     monkeypatch,
     tmp_path,
     capsys,
     expected_mode,
-    bootstrap_history,
+    flag,
+    entrypoint,
+    status,
 ):
     from app.config import settings as settings_config
     from app.demo_automation import native_current_source_0056_v1 as source
@@ -1558,21 +1579,15 @@ def test_installed_demo_observation_uses_the_selected_profile_under_lock(
         return receipt
 
     read = AsyncMock(side_effect=do_read)
-    if bootstrap_history:
-        monkeypatch.setattr(history, "bootstrap_installed_demo_history_0058_v1", read)
-    else:
-        monkeypatch.setattr(source, "observe_installed_current_account_0058_v1", read)
+    history_operation = flag != "--observe-demo-current-account"
+    monkeypatch.setattr(history if history_operation else source, entrypoint, read)
     result = launcher.main(
         [
             "--profile",
             str(diagnostic.path),
             "--expected-mode",
             expected_mode,
-            (
-                "--bootstrap-demo-history"
-                if bootstrap_history
-                else "--observe-demo-current-account"
-            ),
+            flag,
             "BTC-USDT-SWAP",
         ]
     )
@@ -1585,11 +1600,7 @@ def test_installed_demo_observation_uses_the_selected_profile_under_lock(
         read.assert_awaited_once()
         assert result == 0
         assert output == {
-            "status": (
-                "MEASURED_HISTORY_GENESIS_OBSERVED"
-                if bootstrap_history
-                else "CURRENT_ACCOUNT_SOURCE_OBSERVED"
-            ),
+            "status": status,
             "database_head": "0058",
             "receipt_sha256": "d" * 64,
             "account_complete": False,
@@ -1597,7 +1608,7 @@ def test_installed_demo_observation_uses_the_selected_profile_under_lock(
             "admission": "DENY",
             **(
                 {"history_tail_closed": False, "order_writes": 0}
-                if bootstrap_history
+                if history_operation
                 else {}
             ),
         }

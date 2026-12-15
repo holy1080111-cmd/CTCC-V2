@@ -1,6 +1,7 @@
 """Configured history observation boundaries without external exchange requests."""
 
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -9,6 +10,7 @@ import pytest
 from app.demo_automation import native_history_source_0056_v1 as source
 from app.domain.source_primitives import decode
 from app.trade_qualification import account_history_source_v1 as history
+from app.trade_qualification import account_original_balance_measurement_v1 as measured
 from app.trade_qualification import native_demo_control_owner_v2 as control_owner
 
 
@@ -152,8 +154,9 @@ async def test_history_uses_one_pinned_selection_and_withholds_changed_endpoint(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("bootstrap", [False, True])
 async def test_installed_history_publishes_only_after_unchanged_profile(
-    monkeypatch, tmp_path, changed
+    monkeypatch, tmp_path, changed, bootstrap
 ):
     profile = tmp_path / "tool-profile.json"
     settings = object()
@@ -163,31 +166,38 @@ async def test_installed_history_publishes_only_after_unchanged_profile(
     retain = Mock()
     monkeypatch.setattr(source, "_installed_source_settings_0058", require)
     monkeypatch.setattr(source, "_attempt", Mock(return_value=tmp_path))
-    monkeypatch.setattr(source, "_capture", capture)
+    if bootstrap:
+        monkeypatch.setattr(source, "_capture", capture)
+        observe = source.bootstrap_installed_demo_history_0058_v1
+        name = "db0058-measured-history-genesis.json"
+    else:
+        monkeypatch.setattr(source, "_read_committed_genesis_0058", capture)
+        observe = source.verify_installed_demo_history_genesis_0058_v1
+        name = "db0058-history-genesis-readback.json"
     monkeypatch.setattr(source, "_publish_history_receipt", publish)
     monkeypatch.setattr(source, "_retain_incomplete", retain)
     if changed:
-        with pytest.raises(
-            source.NativeHistorySource0056Error, match="bootstrap_refused"
-        ):
-            await source.bootstrap_installed_demo_history_0058_v1(
-                "BTC-USDT-SWAP", profile=profile, profile_sha256="a" * 64
-            )
+        with pytest.raises(source.NativeHistorySource0056Error, match="_refused"):
+            await observe("BTC-USDT-SWAP", profile=profile, profile_sha256="a" * 64)
         publish.assert_not_called()
-        retain.assert_called_once_with(tmp_path)
+        if bootstrap:
+            retain.assert_called_once_with(tmp_path)
+        else:
+            retain.assert_not_called()
     else:
-        result = await source.bootstrap_installed_demo_history_0058_v1(
+        result = await observe(
             "BTC-USDT-SWAP", profile=profile, profile_sha256="a" * 64
         )
         assert result.database_head == "0058" and result.admission == "DENY"
         assert result.account_complete is result.execution_authority is False
-        publish.assert_called_once_with(
-            tmp_path, capture.return_value, "db0058-measured-history-genesis.json"
-        )
+        publish.assert_called_once_with(tmp_path, capture.return_value, name)
         retain.assert_not_called()
-    capture.assert_awaited_once_with(
-        settings, "BTC-USDT-SWAP", tmp_path, bootstrap_only=True, physical_0058=True
-    )
+    if bootstrap:
+        capture.assert_awaited_once_with(
+            settings, "BTC-USDT-SWAP", tmp_path, bootstrap_only=True, physical_0058=True
+        )
+    else:
+        capture.assert_awaited_once_with(settings, "BTC-USDT-SWAP")
     assert require.call_count == 2
 
 
@@ -195,6 +205,111 @@ async def test_installed_history_publishes_only_after_unchanged_profile(
 def test_diagnostic_stops_before_append_requiring_original_checkpoint(revision):
     with pytest.raises(history.NativeHistorySourceError, match="checkpoint_requires"):
         history._require_source_history_revision_0056(revision)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "main_uid", "stop_event", "absent_genesis"])
+async def test_history_readback_pins_committed_genesis_to_stopped_account(
+    monkeypatch, fault
+):
+    settings = object()
+    roles = object()
+    lease = Mock()
+    client = SimpleNamespace(pinned_read_session=Mock(return_value=nullcontext(lease)))
+    factories = SimpleNamespace(writer_factory=object())
+    origin = "https://openapi.okx.com"
+    selection = SimpleNamespace(
+        factories=factories,
+        source_roles_0058=roles,
+        current_plan=SimpleNamespace(
+            environment="demo",
+            expected_uid="123",
+            expected_main_uid="321",
+            settlement_currency="USDT",
+            origin=origin,
+        ),
+    )
+    scope = control_owner.LedgerScope(account_id="123", settlement_currency="USDT")
+    genesis = SimpleNamespace(
+        scope=scope,
+        first_batch_sha256="a" * 64,
+        source_sha256="b" * 64,
+        original_measurement=b"private original measurement",
+    )
+    reader = AsyncMock(
+        return_value=genesis,
+        side_effect=ValueError("no committed sequence one")
+        if fault == "absent_genesis"
+        else None,
+    )
+    balance = Mock(
+        return_value={
+            "environment": "demo",
+            "account_id": "123",
+            "main_uid": "654" if fault == "main_uid" else "321",
+            "settlement_currency": "USDT",
+            "origin": origin,
+        }
+    )
+    control = SimpleNamespace(
+        control=SimpleNamespace(
+            state=SimpleNamespace(revision=3),
+            event_sha256="c" * 64,
+            observed_at=datetime(2026, 12, 14, tzinfo=UTC),
+        ),
+        server_incarnation_sha256="d" * 64,
+        role_route_sha256="e" * 64,
+        writer_catalog=SimpleNamespace(native_definitions_sha256="f" * 64),
+    )
+    signed_selector = AsyncMock(return_value=selection)
+    collect = AsyncMock(side_effect=AssertionError("history capture attempted"))
+    dispose = AsyncMock()
+    monkeypatch.setattr(source, "OkxDemoPrivateRestClient", Mock(return_value=client))
+    monkeypatch.setattr(
+        source.selectors,
+        "_record",
+        Mock(return_value={"evidence": SimpleNamespace(binding_sha256="0" * 64)}),
+    )
+    monkeypatch.setattr(
+        source.selectors,
+        "select_configured_demo_source_identity_0058_v1",
+        signed_selector,
+    )
+    monkeypatch.setattr(control_owner, "_read_genesis", reader)
+    monkeypatch.setattr(measured, "_read", balance)
+    monkeypatch.setattr(source, "_observe_control", AsyncMock(return_value=control))
+    monkeypatch.setattr(
+        source,
+        "_readback_control",
+        Mock(side_effect=ValueError if fault == "stop_event" else None),
+    )
+    monkeypatch.setattr(source, "_dispose", dispose)
+    monkeypatch.setattr(
+        history, "acquire_configured_history_current_source_0056_v1", collect
+    )
+
+    if fault:
+        with pytest.raises(ValueError):
+            await source._read_committed_genesis_0058(settings, "BTC-USDT-SWAP")
+        lease.verify_current.assert_not_called()
+    else:
+        document = decode(
+            await source._read_committed_genesis_0058(settings, "BTC-USDT-SWAP")
+        )
+        assert document["measured_genesis_sha256"] == "b" * 64
+        assert document["first_batch_sha256"] == "a" * 64
+        assert document["selector_binding_sha256"] == "0" * 64
+        assert document["history_writes"] == document["order_writes"] == 0
+        assert document["admission"] == "DENY"
+        assert document["history_tail_closed"] is document["account_complete"] is False
+        assert "main_uid" not in document and "account_id" not in document
+        lease.verify_current.assert_called_once_with()
+    reader.assert_awaited_once_with(factories.writer_factory, scope)
+    signed_selector.assert_awaited_once_with(
+        private_client=client, read_session=lease, instrument_ids=("BTC-USDT-SWAP",)
+    )
+    collect.assert_not_called()
+    dispose.assert_awaited_once_with(selection, factories)
 
 
 def test_distinct_history_owner_is_refused_by_legacy_financial_consumer(monkeypatch):
