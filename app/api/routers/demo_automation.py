@@ -1,9 +1,21 @@
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 
 from app.api.security import require_ctcc_token
 from app.demo_automation import DemoAutomationBusyError, DemoAutomationSafetyError
+from app.demo_automation.native_g12_evidence_readout_v1 import (
+    NativeG12EvidenceReadoutV1,
+)
 from app.demo_automation.native_journal_models_v1 import (
     NativeJournalReadoutV1,
     NativeJournalReadoutV2,
@@ -98,6 +110,51 @@ async def native_journal(
             status_code=status.HTTP_409_CONFLICT,
             detail="native_demo_journal_unavailable",
         ) from None
+
+
+@router.get("/native/g12-evidence", response_model=NativeG12EvidenceReadoutV1)
+async def native_g12_evidence(
+    request: Request,
+    response: Response,
+    limit: int = Query(default=20, ge=1, le=20),
+    invocation_id: str | None = Query(default=None, pattern=r"^[a-f0-9]{32}$"),
+    attempt_id: str | None = Query(default=None, pattern=r"^[a-f0-9]{32}$"),
+    operator_token: str | None = Header(default=None, alias="X-CTCC-Token"),
+    _: None = Depends(require_ctcc_token),
+) -> NativeG12EvidenceReadoutV1:
+    await require_ctcc_token(operator_token)
+    response.headers["Cache-Control"] = "no-store"
+    keys = [key for key, _value in request.query_params.multi_items()]
+    if (
+        (attempt_id is not None and invocation_id is None)
+        or len(keys) != len(set(keys))
+        or set(keys) - {"limit", "invocation_id", "attempt_id"}
+    ):
+        raise HTTPException(status_code=422, detail="native_demo_g12_evidence_query")
+    try:
+        result = await safe_demo_automation.native_g12_evidence_readout_v1(
+            limit=limit,
+            invocation_id=invocation_id,
+            attempt_id=attempt_id,
+            operator_token=operator_token,
+        )
+    except HTTPException:
+        raise
+    except DemoAutomationBusyError:
+        raise HTTPException(
+            status_code=423, detail="native_demo_run_in_progress"
+        ) from None
+    except Exception:  # noqa: BLE001 -- do not expose credential, file or DB details.
+        raise HTTPException(
+            status_code=409, detail="native_demo_g12_evidence_unavailable"
+        ) from None
+    if invocation_id is not None and not result.entries:
+        raise HTTPException(
+            status_code=404,
+            detail="native_demo_g12_evidence_missing",
+            headers={"Cache-Control": "no-store"},
+        )
+    return result
 
 
 @router.post("/arm", response_model=DemoAutomationStatus)

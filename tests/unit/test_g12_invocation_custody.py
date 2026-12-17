@@ -7,12 +7,16 @@ from datetime import timedelta
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.domain.source_primitives import decode
+from app.domain.source_primitives import canonical, decode, sha
 from app.trade_evidence import g12_computational_proof_v1 as computation
 from app.trade_evidence import gates
+from app.trade_evidence.native_private_root_v2 import mkdir_private_evidence_child_v2
+from app.trade_qualification import account_native_proof_storage as account_storage
+from app.trade_qualification import g12_cold_readback_v1 as cold
 from app.trade_qualification import g12_invocation_custody as custody
 from app.trade_qualification import post_g12_public_runtime as runtime
 from app.trade_qualification.engine import evaluate_pre_evidence
+from tests.native_private_temp_v1 import _private_root_path
 from tests.unit.qualification_engine_fixtures import engine_inputs, engine_source
 from tests.unit.research.test_owned_public_runtime_v2 import policy as public_policy
 
@@ -450,3 +454,154 @@ def test_failed_publication_readback_cannot_start_capture(tmp_path, monkeypatch)
     )
     assert result.code == "public_v2_denied" and called == ["g12"]
     assert result.execution_authority is False
+
+
+@pytest.fixture(scope="module")
+def saved_g12_packet(tmp_path_factory):
+    base = _private_root_path(tmp_path_factory.mktemp("cold-g12"))
+    attempt_id = "a" * 32
+    root = base / attempt_id / "g12-evidence"
+    with account_storage._root_context(base) as directory:
+        mkdir_private_evidence_child_v2(directory, attempt_id)
+        with directory.child(attempt_id) as attempt:
+            mkdir_private_evidence_child_v2(attempt, "g12-evidence")
+    source, inputs, run = original()
+    claim = custody.prepare_g12_claim(
+        root,
+        source.market,
+        run,
+        inputs,
+        account_uid=inputs["risk_inputs"].account.account_id,
+        account_plan_sha256="a" * 64,
+    )
+    committed = replace(claim, db_claimed_at=source.evaluated_at - timedelta(seconds=1))
+    evidence = gates.publish_qualification_evidence(
+        root,
+        source.market,
+        run=run,
+        purpose="synthetic_test",
+        clock=Clock(source.evaluated_at),
+        **inputs,
+    )
+    publication = custody.prepare_g12_publication(committed, evidence, root)
+    row = {
+        "invocation_id": committed.invocation_id,
+        "environment": "demo",
+        "account_uid_sha256": committed.values["account_uid_sha256"],
+        "event_key": committed.values["event_key"],
+        "claim_json": committed.claim_json.decode("ascii"),
+        "claim_sha256": committed.claim_sha256,
+        "db_claimed_at": committed.db_claimed_at,
+        "publication_claim_sha256": committed.claim_sha256,
+        "publication_json": publication.publication_json.decode("ascii"),
+        "publication_sha256": publication.publication_sha256,
+        "db_recorded_at": evidence.receipt.completed_at + timedelta(milliseconds=1),
+    }
+    observed = source.evaluated_at + timedelta(days=1)
+    return row, observed, base, attempt_id, root / source.report_id
+
+
+@pytest.fixture
+def saved_g12(saved_g12_packet):
+    row, *inputs = saved_g12_packet
+    return row.copy(), *inputs
+
+
+def test_cold_g12_audits_exact_six_without_refreshing_the_old_deadline(saved_g12):
+    row, observed, base, attempt_id, path = saved_g12
+    result = cold.project_saved_g12(
+        row, uid_sha256=row["account_uid_sha256"], observed_at=observed
+    )
+    assert result.invocation_id == row["invocation_id"] != attempt_id
+    assert result.report_id == path.name
+    assert result.publication_sha256 == row["publication_sha256"]
+    original_bytes = (path / "report.json").read_bytes()
+    assert result.report_sha256 == sha(original_bytes)
+    assert cold.verify_saved_g12_files(result, base, attempt_id)
+    assert cold.verify_saved_g12_files(result, base, attempt_id)
+    assert not cold.verify_saved_g12_files(result, base, "../foreign")
+    assert not cold.verify_saved_g12_files(result, base, result.invocation_id)
+    changed_bytes = original_bytes.replace(b"synthetic_test", b"synthetic_Test", 1)
+    assert changed_bytes != original_bytes and len(changed_bytes) == len(original_bytes)
+    (path / "report.json").write_bytes(changed_bytes)
+    assert not cold.verify_saved_g12_files(result, base, attempt_id)
+    assert (path / "report.json").read_bytes() == changed_bytes
+    (path / "report.json").write_bytes(original_bytes)
+    assert cold.verify_saved_g12_files(result, base, attempt_id)
+    extra = path / "foreign.txt"
+    extra.write_bytes(b"Unexpected extra file")
+    try:
+        assert not cold.verify_saved_g12_files(result, base, attempt_id)
+    finally:
+        extra.unlink()
+    assert cold.verify_saved_g12_files(result, base, attempt_id)
+
+
+def test_cold_g12_same_path_with_exact_file_bytes_cannot_replace_original_root(
+    saved_g12,
+):
+    row, observed, base, attempt_id, path = saved_g12
+    result = cold.project_saved_g12(
+        row, uid_sha256=row["account_uid_sha256"], observed_at=observed
+    )
+    root = path.parent
+    backup = root.rename(root.with_name("original-attempt-evidence"))
+    try:
+        with account_storage._root_context(root.parent) as attempt:
+            mkdir_private_evidence_child_v2(attempt, root.name)
+        path.mkdir(mode=0o700)
+        for file in (backup / path.name).iterdir():
+            (path / file.name).write_bytes(file.read_bytes())
+        assert not cold.verify_saved_g12_files(result, base, attempt_id)
+    finally:
+        if root.exists():
+            root.rename(root.with_name("replacement-attempt-evidence"))
+        backup.rename(root)
+    assert cold.verify_saved_g12_files(result, base, attempt_id)
+
+
+def test_cold_g12_claim_only_remains_distinct_from_complete_custody(saved_g12):
+    row, observed, base, attempt_id, _ = saved_g12
+    for key in (
+        "publication_claim_sha256",
+        "publication_json",
+        "publication_sha256",
+        "db_recorded_at",
+    ):
+        row[key] = None
+    result = cold.project_saved_g12(
+        row, uid_sha256=row["account_uid_sha256"], observed_at=observed
+    )
+    assert result.publication_sha256 is None and result.published_at is None
+    assert result.report_sha256 is None
+    assert not cold.verify_saved_g12_files(result, base, attempt_id)
+
+
+@pytest.mark.parametrize(
+    "change", ("uid", "claim", "alias", "clock", "files", "purpose")
+)
+def test_cold_g12_rejects_unbound_or_inconsistent_saved_rows(saved_g12, change):
+    row, observed, _, _, _ = saved_g12
+    uid = row["account_uid_sha256"]
+    if change == "uid":
+        uid = "f" * 64
+    elif change == "claim":
+        row["claim_json"] += " "
+        row["claim_sha256"] = sha(row["claim_json"].encode("ascii"))
+    elif change == "alias":
+        row["publication_claim_sha256"] = None
+    elif change == "clock":
+        observed = row["db_claimed_at"]
+    else:
+        document = decode(row["publication_json"].encode("ascii"))
+        if change == "files":
+            document["file_sha256"]["report.json"] = "f" * 64
+        else:
+            document["execution_authority"] = True
+        raw = canonical(document)
+        row["publication_json"] = raw.decode("ascii")
+        row["publication_sha256"] = sha(raw)
+    with pytest.raises(
+        cold.SavedG12ReadbackError, match="^saved_g12_custody_unverified$"
+    ):
+        cold.project_saved_g12(row, uid_sha256=uid, observed_at=observed)

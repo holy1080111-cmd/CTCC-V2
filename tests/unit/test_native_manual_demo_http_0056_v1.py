@@ -1,6 +1,7 @@
 """Actual ASGI surface with inert action handler; no DB or exchange."""
 
-from datetime import date
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -62,6 +63,77 @@ async def test_manual_surface_has_only_exact_native_controls(monkeypatch):
         for path in manual._ROUTES:
             if path.endswith("arm-execute"):
                 assert (await client.post(path, json={})).status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("head", "ready", "expected_status"),
+    [
+        ("0056", True, 409),
+        ("0057", True, 200),
+        ("0058", True, 200),
+        ("0059", True, 200),
+        ("0062", True, 409),
+        ("0063", True, 409),
+        ("0058", False, 503),
+    ],
+)
+async def test_g12_dashboard_and_read_only_route_are_scoped_to_recovered_head(
+    monkeypatch, head, ready, expected_status
+):
+    from app.dashboard import native_manual_demo_0056_v1 as dashboard
+
+    instance = app(monkeypatch, ready=ready, head=head)
+    monkeypatch.setattr(
+        dashboard,
+        "get_settings",
+        lambda: SimpleNamespace(
+            okx_demo_allowed_symbol_list=["BTC-USDT-SWAP"],
+            okx_demo_max_leverage=20,
+            okx_demo_max_order_size_contracts=Decimal(1),
+            okx_demo_allow_order_writes=False,
+            okx_demo_auto_execution=False,
+            okx_ws_enabled=False,
+        ),
+    )
+    result = (
+        demo.NativeG12EvidenceReadoutV1(
+            database_head=head,
+            observed_at=datetime(2026, 11, 20, tzinfo=UTC),
+            entries=(),
+            truncated=False,
+        )
+        if expected_status == 200
+        else None
+    )
+    readout = AsyncMock(return_value=result)
+    monkeypatch.setattr(
+        demo.safe_demo_automation, "native_g12_evidence_readout_v1", readout
+    )
+    path = "/api/demo-automation/native/g12-evidence"
+    headers = {"X-CTCC-Token": TOKEN}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=instance), base_url="http://test"
+    ) as client:
+        response = await client.get("/dashboard")
+        assert response.status_code == (200 if ready else 503)
+        assert ('id="loadG12"' in response.text) is (expected_status == 200)
+        assert ('id="verifyG12"' in response.text) is (expected_status == 200)
+        assert (await client.post(path, headers=headers)).status_code == 405
+        if expected_status == 200:
+            assert (await client.get(path)).status_code == 401
+        readout.assert_not_awaited()
+        authenticated = await client.get(path, headers=headers)
+    assert authenticated.status_code == expected_status
+    if expected_status == 200:
+        assert authenticated.headers["cache-control"] == "no-store"
+        assert authenticated.json()["execution_authority"] is False
+        assert authenticated.json()["order_retry_authority"] is False
+        readout.assert_awaited_once_with(
+            limit=20, invocation_id=None, attempt_id=None, operator_token=TOKEN
+        )
+    else:
+        readout.assert_not_awaited()
 
 
 @pytest.mark.asyncio

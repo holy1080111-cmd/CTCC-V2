@@ -10,6 +10,7 @@ from app.api.security import require_ctcc_token
 from app.dashboard.native_manual_demo_0056_v1 import manual_demo_dashboard_0056_v1
 
 _CURRENT_RECONCILIATION = "/api/demo-automation/native/current-reconciliation"
+_G12_EVIDENCE = "/api/demo-automation/native/g12-evidence"
 _STOPPED_HEADS = ("0062", "0063")
 _RECOVERY_ROUTES = frozenset(
     {
@@ -20,6 +21,7 @@ _RECOVERY_ROUTES = frozenset(
         ("GET", "/api/demo-automation/status"),
         ("GET", "/api/demo-automation/history"),
         ("GET", "/api/demo-automation/native/journal"),
+        ("GET", _G12_EVIDENCE),
         ("POST", "/api/demo-automation/stop"),
         ("POST", "/api/demo-automation/emergency-stop"),
         ("POST", "/api/demo-automation/native/reconcile"),
@@ -48,6 +50,10 @@ async def _require_ready(request: Request):
     ):
         raise HTTPException(
             status_code=503, detail="native_manual_demo_recovery_unconfirmed"
+        )
+    if head == "0056" and request.url.path == _G12_EVIDENCE:
+        raise HTTPException(
+            status_code=409, detail="native_demo_g12_evidence_profile_required"
         )
     if head in ("0059", *_STOPPED_HEADS):
         observation_only = head in _STOPPED_HEADS
@@ -137,6 +143,7 @@ _ROUTES = {
     "/api/demo-automation/status": "GET",
     "/api/demo-automation/history": "GET",
     "/api/demo-automation/native/journal": "GET",
+    _G12_EVIDENCE: "GET",
     "/api/demo-automation/stop": "POST",
     "/api/demo-automation/emergency-stop": "POST",
     "/api/demo-automation/native/arm-execute": "POST",

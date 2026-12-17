@@ -407,6 +407,21 @@ class SafeDemoAutomation:
             self, limit=limit, operator_token=operator_token, version=version
         )
 
+    async def native_g12_evidence_readout_v1(
+        self, *, limit, invocation_id, attempt_id, operator_token
+    ):
+        from app.demo_automation.native_g12_evidence_readout_v1 import (
+            read_native_g12_evidence_v1,
+        )
+
+        return await read_native_g12_evidence_v1(
+            self,
+            limit=limit,
+            invocation_id=invocation_id,
+            attempt_id=attempt_id,
+            operator_token=operator_token,
+        )
+
     async def perform_native_action_v2(self, request, *, operator_token):
         if getattr(self.settings, "ctcc_native_only_lifespan_v1", False) is True:
             raise DemoAutomationSafetyError("native_only_dispatch_disabled")

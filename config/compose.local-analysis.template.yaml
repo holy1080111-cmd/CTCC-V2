@@ -119,7 +119,16 @@ services:
     cpus: "0.75"
     mem_limit: 768m
     healthcheck:
-      test: ["CMD-SHELL", "password=$$(cat /run/secrets/analysis_postgres_password) && test -n \"$$password\" && result=$$(PGSSLMODE=require PGPASSWORD=\"$$password\" psql -X -w -h 127.0.0.1 -U ctcc -d ctcc -tA -v ON_ERROR_STOP=1 -c 'SELECT 1') && test \"$$result\" = 1"]
+      test:
+        - CMD-SHELL
+        - >-
+          password=$$(cat /run/secrets/analysis_postgres_password)
+          && test -n "$$password"
+          && result=$$(PGPASSWORD="$$password" psql -X -w -tA -v ON_ERROR_STOP=1
+          -d "host=postgres hostaddr=127.0.0.1 port=5432 dbname=ctcc user=ctcc
+          sslmode=verify-full sslrootcert=/run/ctcc-postgres-tls/ca.pem gssencmode=disable"
+          -c 'SELECT 1')
+          && test "$$result" = 1
       interval: 10s
       timeout: 5s
       retries: 10

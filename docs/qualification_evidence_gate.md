@@ -84,6 +84,29 @@ frozen Linux full regression and matching CI result. Results are recorded in the
 local `reports/entry-acceptance-20260912` checkpoint receipts, not inferred from
 an earlier commit's acceptance.
 
+## Verify saved Demo G12 evidence after restart
+
+The manual Demo dashboard for DB0057, DB0058, and DB0059 includes **G12 報告核對**.
+Use **讀取近期報告** to list up to 20 G12 claims for the current signed Demo account.
+A claim appears even if the process ended before creating a reservation. The
+list distinguishes a claim with no publication from a recorded publication.
+
+To verify a saved publication, select its report and enter the 32-character
+attempt directory name directly above `g12-evidence` in the configured private
+evidence directory. The original manual operation result calls this attempt
+`invocation_id`. The selected G12 custody record has a distinct invocation ID.
+The verifier reads the original private root and checks all six filenames,
+formats and hashes against the immutable database record.
+
+The local API uses `GET /api/demo-automation/native/g12-evidence` and the
+`X-CTCC-Token` header. Use `limit` from 1 through 20 for recent claims. Set
+`invocation_id` to a G12 custody ID to read one claim. Add its `attempt_id` to
+reopen the six files. A missing or foreign custody ID returns 404. An
+unavailable database or account binding returns a refusal. The response groups
+files as `NO_PUBLICATION`, `NOT_READ`, `VERIFIED`, or
+`UNAVAILABLE_OR_CHANGED`. The readback is historical and carries no order
+or retry authority.
+
 ## Remaining implementation
 
 A full post-publication recheck still must request new market/account data,

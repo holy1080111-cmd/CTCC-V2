@@ -1473,7 +1473,7 @@ _OWN_RAW = _OWN_PATH.read_bytes()
 _KNOWN_SOURCE_HASHES = {
     "app/trade_qualification/demo_market_source_v4.py": "9d002d53e12e32186f5ec526a4ac4a00e00b7a0f9b479cdc09330155e749319e",
     "app/trade_qualification/account_current_source_v4.py": "d2d1bc4950c71c0cc70a7c101e0b3d86cb2ffac89d5bf7f5b6ea77b41c959068",
-    "app/trade_qualification/g12_invocation_custody.py": "941274a9df5d2528abd6ec4ad5a733806e633e396b7fa89a23a0483f2a9cd111",
+    "app/trade_qualification/g12_invocation_custody.py": "1d18d97a63810afee53afd25e2f55dda4defc2595ab0ecef9a25462eca25201a",
     "app/trade_qualification/owned_current_original_frame_v1.py": "73fc39319f3a0b5ab0a9972d556695cef396607b0d1dd3445ced4bf25fa99256",
     "app/database/repositories/public_runtime_bundle_custody.py": "dbfc8b8ea8f7ae24dc3e4a9fa40626a200631c234f09d7ebec425cbb7dff0941",
     "app/exchange/okx/private_rest.py": "456f13016afd51dc0ceb27f628fd8739c413493700f3cddbffb6a87d29c71730",

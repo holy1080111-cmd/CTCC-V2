@@ -286,19 +286,31 @@ def prepare_g12_publication(
         _deny("g12_custody_publication_invalid")
 
 
-def _read_exact_six(
+def _read_bound_six(
     root: Path,
-    receipt,
+    report_id: str,
     expected_root_sha256: str,
+    expected_hashes: tuple[tuple[str, str], ...],
     *,
+    expected_sizes: tuple[tuple[str, int], ...] | None = None,
     expected_packet: dict[str, bytes] | None = None,
+    read_only: bool = False,
 ) -> bool:
     """Read six files under one held, identity-checked native root context."""
     try:
-        storage._report_name(receipt.report_id)
+        storage._report_name(report_id)
         root = storage._root_path(root)
-        native = storage._windows_root if os.name == "nt" else storage._posix_root
-        with native(root) as directory:
+        if os.name == "nt" and read_only:
+            context = storage._windows_root(root, read_only=True)
+        else:
+            native = storage._windows_root if os.name == "nt" else storage._posix_root
+            context = native(root)
+        if (
+            len(expected_hashes) != len(_FILES)
+            or {name for name, _ in expected_hashes} != _FILES
+        ):
+            return False
+        with context as directory:
             root_identity = public_source_runtime._native_recheck_root_identity(root)
             if hasattr(directory, "fd"):
                 held = os.fstat(directory.fd)
@@ -309,7 +321,7 @@ def _read_exact_six(
                 != expected_root_sha256
             ):
                 return False
-            with directory.child(receipt.report_id) as report_directory:
+            with directory.child(report_id) as report_directory:
                 report_identity = public_source_runtime._native_recheck_root_identity(
                     report_directory.path
                 )
@@ -328,7 +340,7 @@ def _read_exact_six(
                     )
                     for name in storage.FILE_NAMES
                 }
-                storage._packet(receipt.report_id, packet)
+                storage._packet(report_id, packet)
                 if expected_packet is not None and (
                     type(expected_packet) is not dict
                     or set(expected_packet) != _FILES
@@ -337,9 +349,11 @@ def _read_exact_six(
                 ):
                     return False
                 if not all(
-                    sha(packet[item.name]) == item.sha256
-                    and len(packet[item.name]) == item.size_bytes
-                    for item in receipt.files
+                    sha(packet[name]) == digest for name, digest in expected_hashes
+                ):
+                    return False
+                if expected_sizes is not None and not all(
+                    len(packet[name]) == size for name, size in expected_sizes
                 ):
                     return False
                 return (
@@ -351,6 +365,27 @@ def _read_exact_six(
                     == root_identity
                 )
     except Exception:  # noqa: BLE001 -- tamper, alias or malformed PNG denies
+        return False
+
+
+def _read_exact_six(
+    root: Path,
+    receipt,
+    expected_root_sha256: str,
+    *,
+    expected_packet: dict[str, bytes] | None = None,
+) -> bool:
+    try:
+        files = tuple(receipt.files)
+        return _read_bound_six(
+            root,
+            receipt.report_id,
+            expected_root_sha256,
+            tuple((item.name, item.sha256) for item in files),
+            expected_sizes=tuple((item.name, item.size_bytes) for item in files),
+            expected_packet=expected_packet,
+        )
+    except Exception:  # noqa: BLE001 -- malformed receipt denies
         return False
 
 

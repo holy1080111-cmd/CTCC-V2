@@ -62,6 +62,9 @@ _SCRIPT = r"""
   let journalRevision = 0;
   let statusRevision = 0;
   let journalPending = null;
+  let g12Revision = 0;
+  let g12Busy = false;
+  const g12Id = /^[a-f0-9]{32}$/;
   const journalBlocked = () => journalPending !== 0;
   const positive = config.recovery_only ? [] : ['clearStop', 'initializeCounter', 'configureLeverage', 'armExecute', 'entryHold'];
   const token = () => el('token').value.trim();
@@ -80,6 +83,11 @@ _SCRIPT = r"""
     el('history').disabled = !auth;
     el('loadJournal').disabled = !auth || busy;
     el('journalSelection').disabled = !auth || busy;
+    if (config.g12_evidence_enabled) {
+      el('loadG12').disabled = !auth || busy || g12Busy;
+      el('g12Selection').disabled = el('g12Attempt').disabled = el('loadG12').disabled;
+      el('verifyG12').disabled = el('loadG12').disabled || !g12Id.test(el('g12Selection').value) || !g12Id.test(el('g12Attempt').value);
+    }
     el('uncertain').hidden = !uncertain;
     el('progress').textContent = busy ? '處理中，請保留此頁。停止與緊急停止仍可使用。' : '等待手動操作';
   }
@@ -338,6 +346,14 @@ _SCRIPT = r"""
   }
   function credentialsChanged() {
     clearJournal('尚未讀取本機紀錄，待處理數量未知。');
+    if (config.g12_evidence_enabled) {
+      g12Revision++;
+      g12Busy = false;
+      el('g12Selection').replaceChildren();
+      el('g12Attempt').value = '';
+      el('g12Message').textContent = '尚未讀取報告。';
+      el('g12Result').textContent = '';
+    }
     forgetStatus();
   }
   el('token').addEventListener('input',credentialsChanged);
@@ -379,6 +395,74 @@ _SCRIPT = r"""
     }
     update();
   });
+  if (config.g12_evidence_enabled) {
+    const g12Path = '/api/demo-automation/native/g12-evidence';
+    const g12States = {
+      NO_PUBLICATION: '只有開始紀錄',
+      NOT_READ: '已保存，檔案待核對',
+      VERIFIED: '六個檔案與收據相符',
+      UNAVAILABLE_OR_CHANGED: '檔案無法讀取或內容已變更'
+    };
+    async function readG12(verify) {
+      const id = el('g12Selection').value;
+      const attempt = el('g12Attempt').value;
+      if (busy || g12Busy || token().length < 32 || (verify && (!g12Id.test(id) || !g12Id.test(attempt)))) return;
+      const revision = ++g12Revision;
+      g12Busy = true;
+      el('g12Message').textContent = '讀取中。';
+      el('g12Result').textContent = '';
+      if (!verify) {
+        el('g12Selection').replaceChildren();
+        el('g12Attempt').value = '';
+      }
+      update();
+      try {
+        const path = verify ? g12Path + '?invocation_id=' + id + '&attempt_id=' + attempt : g12Path;
+        const payload = await request(path);
+        if (revision !== g12Revision) return;
+        if (!payload || payload.schema_version !== 'ctcc.native_g12_evidence_readout.v1'
+          || payload.source_authenticity_verified !== false || payload.execution_authority !== false
+          || payload.order_retry_authority !== false || !Array.isArray(payload.entries)
+          || payload.entries.length > 20 || typeof payload.truncated !== 'boolean'
+          || payload.entries.some(row => !g12Id.test(row.invocation_id)
+            || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(row.report_id)
+            || !Object.hasOwn(g12States, row.files))
+          || (verify && (payload.truncated || payload.entries.length !== 1 || payload.entries[0].invocation_id !== id))) {
+          throw Error('報告回覆不完整。');
+        }
+        if (verify) {
+          el('g12Message').textContent = g12States[payload.entries[0].files];
+          show('g12Result', payload.entries[0]);
+        } else {
+          const options = payload.entries.map(row => {
+            const option = document.createElement('option');
+            option.value = row.invocation_id;
+            option.textContent = row.report_id + ' · ' + g12States[row.files];
+            return option;
+          });
+          el('g12Selection').replaceChildren(...options);
+          el('g12Message').textContent = options.length ? (payload.truncated ? '顯示最新 20 筆。' : '請選取報告。') : '目前沒有本機報告。';
+        }
+      } catch (error) {
+        if (revision === g12Revision) el('g12Message').textContent = error.message;
+      } finally {
+        if (revision === g12Revision) { g12Busy = false; update(); }
+      }
+    }
+    el('loadG12').addEventListener('click', () => readG12(false));
+    el('verifyG12').addEventListener('click', () => readG12(true));
+    el('g12Selection').addEventListener('change', () => {
+      el('g12Attempt').value = '';
+      el('g12Message').textContent = '請輸入證據資料夾 ID。';
+      el('g12Result').textContent = '';
+      update();
+    });
+    el('g12Attempt').addEventListener('input', () => {
+      el('g12Message').textContent = '請核對六個檔案。';
+      el('g12Result').textContent = '';
+      update();
+    });
+  }
   el('history').addEventListener('click',async () => {
     try { show('result',await request('/api/demo-automation/history?limit=20')); el('resultMessage').textContent = '已讀取近期紀錄。'; }
     catch (error) { el('resultMessage').textContent = error.message; }
@@ -579,11 +663,12 @@ def _phrase(label, field, phrase):
 
 
 def render_manual_demo_dashboard_0056_v1(
-    settings, *, recovery_only=False, observation_only=False
+    settings, *, recovery_only=False, observation_only=False, g12_evidence_enabled=False
 ):
     if (
         type(recovery_only) is not bool
         or type(observation_only) is not bool
+        or type(g12_evidence_enabled) is not bool
         or (recovery_only and observation_only)
     ):
         raise ValueError("native_manual_dashboard_profile_invalid")
@@ -624,6 +709,17 @@ def render_manual_demo_dashboard_0056_v1(
         initialization = f"""<section class="card"><h2><span class="step">02</span>恢復與初始化</h2><p class="note">先用「讀取狀態」及「查找本機交易紀錄」確認復原狀態與待對帳數。首次使用時初始化風控計數器，再核對並清除停止。清除停止後仍為未 Arm。</p>{_phrase("初始化風控計數器", "counterPhrase", COUNTER_CONFIRMATION_V1)}<button id="initializeCounter" disabled>初始化一次</button><div class="separator"></div>{_phrase("清除停止", "clearPhrase", CLEAR_CONFIRMATION_V2)}<button id="clearStop" disabled>核對並清除停止</button></section>"""
         entry_controls = f"""<section class="card wide"><h2><span class="step">03</span>商品與風險設定</h2><p class="note">{mode_note} 本機設定的槓桿上限：{config["max_leverage"]}x，合約張數上限：{config["max_contracts"]}。</p><div class="fields"><label>永續合約<select id="instrument">{symbols}</select></label><label>進場策略<select id="strategy">{strategies}</select></label><label>合約張數<input id="contracts" inputmode="decimal" autocomplete="off" placeholder="依商品合約規格填入，例：1"></label><label>槓桿上限<select id="leverage">{leverage}</select></label></div>{_phrase("空倉時設定槓桿", "leveragePhrase", CONFIGURE_LEVERAGE_CONFIRMATION_V1)}<button id="configureLeverage" disabled>核對空倉並設定槓桿</button></section>
 <section class="card"><h2><span class="step">04</span>正常 Demo 開倉</h2><p class="note">通過完整驗證並成交後，保留原 TP／SL 的交易所保護，等待原保護出場。每次只授權一次進場，成交後撤銷進場權限；不會改價、加單或自動重送。</p>{_phrase("本次 Arm", "armPhrase", ARM_PHRASE)}{_phrase("本次執行", "executePhrase", EXECUTE_PHRASE)}{_phrase("保留原 TP／SL", "holdPhrase", PROTECTED_ENTRY_CONFIRMATION_V1)}<button id="entryHold" disabled>驗證開倉並保留原保護</button><details><summary>工程進出場驗收</summary><p class="note">此流程在成交並核對保護後，立即嘗試受控平倉，用於進出場驗收。</p><button id="armExecute" class="secondary" disabled>進出場驗收：成交後立即受控平倉</button></details><p id="progress" class="note" role="status">等待手動操作</p></section>"""
+    g12_tools = ""
+    if g12_evidence_enabled and not observation_only:
+        config["g12_evidence_enabled"] = True
+        g12_tools = """<section class="card"><h2>G12 報告核對</h2>
+<button id="loadG12" class="secondary" disabled>讀取近期報告</button>
+<label>報告<select id="g12Selection"></select></label>
+<label>證據資料夾 ID<input id="g12Attempt" class="phrase" autocomplete="off" spellcheck="false"
+ maxlength="32" placeholder="輸入 g12-evidence 的上一層資料夾名稱"></label>
+<button id="verifyG12" class="secondary" disabled>核對六個檔案</button>
+<p id="g12Message" class="note" role="status">尚未讀取報告。</p>
+<pre id="g12Result" aria-label="G12 檔案核對收據"></pre></section>"""
     script = (
         _OBSERVATION_SCRIPT
         if observation_only
@@ -643,6 +739,7 @@ def render_manual_demo_dashboard_0056_v1(
 <section class="card safety"><h2>安全控制</h2><p class="note">長時間執行中仍可操作。停止不會靜默平倉或取消既有保護。</p><button id="stop" class="secondary" disabled>停止並撤銷本機 Arm</button><div class="separator"></div>{_phrase("緊急停止", "emergencyPhrase", EMERGENCY_STOP_PHRASE)}<button id="emergencyStop" class="danger" disabled>緊急停止</button><p id="safetyMessage" class="note" role="status"></p><details><summary>查看停止回覆</summary><pre id="safetyResult"></pre></details></section>
 {entry_controls}
 <section class="card"><h2>未決結果對帳</h2><p class="note">送出後斷線或重新啟動，可先從本機找回交易，再讀取交易所核對。查詢與對帳不會重新送單。</p><button id="loadJournal" class="secondary" disabled>查找本機交易紀錄</button><p id="journalMessage" class="note" role="status">尚未讀取本機紀錄，待處理數量未知。</p><div id="configurationJournal" class="warning" hidden><strong>待復原的槓桿設定</strong><p id="configurationJournalState"></p><code id="configurationJournalId"></code><p>請保持停止並保留此設定意圖 ID。</p></div><label>選取交易<select id="journalSelection" disabled><option value="">請先查找本機交易紀錄</option></select></label><label>預留 ID<input id="reservation" class="phrase" autocomplete="off" spellcheck="false" maxlength="64" placeholder="請從原操作紀錄複製完整 64 字元 ID"></label><button id="reconcile" disabled>對帳此預留紀錄</button><p class="note">若查詢失敗，請保持停止；不可將無法讀取當成沒有持倉或未曾送出。</p></section>
+{g12_tools}
 <section class="card wide"><h2>操作結果</h2><p id="resultMessage" role="status">尚未送出操作。</p><pre id="result" aria-label="操作回覆"></pre></section></div>"""
     body += f"</main><script>{script}</script></body></html>"
     digest = lambda text: base64.b64encode(
@@ -670,6 +767,7 @@ async def manual_demo_dashboard_0056_v1(request: Request):
             None if head in ("0062", "0063") else get_settings(),
             recovery_only=head == "0059",
             observation_only=head in ("0062", "0063"),
+            g12_evidence_enabled=head in ("0057", "0058", "0059"),
         )
     except Exception:  # noqa: BLE001 -- no configured setting or secret may enter an error page.
         raise HTTPException(

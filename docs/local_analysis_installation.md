@@ -114,11 +114,14 @@ After first-time provisioning succeeds, start the checked project.
 docker --host "$DockerEngine" compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" up -d --wait --no-build
 ```
 
-PostgreSQL starts directly from the provisioned data volume. The API verifies
-the read-only profile, the image source, and the server, database, and role
-identities before recovering Paper. The API listens on a Unix socket. Its
-internal network with PostgreSQL and Redis has no external egress. A separate
-relay forwards requests from the published loopback port to the API socket.
+PostgreSQL starts directly from the provisioned data volume. Its Compose health
+check connects over loopback, verifies the certificate for `postgres` against
+the provisioned CA, and requires a successful `SELECT 1` in the dedicated database.
+The API verifies the read-only profile, the image source, and the server,
+database, and role identities before recovering Paper. The API listens on a Unix
+socket. Its internal network with PostgreSQL and Redis has no external egress.
+A separate relay forwards requests from the published loopback port to the API
+socket.
 
 The provisioned PostgreSQL server certificate is valid for 365 days and the
 CA certificate for 397 days. Paper verifies the server certificate chain

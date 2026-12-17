@@ -155,3 +155,69 @@ async def test_version_two_journal_is_explicit_and_authenticated(app, monkeypatc
         assert response_v2.json()["pending_leverage_configurations"] == []
         assert TOKEN not in response_v2.text
     assert calls == [{"limit": 20, "operator_token": TOKEN, "version": "2"}]
+
+
+@pytest.mark.asyncio
+async def test_g12_readout_get_is_authenticated_and_rejects_ambiguous_queries(
+    app, monkeypatch
+):
+    calls = []
+
+    async def readout(**kwargs):
+        calls.append(kwargs)
+        return routes.NativeG12EvidenceReadoutV1(
+            database_head="0058",
+            observed_at=datetime(2026, 11, 20, tzinfo=UTC),
+            entries=(),
+            truncated=False,
+        )
+
+    monkeypatch.setattr(
+        routes.safe_demo_automation, "native_g12_evidence_readout_v1", readout
+    )
+    path = "/api/demo-automation/native/g12-evidence"
+    invocation = "a" * 32
+    attempt = "b" * 32
+    headers = {"X-CTCC-Token": TOKEN}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        assert (await client.get(path)).status_code == 401
+        for query in (
+            "?limit=0",
+            "?limit=21",
+            "?invocation_id=../foreign",
+            f"?attempt_id={attempt}",
+            f"?invocation_id={invocation}&invocation_id={attempt}",
+            f"?uid=private&invocation_id={invocation}",
+        ):
+            assert (await client.get(path + query, headers=headers)).status_code == 422
+        assert not calls
+        result = await client.get(path + "?limit=2", headers=headers)
+        assert result.status_code == 200
+        assert result.headers["Cache-Control"] == "no-store"
+        assert result.json()["schema_version"] == "ctcc.native_g12_evidence_readout.v1"
+        assert result.json()["entries"] == []
+        assert result.json()["execution_authority"] is False
+        assert result.json()["order_retry_authority"] is False
+        assert result.json()["source_authenticity_verified"] is False
+        absent = await client.get(
+            path + f"?invocation_id={invocation}&attempt_id={attempt}", headers=headers
+        )
+        assert absent.status_code == 404
+        assert absent.json() == {"detail": "native_demo_g12_evidence_missing"}
+        assert TOKEN not in result.text + absent.text
+    assert calls == [
+        {
+            "limit": 2,
+            "invocation_id": None,
+            "attempt_id": None,
+            "operator_token": TOKEN,
+        },
+        {
+            "limit": 20,
+            "invocation_id": invocation,
+            "attempt_id": attempt,
+            "operator_token": TOKEN,
+        },
+    ]

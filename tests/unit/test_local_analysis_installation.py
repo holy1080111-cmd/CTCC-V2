@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -145,7 +146,21 @@ def test_rendered_compose_is_local_analysis_only(monkeypatch, tmp_path: Path) ->
         "unix_socket_directories=",
     ]
     assert postgres["secrets"] == ["analysis_postgres_password"]
-    assert "PGSSLMODE=require" in postgres["healthcheck"]["test"][1]
+    shell, healthcheck = postgres["healthcheck"]["test"]
+    assert shell == "CMD-SHELL"
+    healthcheck_args = shlex.split(healthcheck)
+    assert healthcheck_args[healthcheck_args.index("-d") + 1].split() == [
+        "host=postgres",
+        "hostaddr=127.0.0.1",
+        "port=5432",
+        "dbname=ctcc",
+        "user=ctcc",
+        "sslmode=verify-full",
+        "sslrootcert=/run/ctcc-postgres-tls/ca.pem",
+        "gssencmode=disable",
+    ]
+    assert healthcheck.endswith(" -c 'SELECT 1') && test \"$$result\" = 1")
+    assert "PGSSLMODE=" not in healthcheck
     assert postgres["volumes"] == [
         "postgres_data:/var/lib/postgresql/data",
         "postgres_tls:/run/ctcc-postgres-tls:ro",

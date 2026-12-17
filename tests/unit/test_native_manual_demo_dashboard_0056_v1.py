@@ -349,6 +349,119 @@ async def test_asgi_dashboard_is_guarded_by_actual_startup_flag(monkeypatch, rea
                 )
 
 
+def test_g12_browser_refresh_and_token_clear_drop_stale_report_locators():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the browser-script regression")
+    response = page.render_manual_demo_dashboard_0056_v1(
+        settings(), g12_evidence_enabled=True
+    )
+    script = re.search(r"<script>(.*?)</script>", response.body.decode(), re.DOTALL)[1]
+    probe = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const script = require('node:fs').readFileSync(0, 'utf8');
+const controls = new Map();
+const control = () => ({
+  value: '', disabled: false, events: {},
+  addEventListener(name, listener) { this.events[name] = listener; },
+  replaceChildren(...children) { this.children = children; this.value = children[0]?.value ?? ''; }
+});
+function get(id) {
+  if (!controls.has(id)) controls.set(id, control());
+  return controls.get(id);
+}
+const token = 't'.repeat(32);
+const reportA = 'a'.repeat(32);
+const reportB = 'b'.repeat(32);
+const attempt = 'c'.repeat(32);
+const path = '/api/demo-automation/native/g12-evidence';
+const calls = [];
+const replies = [];
+function packet(invocation, files) {
+  return {
+    schema_version: 'ctcc.native_g12_evidence_readout.v1',
+    source_authenticity_verified: false, execution_authority: false,
+    order_retry_authority: false, database_head: '0058',
+    observed_at: '2026-11-20T12:00:00Z', truncated: false, entries: [{
+      invocation_id: invocation, report_id: 'g12-synthetic-report',
+      instrument_id: 'BTC-USDT-SWAP', direction: 'long',
+      claimed_at: '2026-11-20T11:00:00Z', published_at: '2026-11-20T11:00:01Z',
+      db_recorded_at: '2026-11-20T11:00:02Z',
+      publication_sha256: 'd'.repeat(64), report_sha256: 'e'.repeat(64), files
+    }]
+  };
+}
+vm.runInNewContext(script, {
+  document: {getElementById: get, createElement: control},
+  fetch: async (url, options) => {
+    calls.push({url, method: options.method, token: options.headers['X-CTCC-Token']});
+    return {
+      ok: true,
+      headers: {get: () => 'application/json'},
+      text: async () => JSON.stringify(await replies.shift())
+    };
+  }
+});
+async function load(report) {
+  assert.equal(get('loadG12').disabled, false);
+  replies.push(report);
+  await get('loadG12').events.click();
+}
+function chooseAttempt() {
+  get('g12Attempt').value = attempt;
+  get('g12Attempt').events.input();
+  assert.equal(get('verifyG12').disabled, false);
+}
+(async () => {
+  assert.equal(get('loadG12').disabled, true);
+  get('token').value = token;
+  get('token').events.input();
+  await load(packet(reportA, 'NOT_READ'));
+  assert.equal(get('g12Selection').value, reportA);
+  chooseAttempt();
+  replies.push(packet(reportA, 'VERIFIED'));
+  await get('verifyG12').events.click();
+  assert.equal(JSON.parse(get('g12Result').textContent).files, 'VERIFIED');
+
+  await load(packet(reportB, 'NOT_READ'));
+  assert.equal(get('g12Selection').value, reportB);
+  assert.equal(get('g12Attempt').value, '');
+  assert.equal(get('g12Result').textContent, '');
+  assert.equal(get('verifyG12').disabled, true);
+
+  chooseAttempt();
+  let finish;
+  replies.push(new Promise(resolve => { finish = resolve; }));
+  const pending = get('verifyG12').events.click();
+  get('forget').events.click();
+  finish(packet(reportB, 'VERIFIED'));
+  await pending;
+  assert.equal(get('g12Selection').value, '');
+  assert.equal(get('g12Attempt').value, '');
+  assert.equal(get('g12Result').textContent, '');
+  assert.equal(get('loadG12').disabled, true);
+  assert.equal(get('verifyG12').disabled, true);
+  assert.deepEqual(calls, [
+    {url: path, method: 'GET', token},
+    {url: path + '?invocation_id=' + reportA + '&attempt_id=' + attempt, method: 'GET', token},
+    {url: path, method: 'GET', token},
+    {url: path + '?invocation_id=' + reportB + '&attempt_id=' + attempt, method: 'GET', token}
+  ]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(
+        [node, "-e", probe],
+        input=script,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 _PROTECTED_HOLD_DOM_PROBE = r"""
 const assert = require('node:assert/strict');
 const vm = require('node:vm');

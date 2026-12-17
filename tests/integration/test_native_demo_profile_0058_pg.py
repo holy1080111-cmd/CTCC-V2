@@ -1674,6 +1674,71 @@ async def test_actual0058_native_g12_custody_six_sessions_keep_real_head(
     assert result["database_head"] == "0058"
     assert len(result["stages"]) == 6
     assert {row["database_head"] for row in result["stages"]} == {"0058"}
+    # Reopen with no in-memory claim, publication, or execution owner. Keep the
+    # report visible even though no qualification reservation was ever made.
+    from app.demo_automation import native_g12_evidence_readout_v1 as audit
+    from app.domain.source_primitives import canonical, decode, sha
+    from app.trade_qualification.g12_invocation_custody import (
+        G12InvocationCustodyRepository,
+        G12InvocationPublication,
+    )
+    from tests.integration.test_g12_invocation_custody_repository import (
+        _claim,
+        _publication,
+    )
+
+    uid = "8170058"
+    uid_sha = sha(canonical(["demo", uid]))
+    repo = G12InvocationCustodyRepository(selected.writer_factory)
+    claim = await repo.claim(_claim(uid=uid_sha))
+    publication = _publication(claim)
+    document = decode(publication.publication_json, 8192)
+    document["file_sha256"]["report.json"] = document["report_sha256"]
+    raw = canonical(document)
+    stored = await repo.publication(
+        claim, G12InvocationPublication(claim.invocation_id, raw, sha(raw))
+    )
+    claim_only = await repo.claim(_claim(uid=uid_sha))
+    foreign = await repo.claim(_claim(uid=sha(canonical(["demo", "9170058"]))))
+
+    roles = await observe_restricted_native_roles_0056_witness_v1(
+        selected, source=ROOT, profile=profiles.DB0058
+    )
+    selection = SimpleNamespace(
+        factories=selected,
+        source_roles_0056=roles,
+        scope_config=SimpleNamespace(expected_uid=uid),
+    )
+    service = SimpleNamespace(
+        repository=SimpleNamespace(session_factory=selected.writer_factory)
+    )
+    rows, _, truncated = await audit._read_held(
+        selection, service, profiles.DB0058, None, 1
+    )
+    assert truncated is True
+    assert [row.invocation_id for row in rows] == [claim_only.invocation_id]
+    assert rows[0].publication_sha256 is None
+    rows, _, truncated = await audit._read_held(
+        selection, service, profiles.DB0058, claim.invocation_id, 20
+    )
+    assert truncated is False
+    assert len(rows) == 1 and rows[0].publication_sha256 == stored.publication_sha256
+    assert rows[0].report_sha256 == document["report_sha256"]
+    rows, _, _ = await audit._read_held(
+        selection, service, profiles.DB0058, foreign.invocation_id, 20
+    )
+    assert rows == ()
+    async with owner.connect() as connection:
+        assert tuple(
+            [
+                await connection.scalar(text("SELECT count(*) FROM public." + table))
+                for table in (
+                    "g12_invocation_claims",
+                    "g12_invocation_publications",
+                    "qualification_reservations",
+                )
+            ]
+        ) == (4, 2, 0)
     await record_custody_if_requested(result, case=request.node.name)
 
 
