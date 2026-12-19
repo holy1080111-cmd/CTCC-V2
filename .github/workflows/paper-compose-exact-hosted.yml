@@ -10,7 +10,7 @@ permissions:
 jobs:
   paper-compose:
     if: github.repository == 'holy1080111-cmd/CTCC-V2' && github.ref == 'refs/heads/work/ctcc-isolated-paper-compose-20261219'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - name: Check out the validation harness
@@ -25,11 +25,16 @@ jobs:
           ref: e4c7752418e1317deea8c4b34b89ddd45eb26ecd
           path: source
           persist-credentials: false
+      - name: Select the CPython 3.12 validation interpreter
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12.16'
+          architecture: x64
       - name: Install the locked validation runtime
         shell: bash
         run: |
           set -euo pipefail
-          python3.12 -m venv "$RUNNER_TEMP/paper-compose-python"
+          python -m venv "$RUNNER_TEMP/paper-compose-python"
           "$RUNNER_TEMP/paper-compose-python/bin/python" -I -m pip install \
               --isolated --disable-pip-version-check --require-hashes --only-binary=:all: \
               -r source/requirements/validation-linux-py312.lock

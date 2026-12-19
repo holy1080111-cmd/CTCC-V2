@@ -423,6 +423,20 @@ def measure(source, temp, result):
 
     label = f"{provision._LABEL_INSTALL}={install_id}"
     client = HostedDocker(root, {}, {})
+    result["stage"] = "docker_api_preflight"
+    versions = json.loads(
+        client.call("docker_version", "version", "--format", "{{json .}}")
+    )
+    engine_apis = [versions[role]["ApiVersion"] for role in ("Client", "Server")]
+    require(
+        all(re.fullmatch(r"[0-9]+\.[0-9]+", value) for value in engine_apis),
+        "invalid_docker_api_version",
+    )
+    result["docker_client_api"], result["docker_server_api"] = engine_apis
+    require(
+        all(tuple(map(int, value.split("."))) >= (1, 49) for value in engine_apis),
+        "docker_platform_inspect_unavailable",
+    )
     require(
         not client.call("fresh_runner", "container", "ls", "-aq"),
         "runner_has_containers",
