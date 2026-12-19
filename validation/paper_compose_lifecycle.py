@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException
+from time import monotonic, sleep
 from uuid import UUID
 
 _STATE = "/api/paper/runtime/state"
@@ -18,6 +19,21 @@ _READY = {
 }
 _MAX_RESPONSE_BYTES = 1_048_576
 _SYMBOL = "BTC-USDT-SWAP"
+_READY_WINDOW_SECONDS = 15
+_READY_RETRY_SECONDS = 0.25
+_READY_REQUEST_TIMEOUT_SECONDS = 2
+
+
+class _TransportFailure(RuntimeError):
+    def __init__(self, stage: str, error: OSError | HTTPException) -> None:
+        self.retryable = isinstance(error, (ConnectionError, TimeoutError))
+        error_number = getattr(error, "errno", None)
+        diagnostic = type(error).__name__
+        if type(error_number) is int:
+            diagnostic += f" errno={error_number}"
+        super().__init__(
+            f"Paper Compose lifecycle transport failure at {stage} ({diagnostic})"
+        )
 
 
 def _need(condition: bool, stage: str) -> None:
@@ -44,6 +60,7 @@ def _request(
     body: dict[str, str] | None = None,
     wrong_host: bool = False,
     html: bool = False,
+    timeout: float = 10,
 ):
     media_type = "text/html" if html else "application/json"
     headers = {"Connection": "close", "Accept": media_type}
@@ -60,7 +77,7 @@ def _request(
 
     # A direct connection does not read proxy settings or handle redirects.
     # Each call sends one request, including all mutations.
-    with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as connection:
+    with closing(HTTPConnection("127.0.0.1", port, timeout=timeout)) as connection:
         try:
             connection.connect()
             _need(connection.sock.getpeername() == ("127.0.0.1", port), stage)
@@ -74,10 +91,8 @@ def _request(
                     f"{stage} cache policy",
                 )
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
-        except (HTTPException, OSError):
-            raise RuntimeError(
-                f"Paper Compose lifecycle transport failure at {stage}"
-            ) from None
+        except (HTTPException, OSError) as error:
+            raise _TransportFailure(stage, error) from None
     _need(0 < len(raw) <= _MAX_RESPONSE_BYTES, f"{stage} response size")
     if html:
         return raw
@@ -87,6 +102,38 @@ def _request(
         raise RuntimeError(f"Paper Compose lifecycle invalid JSON at {stage}") from None
     _need(type(result) is dict, f"{stage} response object")
     return result
+
+
+def _wait_ready(port: int, stage: str) -> int:
+    deadline = monotonic() + _READY_WINDOW_SECONDS
+    attempts = 0
+    last_failure = None
+    while (remaining := deadline - monotonic()) > 0:
+        attempts += 1
+        try:
+            value = _request(
+                port,
+                stage,
+                "/readiness",
+                200,
+                timeout=min(_READY_REQUEST_TIMEOUT_SECONDS, remaining),
+            )
+        except _TransportFailure as error:
+            if not error.retryable:
+                raise
+            last_failure = error
+            delay = min(_READY_RETRY_SECONDS, deadline - monotonic())
+            if delay > 0:
+                sleep(delay)
+        else:
+            _need(
+                value == _READY and value["execution_authority"] is False,
+                f"{stage} response body",
+            )
+            return attempts
+    raise RuntimeError(
+        f"{last_failure or stage}; readiness deadline expired after {attempts} probes"
+    ) from None
 
 
 def _order(label: str, **additional: str) -> dict[str, str]:
@@ -137,11 +184,6 @@ def exercise(
     ).hex()
     sql_observations = 0
 
-    def check_ready():
-        _need(
-            _request(port, "readiness", "/readiness", 200) == _READY, "Paper readiness"
-        )
-
     def observe(stage: str, *, recovered: bool):
         nonlocal sql_observations
         value = _request(port, stage, _STATE, 200, token=token)
@@ -184,11 +226,11 @@ def exercise(
             body=body,
         )
 
+    readiness_attempts = {"initial": _wait_ready(port, "initial readiness")}
     dashboard = _request(port, "dashboard", "/dashboard/local-analysis", 200, html=True)
     _need(
         b"<title>CTCC " in dashboard and b'id="paper-section"' in dashboard, "dashboard"
     )
-    check_ready()
     _need(
         _request(port, "unauthenticated state denial", _STATE, 401)
         == {"detail": "invalid_ctcc_api_token"},
@@ -245,7 +287,7 @@ def exercise(
     )
 
     restart()
-    check_ready()
+    readiness_attempts["first_restart"] = _wait_ready(port, "first restart readiness")
     second, _, recovered = observe("first restart readback", recovered=True)
     _need(second != first and recovered == before_restart, "first restart")
 
@@ -301,7 +343,7 @@ def exercise(
     )
 
     restart()
-    check_ready()
+    readiness_attempts["second_restart"] = _wait_ready(port, "second restart readiness")
     third, state, restored = observe("second restart readback", recovered=True)
     _need(
         third not in (first, second)
@@ -316,6 +358,7 @@ def exercise(
         "synthetic_paper_orders": len(state.orders),
         "closed_positions": len(state.positions),
         "restarts": 2,
+        "readiness_probe_attempts": readiness_attempts,
         "stale_requests": stale,
         "independent_sql_observations": sql_observations,
         "initial_state_checksum": initial_checksum,

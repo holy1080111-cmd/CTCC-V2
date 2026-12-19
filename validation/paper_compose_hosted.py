@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from secrets import token_hex
 from unittest.mock import patch
@@ -74,6 +75,22 @@ async def read():
 
 
 asyncio.run(read())
+"""
+
+RELAY_PROBE = """\
+import json
+import sys
+from http.client import HTTPConnection, HTTPException
+
+connection = HTTPConnection("127.0.0.1", 8000, timeout=3)
+try:
+    connection.request("GET", "/readiness", headers={"Host": f"127.0.0.1:{sys.argv[1]}"})
+    with connection.getresponse() as response:
+        print(json.dumps({"status": response.status}))
+except (OSError, HTTPException) as error:
+    print(json.dumps({"transport": type(error).__name__, "errno": getattr(error, "errno", None)}))
+finally:
+    connection.close()
 """
 
 
@@ -333,6 +350,65 @@ class Stack:
                 }
         return observed
 
+    def readiness_diagnostics(self, states):
+        def backend():
+            self.compose(
+                "diagnose_api_uds",
+                "exec",
+                "-T",
+                "api",
+                "python",
+                "-I",
+                "-B",
+                "-m",
+                "scripts.local_analysis_ingress",
+                "--check-backend",
+            )
+            return {"status": 200}
+
+        def relay():
+            return json.loads(
+                self.compose(
+                    "diagnose_container_relay",
+                    "exec",
+                    "-T",
+                    "ingress",
+                    "python",
+                    "-I",
+                    "-B",
+                    "-c",
+                    RELAY_PROBE,
+                    str(PORT),
+                )
+            )
+
+        def host():
+            connection = HTTPConnection("127.0.0.1", PORT, timeout=3)
+            try:
+                connection.request("GET", "/readiness")
+                with connection.getresponse() as response:
+                    return {"status": response.status}
+            except (OSError, HTTPException) as exc:
+                return {
+                    "transport": type(exc).__name__,
+                    "errno": getattr(exc, "errno", None),
+                }
+            finally:
+                connection.close()
+
+        samples = {}
+        for service, layer, probe in (
+            ("api", "backend_uds", backend),
+            ("ingress", "container_tcp_relay", relay),
+            ("ingress", "host_loopback_port", host),
+        ):
+            if states.get(service, {}).get("status") == "running":
+                try:
+                    samples[layer] = probe()
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    samples[layer] = "unavailable"
+        return samples
+
     def cleanup(self):
         if Path(self.file).is_file():
             self.compose(
@@ -506,8 +582,11 @@ def measure(source, temp, result):
                 clean_stop=True,
             )
         except (OSError, RuntimeError, ValueError, KeyError):
+            result["completed_restarts"] = stack.restarts
             try:
-                result["failure_service_states"] = stack.failure_states()
+                states = stack.failure_states()
+                result["failure_service_states"] = states
+                result["failure_readiness_paths"] = stack.readiness_diagnostics(states)
             except (OSError, RuntimeError, ValueError, KeyError):
                 result["failure_service_states"] = "unavailable"
             raise
@@ -565,8 +644,8 @@ def main():
             label = str(exc)
             if re.fullmatch(r"[a-z][a-z0-9_]{0,100}", label):
                 result["failure_code"] = label
-        elif type(exc) is RuntimeError and re.fullmatch(
-            r"Paper Compose lifecycle [A-Za-z0-9 ()_-]{1,100}", str(exc)
+        elif isinstance(exc, RuntimeError) and re.fullmatch(
+            r"Paper Compose lifecycle [A-Za-z0-9 ()_:=,;-]{1,155}", str(exc)
         ):
             result["failure_code"] = str(exc)
     args.receipt.write_text(
