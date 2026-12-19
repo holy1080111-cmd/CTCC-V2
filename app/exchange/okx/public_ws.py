@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from decimal import Decimal
+from time import get_clock_info
 
 from websockets.asyncio.client import connect
 from websockets.protocol import State
@@ -38,6 +39,22 @@ def _is_current_ticker(
         )
         and event["bid"] <= event["ask"]
     )
+
+
+async def _wait_for_reconnect(stop: asyncio.Event, delay: float) -> None:
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    timeout = delay
+    while True:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=timeout)
+            return
+        except TimeoutError:
+            remaining = delay - (loop.time() - started_at)
+            if remaining <= 0:
+                return
+            # A timer can fire early. Wait across a clock tick without spinning.
+            timeout = max(remaining, 2 * get_clock_info("monotonic").resolution)
 
 
 class OkxPublicWebSocket:
@@ -163,10 +180,7 @@ class OkxPublicWebSocket:
                 self._connected = False
                 self._last_error = "websocket_disconnected"
                 logger.warning("okx_ws_disconnected retry_in=%s", delay)
-                try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
-                except TimeoutError:
-                    pass
+                await _wait_for_reconnect(self._stop, delay)
                 delay = min(delay * 2, maximum_delay)
 
     async def _consume(

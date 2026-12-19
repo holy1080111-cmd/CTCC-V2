@@ -2,11 +2,13 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from types import SimpleNamespace
 
 import pytest
 from websockets.asyncio.server import serve
 
 from app.config.settings import Settings
+from app.exchange.okx import public_ws
 from app.exchange.okx.public_ws import OkxPublicWebSocket
 
 
@@ -28,6 +30,32 @@ def test_subscription_args_are_complete() -> None:
         "books5",
     }
     assert all(item["instId"] == "BTC-USDT-SWAP" for item in args)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_wait_honors_elapsed_time_after_an_early_timeout(monkeypatch):
+    elapsed = 0.0
+    early_and_late = iter((0.093, 0.125))
+    timeouts = []
+
+    async def wait_for(waiter, *, timeout):
+        nonlocal elapsed
+        waiter.close()
+        timeouts.append(timeout)
+        elapsed = next(early_and_late)
+        raise TimeoutError
+
+    loop = SimpleNamespace(time=lambda: elapsed)
+    monkeypatch.setattr(
+        public_ws,
+        "asyncio",
+        SimpleNamespace(get_running_loop=lambda: loop, wait_for=wait_for),
+    )
+    await public_ws._wait_for_reconnect(asyncio.Event(), 0.1)
+
+    assert len(timeouts) == 2
+    assert timeouts[0] == 0.1
+    assert timeouts[1] >= 0.1 - 0.093
 
 
 def _ticker(*, symbol="BTC-USDT-SWAP", source=None, bid="100", ask="101"):
