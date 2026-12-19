@@ -1,0 +1,51 @@
+name: Exact isolated Paper Compose acceptance
+
+on:
+  push:
+    branches: [work/ctcc-isolated-paper-compose-20261219]
+
+permissions:
+  contents: read
+
+jobs:
+  paper-compose:
+    if: github.repository == 'holy1080111-cmd/CTCC-V2' && github.ref == 'refs/heads/work/ctcc-isolated-paper-compose-20261219'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the validation harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Check out the exact production source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e4c7752418e1317deea8c4b34b89ddd45eb26ecd
+          path: source
+          persist-credentials: false
+      - name: Install the locked validation runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3.12 -m venv "$RUNNER_TEMP/paper-compose-python"
+          "$RUNNER_TEMP/paper-compose-python/bin/python" -I -m pip install \
+              --isolated --disable-pip-version-check --require-hashes --only-binary=:all: \
+              -r source/requirements/validation-linux-py312.lock
+          "$RUNNER_TEMP/paper-compose-python/bin/python" -I -m pip check
+      - name: Provision and restart the exact Paper Compose project
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/paper-compose-python/bin/python" -I -B \
+              harness/validation/paper_compose_hosted.py "$GITHUB_WORKSPACE/source" \
+              "$RUNNER_TEMP/paper-compose-result.json"
+      - name: Preserve only the acceptance receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: paper-compose-e4c77524-${{ github.run_id }}
+          path: ${{ runner.temp }}/paper-compose-result.json
+          if-no-files-found: error
+          retention-days: 30
