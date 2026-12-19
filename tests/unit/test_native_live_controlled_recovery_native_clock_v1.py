@@ -36,9 +36,12 @@ from tests.unit.test_native_live_zero_close_oco_recovery_v1 import zero_oco_scen
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["filled_close", "zero_then_original_oco"])
 async def test_complete_lower_get_sequence_preserves_synthetic_flags_and_native_freshness(
-    tmp_path, kind
+    tmp_path, monkeypatch, kind
 ):
     """Measure exact ordered lower GET/readback sequence, not a private signer."""
+    # Keep synthetic records within the archive window while measuring real clocks.
+    fixture_epoch_ns = (_stamp().utc_ns // 1_000_000_000 - 30) * 1_000_000_000
+    monkeypatch.setattr(raw, "BASE", fixture_epoch_ns)
     zero_mode = kind == "zero_then_original_oco"
     intent, template, args = zero_oco_scenario() if zero_mode else scenario()
     root = _private_root_path(tmp_path)

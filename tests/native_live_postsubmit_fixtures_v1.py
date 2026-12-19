@@ -1,7 +1,6 @@
 """Synthetic raw DATA for pure Live math only; no transport/owner/signing proof."""
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from app.domain.native_live_intent_v1 import LiveIntentDataV1
@@ -36,7 +35,7 @@ def stamp(milliseconds):
 
 
 def intent():
-    deadline = datetime(2026, 11, 20, tzinfo=UTC) + timedelta(seconds=20)
+    deadline = utc_from_ns(stamp(20_000).utc_ns)
     raw = canonical(
         {
             "environment": "live",
