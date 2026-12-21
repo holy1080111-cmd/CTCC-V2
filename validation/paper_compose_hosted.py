@@ -10,7 +10,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from http.client import HTTPConnection, HTTPException
+from io import StringIO
 from pathlib import Path
 from secrets import token_hex
 from unittest.mock import patch
@@ -257,14 +259,16 @@ class Stack:
             timeout=210,
         )
 
-    def observe(self, provision):
+    def observe(self, provision, *, socket_replaced=False):
         names, started, mounts = {}, {}, set()
         for service in SERVICES:
             identity = self.compose("compose_identity", "ps", "--quiet", service)
             require(re.fullmatch(r"[0-9a-f]{64}", identity), "bad_service_identity")
             item = self.client.inspect("service_inspect", "container", identity)
+            labels = item["Config"]["Labels"]
             require(
-                item["Config"]["Labels"]["com.docker.compose.project"] == self.project,
+                labels["com.docker.compose.project"] == self.project
+                and labels["com.docker.compose.service"] == service,
                 "foreign_service",
             )
             state = item["State"]
@@ -331,9 +335,23 @@ class Stack:
             for name in mounts
         }
         if self.ids:
-            require(
-                names == self.ids and volumes == self.volumes, "runtime_objects_changed"
-            )
+            if socket_replaced:
+                socket_volume = self.project + "_analysis_socket"
+                require(
+                    set(names.values()).isdisjoint(self.ids.values())
+                    and volumes[socket_volume] != self.volumes[socket_volume]
+                    and all(
+                        volumes[name] == self.volumes[name]
+                        for name in volumes
+                        if name != socket_volume
+                    ),
+                    "recovery_volume_or_container_identity_failed",
+                )
+            else:
+                require(
+                    names == self.ids and volumes == self.volumes,
+                    "runtime_objects_changed",
+                )
             require(
                 all(started[name] != self.starts[name] for name in SERVICES),
                 "service_not_restarted",
@@ -367,6 +385,91 @@ class Stack:
             "redis_value_not_retained",
         )
         self.restarts += 1
+
+    def require_api_exit(self, identity, code, stage):
+        require(
+            self.client.call(stage, "container", "wait", identity, timeout=60)
+            == str(code),
+            stage,
+        )
+        state = self.client.inspect(stage, "container", identity)["State"]
+        require(
+            state["Status"] == "exited"
+            and state["ExitCode"] == code
+            and state["OOMKilled"] is False,
+            stage,
+        )
+
+    def recover_socket(self, provision, installation_cli):
+        api = self.ids["api"]
+        item = self.client.inspect("crash_target", "container", api)
+        labels = item["Config"]["Labels"]
+        require(
+            item["Id"] == api
+            and labels["com.docker.compose.project"] == self.project
+            and labels["com.docker.compose.service"] == "api"
+            and item["State"]["Running"] is True
+            and item["HostConfig"]["RestartPolicy"]["Name"] == "no",
+            "unowned_crash_target",
+        )
+
+        def run_recovery(exit_code):
+            with redirect_stdout(StringIO()) as output:
+                actual_exit = installation_cli(
+                    ["--recover-socket", str(self.client.root)]
+                )
+            require(actual_exit == exit_code, "unexpected_socket_recovery_exit")
+            return json.loads(output.getvalue())
+
+        require(
+            run_recovery(1)
+            == {"status": "REFUSED", "code": "recover_socket_project_not_detached"},
+            "attached_socket_recovery_not_refused",
+        )
+        self.client.call("crash_owned_api", "container", "kill", "--signal=KILL", api)
+        self.require_api_exit(api, 137, "api_crash_exit")
+        self.client.call("restart_with_stale_socket", "container", "start", api)
+        self.require_api_exit(api, 78, "stale_socket_startup_exit")
+        require(
+            json.loads(
+                self.client.call(
+                    "stale_socket_startup", "container", "logs", "--tail", "1", api
+                )
+            )
+            == {"status": "REFUSED", "code": "container_paper_socket_refused"},
+            "expected_stale_socket_startup_refusal_missing",
+        )
+
+        # Detach the killed process and the relay, preserving every volume.
+        self.compose("detach_crashed_project", "down", "--timeout", "30", timeout=150)
+        receipt = run_recovery(0)
+        require(
+            receipt
+            == {
+                "schema": "ctcc.paper58.docker_socket_recovery.v1",
+                "status": "STALE_SOCKET_VOLUME_REMOVED",
+                "source_commit": SOURCE_COMMIT,
+                "transient_volume_absent": True,
+                "durable_volume_identities_preserved": True,
+                "execution_authority": False,
+            },
+            "unexpected_socket_recovery_receipt",
+        )
+        self.up()
+        self.observe(provision, socket_replaced=True)
+        require(
+            self.redis("GET", self.redis_key) == self.redis_value,
+            "recovery_redis_value_not_retained",
+        )
+        return {
+            "attached_recovery_refused": True,
+            "crashed_api_exit": 137,
+            "stale_socket_startup_exit": 78,
+            "stale_socket_startup_code": "container_paper_socket_refused",
+            "recovery": receipt,
+            "socket_volume_replaced": True,
+            "redis_value_retained": True,
+        }
 
     def read_sql_checksum(self):
         return self.compose(
@@ -510,11 +613,12 @@ class Stack:
 def measure(source, temp, result):
     verify_product(source, temp)
     sys.path[:0] = [str(source), str(Path(__file__).resolve().parent)]
-    from paper_compose_lifecycle import exercise
+    from paper_compose_lifecycle import exercise, exercise_socket_recovery
 
     from scripts import inspect_paper58_docker_tls_v1 as tls
     from scripts import prepare_local_analysis_installation as installation
     from scripts import provision_paper58_docker_v1 as provision
+    from scripts import recover_paper58_docker_socket_v1 as recovery
     from scripts.paper58_container_provision_worker_v1 import _HBA
 
     docker = Path(shutil.which("docker") or "/missing").resolve()
@@ -578,6 +682,7 @@ def measure(source, temp, result):
         patch.object(installation, "_checked_root", check_fixture_root),
         patch.object(provision, "_Docker", HostedDocker),
         patch.object(tls, "_Docker", HostedDocker),
+        patch.object(recovery, "_Docker", HostedDocker),
     ):
         result["stage"] = "stock_preparation"
         expected = installation.prepare(host_port=PORT)
@@ -634,13 +739,22 @@ def measure(source, temp, result):
                 "redis_fixture_failed",
             )
             result["stage"] = "paper_lifecycle"
+            token = (root / "api_token").read_text("ascii")
             result["lifecycle"] = exercise(
                 f"http://127.0.0.1:{PORT}",
-                (root / "api_token").read_text("ascii"),
+                token,
                 lambda: stack.restart(receipt),
                 stack.read_sql_checksum,
             )
             require(stack.restarts == 2, "restart_count")
+            result["stage"] = "paper_socket_recovery"
+            result["socket_recovery"] = exercise_socket_recovery(
+                PORT,
+                token,
+                lambda: stack.recover_socket(receipt, installation.main),
+                stack.read_sql_checksum,
+                result["lifecycle"]["terminal_state_checksum"],
+            )
             result["stage"] = "stock_shutdown"
             stack.stop()
             result.update(

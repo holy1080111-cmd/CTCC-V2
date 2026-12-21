@@ -160,6 +160,53 @@ def _uuid(value: object, stage: str) -> str:
     raise RuntimeError(f"Paper Compose lifecycle invalid identifier at {stage}")
 
 
+def _installation_binding(token: str) -> str:
+    _need(re.fullmatch(r"[A-Za-z0-9_-]{48,128}", token) is not None, "token format")
+    return hmac.digest(
+        token.encode("ascii"), b"ctcc.paper.local_runtime_installation.v1", "sha256"
+    ).hex()
+
+
+def _observe(
+    port: int,
+    stage: str,
+    token: str,
+    binding: str,
+    read_sql_checksum,
+    *,
+    recovered: bool,
+):
+    from app.database.repositories.persistence import state_checksum
+    from app.domain.paper import PaperStateView
+
+    value = _request(port, stage, _STATE, 200, token=token)
+    _need(value.get("persistent") is True, f"{stage} persistence")
+    _need(value.get("recovered") is recovered, f"{stage} recovery")
+    actual_binding = value.get("installation_binding")
+    _need(
+        isinstance(actual_binding, str)
+        and actual_binding.isascii()
+        and hmac.compare_digest(actual_binding, binding),
+        f"{stage} installation binding",
+    )
+    runtime_id = _uuid(value.get("runtime_id"), stage)
+    try:
+        state = PaperStateView.model_validate(value.get("state"))
+        checksum = state_checksum(state)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            f"Paper Compose lifecycle invalid state at {stage}"
+        ) from None
+    database_checksum = read_sql_checksum()
+    _need(
+        isinstance(database_checksum, str)
+        and re.fullmatch(r"[0-9a-f]{64}", database_checksum) is not None
+        and hmac.compare_digest(database_checksum, checksum),
+        f"{stage} independent SQL checksum",
+    )
+    return runtime_id, state, checksum
+
+
 def exercise(
     base_url: str,
     token: str,
@@ -171,48 +218,20 @@ def exercise(
     restart must return after each restart is complete. read_sql_checksum must
     read the single persisted checksum through an independent SQL connection.
     """
-    from app.database.repositories.persistence import state_checksum
-    from app.domain.paper import PaperStateView
-
     origin = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})/?", base_url)
     _need(origin is not None, "loopback origin")
     port = int(origin.group(1))
     _need(1024 <= port <= 65535, "loopback port")
-    _need(re.fullmatch(r"[A-Za-z0-9_-]{48,128}", token) is not None, "token format")
-    binding = hmac.digest(
-        token.encode("ascii"), b"ctcc.paper.local_runtime_installation.v1", "sha256"
-    ).hex()
+    binding = _installation_binding(token)
     sql_observations = 0
 
     def observe(stage: str, *, recovered: bool):
         nonlocal sql_observations
-        value = _request(port, stage, _STATE, 200, token=token)
-        _need(value.get("persistent") is True, f"{stage} persistence")
-        _need(value.get("recovered") is recovered, f"{stage} recovery")
-        actual_binding = value.get("installation_binding")
-        _need(
-            isinstance(actual_binding, str)
-            and actual_binding.isascii()
-            and hmac.compare_digest(actual_binding, binding),
-            f"{stage} installation binding",
+        observed = _observe(
+            port, stage, token, binding, read_sql_checksum, recovered=recovered
         )
-        runtime_id = _uuid(value.get("runtime_id"), stage)
-        try:
-            state = PaperStateView.model_validate(value.get("state"))
-            checksum = state_checksum(state)
-        except (TypeError, ValueError):
-            raise RuntimeError(
-                f"Paper Compose lifecycle invalid state at {stage}"
-            ) from None
-        database_checksum = read_sql_checksum()
         sql_observations += 1
-        _need(
-            isinstance(database_checksum, str)
-            and re.fullmatch(r"[0-9a-f]{64}", database_checksum) is not None
-            and hmac.compare_digest(database_checksum, checksum),
-            f"{stage} independent SQL checksum",
-        )
-        return runtime_id, state, checksum
+        return observed
 
     def mutate(stage, path, status, generation, body=None):
         return _request(
@@ -364,4 +383,57 @@ def exercise(
         "initial_state_checksum": initial_checksum,
         "pre_restart_state_checksum": before_restart,
         "terminal_state_checksum": terminal,
+    }
+
+
+def exercise_socket_recovery(
+    port: int,
+    token: str,
+    recover: Callable[[], dict[str, object]],
+    read_sql_checksum: Callable[[], str],
+    expected_checksum: str,
+) -> dict[str, object]:
+    """Read back the exact ledger on both sides of the hosted recovery."""
+    binding = _installation_binding(token)
+    before, _, checksum = _observe(
+        port, "precrash ledger", token, binding, read_sql_checksum, recovered=True
+    )
+    _need(checksum == expected_checksum, "precrash ledger identity")
+    recovery = recover()
+    readiness_attempts = _wait_ready(port, "socket recovery readiness")
+    after, _, checksum = _observe(
+        port, "recovered ledger", token, binding, read_sql_checksum, recovered=True
+    )
+    _need(
+        after != before and checksum == expected_checksum, "recovered ledger identity"
+    )
+    rejected = _request(
+        port,
+        "crashed runtime submit",
+        _ORDERS,
+        409,
+        method="POST",
+        token=token,
+        runtime_id=before,
+        body=_order("compose-paper-crashed-runtime"),
+    )
+    _need(rejected == {"detail": "paper_runtime_changed"}, "crashed runtime denial")
+    final, _, checksum = _observe(
+        port,
+        "postcrash stale write readback",
+        token,
+        binding,
+        read_sql_checksum,
+        recovered=True,
+    )
+    _need(
+        final == after and checksum == expected_checksum, "postcrash unchanged ledger"
+    )
+    return {
+        **recovery,
+        "readiness_probe_attempts": readiness_attempts,
+        "runtime_generation_changed": True,
+        "stale_request": 409,
+        "independent_sql_observations": 3,
+        "preserved_state_checksum": checksum,
     }
