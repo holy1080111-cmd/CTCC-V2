@@ -15,10 +15,10 @@ from pathlib import Path
 from secrets import token_hex
 from unittest.mock import patch
 
-SOURCE_COMMIT = "e4c7752418e1317deea8c4b34b89ddd45eb26ecd"
-SOURCE_TREE = "36f93c75e52b26d7a6bf6835d1d79c42c614038e"
-SOURCE_MANIFEST = "6eee331064a6d343c108dffd1bc7a6b446ad38b2cbbd411b79786ea3425eb42e"
-SOURCE_ARCHIVE = "d373b1beb97186d5a8560c922d594b0d0dbe369150d1f9cbb34f9509367eddab"
+SOURCE_COMMIT = "3e706608161340cf8402ccf0b287d6f29a3f4c36"
+SOURCE_TREE = "5085352a39ba50ff0830b1cc569e76b459bbde72"
+SOURCE_MANIFEST = "324513aa58f6d5c41eeef3392b1ed56a21e9566304fa8892eb49a3abcd6bb281"
+SOURCE_ARCHIVE = "e18d53e39de888c7f7c6bbbc187257b677b6dd785ad2105f75b03cd929743844"
 BRANCH = "refs/heads/work/ctcc-isolated-paper-compose-20261219"
 SERVICES = ("api", "ingress", "postgres", "redis")
 VERIFIED_OFF = (
@@ -129,6 +129,58 @@ def verify_product(source, temp):
         SOURCE_COMMIT,
     )
     require(digest(path) == SOURCE_ARCHIVE, "wrong_product_archive")
+
+
+def verify_policy_refusal(client, label, temp, service, approved):
+    fixture = temp / "authentication-policy-fixture"
+    fixture.mkdir(mode=0o755)
+    path = fixture / "pg_hba.conf"
+    path.write_bytes(approved + b"# isolated source identity fixture\n")
+    path.chmod(0o444)
+    shell, options, launcher, name = service["entrypoint"]
+    (mount,) = service["tmpfs"]
+    result = subprocess.run(
+        (
+            *client.command,
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--label",
+            label,
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--user",
+            service["user"],
+            "--tmpfs",
+            mount,
+            "--mount",
+            f"type=bind,source={fixture},target=/run/ctcc-postgres-tls,readonly",
+            "--entrypoint",
+            shell,
+            service["image"],
+            options,
+            launcher.replace("$$", "$"),
+            name,
+            *service["command"],
+        ),
+        env=client.environment,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=25,
+    )
+    require(
+        result.returncode == 1
+        and result.stdout == b""
+        and result.stderr == b"CTCC_POSTGRES_AUTH_POLICY_REFUSED\n",
+        "unexpected_authentication_policy_result",
+    )
 
 
 class Stack:
@@ -460,8 +512,10 @@ def measure(source, temp, result):
     sys.path[:0] = [str(source), str(Path(__file__).resolve().parent)]
     from paper_compose_lifecycle import exercise
 
+    from scripts import inspect_paper58_docker_tls_v1 as tls
     from scripts import prepare_local_analysis_installation as installation
     from scripts import provision_paper58_docker_v1 as provision
+    from scripts.paper58_container_provision_worker_v1 import _HBA
 
     docker = Path(shutil.which("docker") or "/missing").resolve()
     require(docker.is_file() and docker.is_absolute(), "docker_missing")
@@ -523,6 +577,7 @@ def measure(source, temp, result):
         ),
         patch.object(installation, "_checked_root", check_fixture_root),
         patch.object(provision, "_Docker", HostedDocker),
+        patch.object(tls, "_Docker", HostedDocker),
     ):
         result["stage"] = "stock_preparation"
         expected = installation.prepare(host_port=PORT)
@@ -539,6 +594,20 @@ def measure(source, temp, result):
             )
             result["image"] = receipt["paper_image_id"]
             result["postgres_image"] = receipt["postgres_image_id"]
+            result["stage"] = "authentication_policy_inspection"
+            observed_tls = tls.inspect_tls(root)
+            require(
+                observed_tls["status"] == "PAPER_TLS_CURRENT"
+                and observed_tls["source_commit"] == SOURCE_COMMIT
+                and observed_tls["execution_authority"] is False,
+                "offline_authentication_policy_inspection",
+            )
+            result["offline_authentication_policy_verified"] = True
+            result["stage"] = "authentication_policy_refusal"
+            verify_policy_refusal(
+                client, label, temp, config["services"]["postgres"], _HBA
+            )
+            result["changed_authentication_policy_refused"] = True
             result["redis_image"] = redis = config["services"]["redis"]["image"]
             require(
                 re.fullmatch(r"redis:[a-z0-9.-]+@sha256:[0-9a-f]{64}", redis),
