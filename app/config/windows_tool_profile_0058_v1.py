@@ -7,7 +7,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from pydantic import TypeAdapter, ValidationError
+
 from app.config.settings import NATIVE_DEMO_RISK_PRESET_V1
+from app.domain.native_live_intent_v1 import Uid
 from app.domain.source_primitives import decode, demo_public_v2_route
 from scripts import windows_tool_0058_v1 as package
 
@@ -73,6 +76,7 @@ _LIVE = frozenset(
     }
 )
 _LIVE_RUNTIME_SCHEMA = "ctcc.native_live.private_runtime.v1"
+_LIVE_ACCOUNT_UID = TypeAdapter(Uid)
 _LIVE_ORIGINS = {
     "global": "https://openapi.okx.com",
     "eea": "https://eea.okx.com",
@@ -112,17 +116,20 @@ def verify_live_profile_binding(settings, runtime_raw):
     if runtime_raw is None:
         package.need(not _LIVE.intersection(settings))
         return
-    from app.exchange.okx.live_read_lease_v1 import _UID
-
     package.need(
         _LIVE.issubset(settings) and all(type(settings[name]) is str for name in _LIVE)
     )
-    package.need(
-        all(
-            _UID.fullmatch(settings[name]) is not None
-            for name in ("okx_live_expected_uid", "okx_live_expected_main_uid")
+    try:
+        _LIVE_ACCOUNT_UID.validate_python(
+            settings["okx_live_expected_uid"], strict=True
         )
-    )
+        _LIVE_ACCOUNT_UID.validate_python(
+            settings["okx_live_expected_main_uid"], strict=True
+        )
+    except ValidationError:
+        raise package.WindowsToolRefused(
+            "windows_tool_0058_live_binding_refused"
+        ) from None
     try:
         runtime = decode(runtime_raw, maximum=65536)
     except Exception:  # noqa: BLE001 -- do not disclose malformed private values.

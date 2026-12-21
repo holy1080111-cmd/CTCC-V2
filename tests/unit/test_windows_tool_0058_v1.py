@@ -494,6 +494,76 @@ def test_live_profile_reader_binds_local_uid_pins_and_manifest_route(
             profile.read_profile(profile_path)
 
 
+def test_configured_live_launch_binds_private_profile_before_loading_settings(tmp_path):
+    runtime_path = tmp_path / "live-runtime.json"
+    profile_path = tmp_path / "tool-profile.json"
+    runtime_raw = tool.canonical(
+        {"schema": profile._LIVE_RUNTIME_SCHEMA, "region": "global"}
+    )
+    runtime_path.write_bytes(runtime_raw)
+    data = {
+        "schema": profile.SCHEMA,
+        "package_root": str(tmp_path / "package"),
+        "package_identity_sha256": "a" * 64,
+        **document(
+            "live",
+            live_runtime={"path": str(runtime_path), "sha256": tool.sha(runtime_raw)},
+        ),
+    }
+    data["settings"].update(
+        _synthetic_live_profile_settings(profile._LIVE_ORIGINS["global"])
+    )
+    profile_path.write_bytes(tool.canonical(data))
+    # A new process exercises the cold import order that the desktop uses.
+    # Only private-file custody and package verification use fixture bytes.
+    probe = """
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+from app.config import settings as configuration
+from app.config import windows_tool_profile_0058_v1 as profile
+from scripts import launch_windows_tool_0058_v1 as launcher
+from scripts import windows_tool_0058_v1 as tool
+
+def deny_io(event, _):
+    if event in {"socket.connect", "socket.getaddrinfo", "subprocess.Popen"}:
+        raise AssertionError("settings loading attempted external I/O")
+
+sys.addaudithook(deny_io)
+fixture = Path(sys.argv[2])
+module_path = fixture.parent / "package/source/app/config/windows_tool_profile_0058_v1.py"
+assert configuration.get_settings.cache_info().currsize == 0
+with (
+    patch.object(profile, "__file__", str(module_path)),
+    patch.object(profile, "_private", Path.read_bytes),
+    patch.object(tool, "verify"),
+):
+    assert launcher.configure_process(fixture, expected_mode="live")["mode"] == "live"
+    settings = configuration.get_settings()
+    assert settings.okx_live_enabled and settings.trading_mode == "live"
+    assert settings.okx_live_expected_uid.get_secret_value() == "123456"
+    assert settings.okx_live_expected_main_uid.get_secret_value() == "789012"
+    assert not settings.live_trading
+    assert not settings.okx_live_allow_order_writes
+    assert not settings.okx_live_auto_execution
+"""
+    result = subprocess.run(
+        (sys.executable, "-I", "-B", "-c", probe, str(ROOT), str(profile_path)),
+        cwd=tmp_path,
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"}
+        },
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
 @pytest.mark.parametrize("setup", ["blank", "matching", "mismatched", "invalid_uid"])
 def test_live_wizard_validates_the_private_binding_before_creating_files(
     monkeypatch, tmp_path, setup, capsys
