@@ -258,7 +258,7 @@ def _native_probe():
     from pathlib import Path
 
     from scripts.evidence_json import read_evidence_json
-    from scripts.paper58_container_provision_worker_v1 import _require_mount
+    from scripts.paper58_container_provision_worker_v1 import _HBA, _require_mount
     from scripts.run_paper58_container_v1 import (
         _CA,
         _PROFILE,
@@ -337,23 +337,20 @@ def _native_probe():
                     == (owner, owner, mode)
                 )
                 states[name] = _file_state(info)
-            certificates = {
-                (tls_fd, "ca.pem", False): _read_regular(
-                    tls_fd, "ca.pem", 64 * 1024, private=False
-                ),
-                (tls_fd, "server.pem", False): _read_regular(
-                    tls_fd, "server.pem", 64 * 1024, private=False
-                ),
-                (profile_fd, _CA, True): _read_regular(
-                    profile_fd, _CA, 64 * 1024, private=True
-                ),
-                (profile_fd, _PROFILE, True): _read_regular(
-                    profile_fd, _PROFILE, 4096, private=True
-                ),
+            limits = {
+                (tls_fd, "ca.pem", False): 64 * 1024,
+                (tls_fd, "server.pem", False): 64 * 1024,
+                (tls_fd, "pg_hba.conf", False): 4096,
+                (profile_fd, _CA, True): 64 * 1024,
+                (profile_fd, _PROFILE, True): 4096,
             }
-            ca = certificates[(tls_fd, "ca.pem", False)]
-            server = certificates[(tls_fd, "server.pem", False)]
-            observed = read_evidence_json(certificates[(profile_fd, _PROFILE, True)])
+            inputs = {
+                (fd, name, private): _read_regular(fd, name, maximum, private=private)
+                for (fd, name, private), maximum in limits.items()
+            }
+            ca = inputs[(tls_fd, "ca.pem", False)]
+            server = inputs[(tls_fd, "server.pem", False)]
+            observed = read_evidence_json(inputs[(profile_fd, _PROFILE, True)])
             ca_sha = hashlib.sha256(ca).hexdigest()
             _need(
                 type(observed) is dict
@@ -363,7 +360,8 @@ def _native_probe():
                 and str(observed["port"]) == port
                 and _valid_digest(observed.get("ca_sha256"))
                 and observed["ca_sha256"] == ca_sha
-                and certificates[(profile_fd, _CA, True)] == ca
+                and inputs[(profile_fd, _CA, True)] == ca
+                and inputs[(tls_fd, "pg_hba.conf", False)] == _HBA
             )
             # The date verdict below is independent of signature/host checks.
             # This flag is used only by this offline evidence collector.
@@ -382,9 +380,11 @@ def _native_probe():
             )
             ca_start, ca_stop = dates(ca)
             server_start, server_stop = dates(server)
-            for (fd, name, private), prior in certificates.items():
-                maximum = 4096 if name == _PROFILE else 64 * 1024
-                _need(_read_regular(fd, name, maximum, private=private) == prior)
+            for (fd, name, private), maximum in limits.items():
+                _need(
+                    _read_regular(fd, name, maximum, private=private)
+                    == inputs[(fd, name, private)]
+                )
             _need(
                 set(os.listdir(tls_fd)) == set(tls_members)
                 and set(os.listdir(profile_fd)) == _PROFILE_MEMBERS

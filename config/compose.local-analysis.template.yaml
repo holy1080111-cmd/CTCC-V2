@@ -89,7 +89,26 @@ services:
   postgres:
     image: postgres:17-alpine@sha256:f02121de6f74d30d8a94cd1d9584125e2178d7e6c377d8130112d4e52d867995
     user: postgres
-    entrypoint: ["postgres"]
+    entrypoint:
+      - /bin/sh
+      - "-ceu"
+      - |
+        umask 077
+        set -C
+        source=/run/ctcc-postgres-tls/pg_hba.conf
+        policy=/run/ctcc-postgres-policy/pg_hba.conf
+        if ! {
+          test -f "$$source" &&
+          test ! -L "$$source" &&
+          head -c 4097 "$$source" > "$$policy" &&
+          printf '%s  %s\n' 'e30f12ad59158383049bfeb9a27446afd5f0f5eb845fc396652d429c8e1b5e81' "$$policy" | sha256sum -c - &&
+          chmod 0400 "$$policy"
+        } >/dev/null 2>&1; then
+          printf '%s\n' 'CTCC_POSTGRES_AUTH_POLICY_REFUSED' >&2
+          exit 1
+        fi
+        exec postgres "$$@"
+      - ctcc-postgres
     command:
       - "-D"
       - /var/lib/postgresql/data
@@ -104,7 +123,7 @@ services:
       - "-c"
       - ssl_key_file=/run/ctcc-postgres-tls/server.key
       - "-c"
-      - hba_file=/run/ctcc-postgres-tls/pg_hba.conf
+      - hba_file=/run/ctcc-postgres-policy/pg_hba.conf
       - "-c"
       - password_encryption=scram-sha-256
       - "-c"
@@ -114,6 +133,8 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - postgres_tls:/run/ctcc-postgres-tls:ro
+    tmpfs:
+      - /run/ctcc-postgres-policy:rw,noexec,nosuid,nodev,size=64k,uid=70,gid=70,mode=0700
     networks: [analysis_internal]
     restart: unless-stopped
     cpus: "0.75"

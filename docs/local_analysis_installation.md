@@ -114,9 +114,12 @@ After first-time provisioning succeeds, start the checked project.
 docker --host "$DockerEngine" compose --env-file "$Install\compose.env" --project-directory "$Install" -p "$Project" -f "$Install\compose.yaml" up -d --wait --no-build
 ```
 
-PostgreSQL starts directly from the provisioned data volume. Its Compose health
-check connects over loopback, verifies the certificate for `postgres` against
-the provisioned CA, and requires a successful `SELECT 1` in the dedicated database.
+At each start, PostgreSQL uses a private temporary copy of the provisioned
+client authentication policy. Compose checks the exact policy bytes before
+starting PostgreSQL. If the policy is missing or has changed, startup exits
+with `CTCC_POSTGRES_AUTH_POLICY_REFUSED`. Its Compose health check connects
+over loopback, verifies the certificate for `postgres` against the provisioned
+CA, and requires a successful `SELECT 1` in the dedicated database.
 The API verifies the read-only profile, the image source, and the server,
 database, and role identities before recovering Paper. The API listens on a Unix
 socket. Its internal network with PostgreSQL and Redis has no external egress.
@@ -130,9 +133,10 @@ Paper startup and keeps readiness from passing. Preserve the existing
 installation and volumes if this occurs. Docker TLS renewal remains pending.
 
 Use the read-only TLS inspector to see the installed CA and server certificate
-dates. The inspector uses one isolated container on the local Docker Desktop
-engine and works with the project stopped. Run it from the installer’s exact
-deployment checkout when that checkout includes the inspector.
+dates and verify the provisioned authentication policy. The inspector uses one
+isolated container on the local Docker Desktop engine and works with the project
+stopped. Run it from the installer’s exact deployment checkout when that checkout
+includes the inspector.
 
 ```powershell
 & $CtccPython -B -m scripts.inspect_paper58_docker_tls_v1 "$Install"
