@@ -22,7 +22,7 @@ jobs:
       - name: Check out the exact production source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 3e706608161340cf8402ccf0b287d6f29a3f4c36
+          ref: e1dd3614cdf1ddd427a3fb4ca2f2bb520a0a6d23
           path: source
           persist-credentials: false
       - name: Select the CPython 3.12 validation interpreter
@@ -50,7 +50,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: paper-compose-3e706608-${{ github.run_id }}
+          name: paper-compose-e1dd3614-${{ github.run_id }}
           path: ${{ runner.temp }}/paper-compose-result.json
           if-no-files-found: error
           retention-days: 30
