@@ -1,6 +1,7 @@
 """Run the unchanged Paper Compose runtime on a disposable GitHub Linux runner."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -17,10 +18,10 @@ from pathlib import Path
 from secrets import token_hex
 from unittest.mock import patch
 
-SOURCE_COMMIT = "e1dd3614cdf1ddd427a3fb4ca2f2bb520a0a6d23"
-SOURCE_TREE = "e6b071802ff8b9a59b17aab34be8a7d940994eaa"
-SOURCE_MANIFEST = "42d991b58f9b28428335748d2865254abc11b687540c2a1272d727ecfb5545dd"
-SOURCE_ARCHIVE = "7a54e0c463f929ce11137b6365ee9f5eba2ae967f8c8e37d36427bfdd0619b3c"
+SOURCE_COMMIT = "4b3d52e1a45d615fdf1fcdff1000b794d27169ac"
+SOURCE_TREE = "50c6a57463cc08d4f4c42bf04744228fa830f77a"
+SOURCE_MANIFEST = "098a6c64bace65aab7b9357ea90e41cedeea481809a54d664e79fb4e2a49a264"
+SOURCE_ARCHIVE = "97078f9e7e2f80ccf5a1c7e77d07a46925c399e45c861b21ca4274bc7a501da6"
 BRANCH = "refs/heads/work/ctcc-isolated-paper-compose-20261219"
 SERVICES = ("api", "ingress", "postgres", "redis")
 VERIFIED_OFF = (
@@ -42,8 +43,10 @@ PORT = 18100
 
 READ_SQL = """\
 import asyncio
+import base64
 import re
 import ssl
+import sys
 from pathlib import Path
 
 import asyncpg
@@ -55,13 +58,28 @@ async def read():
     url = make_url((root / "paper_owner_database_url").read_text("ascii"))
     assert url.host == "postgres" and url.port == 5432
     assert url.database == "ctcc_paper" and url.username == "ctcc_paper_owner"
-    tls = ssl.create_default_context(cafile=str(root / "pg-ca.pem"))
-    assert tls.check_hostname and tls.verify_mode == ssl.CERT_REQUIRED
-    db = await asyncpg.connect(
-        user=url.username, password=url.password, host=url.host, port=url.port,
-        database=url.database, ssl=tls, timeout=5, command_timeout=5,
+    old_ca = (
+        base64.b64decode(sys.argv[1], validate=True).decode("ascii")
+        if len(sys.argv) == 2
+        else None
     )
+    tls = (
+        ssl.create_default_context(cadata=old_ca)
+        if old_ca is not None
+        else ssl.create_default_context(cafile=str(root / "pg-ca.pem"))
+    )
+    assert tls.check_hostname and tls.verify_mode == ssl.CERT_REQUIRED
     try:
+        db = await asyncpg.connect(
+            user=url.username, password=url.password, host=url.host, port=url.port,
+            database=url.database, ssl=tls, timeout=5, command_timeout=5,
+        )
+    except ssl.SSLCertVerificationError:
+        assert old_ca is not None
+        print("OLD_CA_REFUSED")
+        return
+    try:
+        assert old_ca is None, "old CA accepted"
         async with db.transaction(readonly=True):
             assert await db.fetchval(
                 "SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()"
@@ -77,6 +95,42 @@ async def read():
 
 
 asyncio.run(read())
+"""
+
+READ_PUBLIC_CA = """\
+from base64 import b64encode
+from pathlib import Path
+
+print(b64encode(Path("/run/ctcc-paper-profile/pg-ca.pem").read_bytes()).decode("ascii"))
+"""
+
+INTERRUPT_AFTER_FIRST_PROMOTION = """\
+import hashlib
+import json
+import os
+import sys
+
+from scripts import renew_paper58_container_tls_v1 as renewal
+
+
+def observe_promotion(frame, event, arg):
+    if event == "exception":
+        os._exit(98)
+    if event == "return" and frame.f_locals["name"] == "ca.pem":
+        digest = hashlib.sha256(frame.f_locals["candidate"]).hexdigest()
+        print(json.dumps({"promoted_ca_sha256": digest}), flush=True)
+        os._exit(97)
+    return observe_promotion
+
+
+def trace_worker(frame, event, arg):
+    if event == "call" and frame.f_code is renewal._promote.__code__:
+        return observe_promotion
+    return None
+
+
+sys.settrace(trace_worker)
+raise SystemExit(renewal.main(sys.argv[1:]))
 """
 
 RELAY_PROBE = """\
@@ -259,7 +313,7 @@ class Stack:
             timeout=210,
         )
 
-    def observe(self, provision, *, socket_replaced=False):
+    def observe(self, provision, *, recreated=False, socket_replaced=False):
         names, started, mounts = {}, {}, set()
         for service in SERVICES:
             identity = self.compose("compose_identity", "ps", "--quiet", service)
@@ -273,6 +327,11 @@ class Stack:
             )
             state = item["State"]
             require(state["Running"] and not state["Restarting"], "service_not_running")
+            restart_policy = "no" if service == "api" else "unless-stopped"
+            require(
+                item["HostConfig"]["RestartPolicy"]["Name"] == restart_policy,
+                "stock_restart_policy_changed",
+            )
             if service != "ingress":
                 require(state["Health"]["Status"] == "healthy", "service_not_healthy")
             ports = item["NetworkSettings"]["Ports"] or {}
@@ -335,17 +394,16 @@ class Stack:
             for name in mounts
         }
         if self.ids:
-            if socket_replaced:
+            if recreated or socket_replaced:
                 socket_volume = self.project + "_analysis_socket"
                 require(
                     set(names.values()).isdisjoint(self.ids.values())
-                    and volumes[socket_volume] != self.volumes[socket_volume]
                     and all(
-                        volumes[name] == self.volumes[name]
+                        (volumes[name] != self.volumes[name])
+                        == (socket_replaced and name == socket_volume)
                         for name in volumes
-                        if name != socket_volume
                     ),
-                    "recovery_volume_or_container_identity_failed",
+                    "recreated_service_or_volume_identity_failed",
                 )
             else:
                 require(
@@ -386,7 +444,7 @@ class Stack:
         )
         self.restarts += 1
 
-    def require_api_exit(self, identity, code, stage):
+    def require_container_exit(self, identity, code, stage):
         require(
             self.client.call(stage, "container", "wait", identity, timeout=60)
             == str(code),
@@ -427,9 +485,9 @@ class Stack:
             "attached_socket_recovery_not_refused",
         )
         self.client.call("crash_owned_api", "container", "kill", "--signal=KILL", api)
-        self.require_api_exit(api, 137, "api_crash_exit")
+        self.require_container_exit(api, 137, "api_crash_exit")
         self.client.call("restart_with_stale_socket", "container", "start", api)
-        self.require_api_exit(api, 78, "stale_socket_startup_exit")
+        self.require_container_exit(api, 78, "stale_socket_startup_exit")
         require(
             json.loads(
                 self.client.call(
@@ -483,6 +541,204 @@ class Stack:
             "-c",
             READ_SQL,
         )
+
+    def renew_db_tls(self, provision, installation_cli, inspect_tls, interrupt=None):
+        def run_cli(action, expected_exit):
+            with redirect_stdout(StringIO()) as output:
+                exit_code = installation_cli([action, str(self.client.root)])
+            require(exit_code == expected_exit, "unexpected_tls_renewal_exit")
+            observation = json.loads(output.getvalue())
+            require(type(observation) is dict, "invalid_tls_renewal_receipt")
+            return observation
+
+        require(
+            run_cli("--renew-tls", 1)
+            == {"status": "REFUSED", "code": "renew_tls_project_not_detached"},
+            "attached_tls_renewal_not_refused",
+        )
+        old_ca = self.compose(
+            "read_old_public_ca",
+            "exec",
+            "-T",
+            "api",
+            "python",
+            "-I",
+            "-B",
+            "-c",
+            READ_PUBLIC_CA,
+        )
+        previous_ca = hashlib.sha256(
+            base64.b64decode(old_ca, validate=True)
+        ).hexdigest()
+        self.stop()
+        self.compose("detach_tls_project", "down", "--timeout", "30", timeout=150)
+        prior = inspect_tls(self.client.root)
+        require(
+            prior["status"] == "PAPER_TLS_CURRENT"
+            and prior["ca_sha256"] == previous_ca,
+            "tls_previous_ca_identity",
+        )
+        checkpoint = {}
+        if interrupt is not None:
+            checkpoint = interrupt(run_cli)
+            require(
+                run_cli("--renew-tls", 1)
+                == {"status": "REFUSED", "code": "paper58_tls_probe_refused"},
+                "interrupted_renewal_accepted_as_fresh",
+            )
+            checkpoint.update(self.require_pending_tls_start_refusal(provision))
+            checkpoint["fresh_renewal_after_interrupt_refused"] = True
+        flag = "--resume-tls-renewal" if checkpoint else "--renew-tls"
+        receipt = run_cli(flag, 0)
+        observed = inspect_tls(self.client.root)
+        require(
+            observed["status"] == "PAPER_TLS_CURRENT"
+            and observed["source_commit"] == SOURCE_COMMIT
+            and observed["execution_authority"] is False
+            and observed["ca_sha256"] != previous_ca
+            and observed["server_sha256"] != prior["server_sha256"]
+            and receipt
+            == {
+                "schema": "ctcc.paper58.docker_tls_renewal.v1",
+                "status": "PAPER_TLS_RENEWED",
+                "source_commit": SOURCE_COMMIT,
+                "previous_ca_sha256": previous_ca,
+                "ca_sha256": observed["ca_sha256"],
+                "server_sha256": observed["server_sha256"],
+                "server_not_after": observed["server_not_after"],
+                "durable_volume_identities_preserved": True,
+                "execution_authority": False,
+            },
+            "renewed_tls_identity_not_confirmed",
+        )
+        if checkpoint:
+            require(
+                observed["ca_sha256"] == checkpoint["promoted_ca_sha256"],
+                "resume_replaced_interrupted_ca",
+            )
+        self.up()
+        self.observe(provision, recreated=True)
+        require(
+            self.redis("GET", self.redis_key) == self.redis_value,
+            "tls_renewal_redis_value_not_retained",
+        )
+        require(
+            self.compose(
+                "reject_old_ca",
+                "exec",
+                "-T",
+                "api",
+                "python",
+                "-I",
+                "-B",
+                "-c",
+                READ_SQL,
+                old_ca,
+            )
+            == "OLD_CA_REFUSED",
+            "old_ca_accepted_after_renewal",
+        )
+        return {
+            "attached_renewal_refused": True,
+            "exact_authentication_policy_verified": True,
+            "old_ca_rejected_on_postgresql_tls": True,
+            "preserved_volume_count": len(self.volumes),
+            "redis_value_retained": True,
+            "renewal": receipt,
+            **checkpoint,
+        }
+
+    def require_pending_tls_start_refusal(self, provision):
+        checks = (
+            (
+                "api",
+                "paper_image_id",
+                78,
+                {"status": "REFUSED", "code": "container_paper_profile_refused"},
+            ),
+            (
+                "postgres",
+                "postgres_image_id",
+                1,
+                b"CTCC_POSTGRES_TLS_MAINTENANCE_PENDING\n",
+            ),
+        )
+        exits = {}
+        for service, image, code, expected in checks:
+            self.compose(
+                "create_pending_tls_startup_probe",
+                "up",
+                "--no-start",
+                "--no-build",
+                "--no-deps",
+                "--pull",
+                "never",
+                service,
+            )
+            identity = self.compose(
+                "pending_tls_service_id",
+                "ps",
+                "--all",
+                "--quiet",
+                service,
+            )
+            require(
+                re.fullmatch(r"[0-9a-f]{64}", identity),
+                "bad_pending_tls_service_identity",
+            )
+            item = self.client.inspect(
+                "check_pending_tls_service", "container", identity
+            )
+            labels = item["Config"]["Labels"]
+            require(
+                labels["com.docker.compose.project"] == self.project
+                and labels["com.docker.compose.service"] == service
+                and item["Id"] == identity
+                and item["Image"] == provision[image]
+                and item["State"]["Status"] == "created",
+                "foreign_pending_tls_service",
+            )
+            if service == "postgres":
+                # Hold the failed probe for exit and stderr readback.
+                self.client.call(
+                    "disable_pending_tls_probe_restart",
+                    "container",
+                    "update",
+                    "--restart=no",
+                    identity,
+                )
+            checked = self.client.inspect(
+                "verify_pending_tls_probe_restart", "container", identity
+            )
+            require(
+                checked["HostConfig"]["RestartPolicy"]["Name"] == "no",
+                "pending_tls_probe_restart_not_disabled",
+            )
+            self.client.call("start_pending_tls_probe", "container", "start", identity)
+            self.require_container_exit(identity, code, "pending_tls_service_exit")
+            logs = subprocess.run(
+                (*self.client.command, "container", "logs", "--tail", "1", identity),
+                cwd=self.client.root,
+                env=self.client.environment,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            refusal = (
+                not logs.stderr and json.loads(logs.stdout) == expected
+                if service == "api"
+                else not logs.stdout and logs.stderr == expected
+            )
+            require(
+                logs.returncode == 0 and refusal,
+                "missing_pending_tls_startup_refusal",
+            )
+            exits[service] = code
+            self.compose(
+                "detach_refused_tls_service", "down", "--timeout", "30", timeout=150
+            )
+        return {"pending_tls_startup_exit_codes": exits}
 
     def failure_states(self):
         observed = {}
@@ -613,12 +869,13 @@ class Stack:
 def measure(source, temp, result):
     verify_product(source, temp)
     sys.path[:0] = [str(source), str(Path(__file__).resolve().parent)]
-    from paper_compose_lifecycle import exercise, exercise_socket_recovery
+    from paper_compose_lifecycle import exercise, exercise_maintenance_restart
 
     from scripts import inspect_paper58_docker_tls_v1 as tls
     from scripts import prepare_local_analysis_installation as installation
     from scripts import provision_paper58_docker_v1 as provision
     from scripts import recover_paper58_docker_socket_v1 as recovery
+    from scripts import renew_paper58_docker_tls_v1 as renewal
     from scripts.paper58_container_provision_worker_v1 import _HBA
 
     docker = Path(shutil.which("docker") or "/missing").resolve()
@@ -640,6 +897,60 @@ def measure(source, temp, result):
                 "DOCKER_CONFIG": str(docker_config),
                 "LC_ALL": "C",
             }
+
+    def interrupt_renewal(run_cli):
+        checkpoint = {}
+
+        class InterruptedRenewalDocker(HostedDocker):
+            def start(self, stage, name, *args):
+                require(
+                    stage == "renew_tls_worker"
+                    and args[-6:]
+                    == (
+                        "-B",
+                        "-m",
+                        "scripts.renew_paper58_container_tls_v1",
+                        "renew",
+                        SOURCE_MANIFEST,
+                        install_id,
+                    ),
+                    "unexpected_interruption_target",
+                )
+                return super().start(
+                    stage,
+                    name,
+                    *args[:-6],
+                    "-B",
+                    "-c",
+                    INTERRUPT_AFTER_FIRST_PROMOTION,
+                    *args[-3:],
+                )
+
+            def stopped(self, stage, identity):
+                state = super().stopped(stage, identity)
+                require(
+                    state["ExitCode"] == 97 and state["OOMKilled"] is False,
+                    "tls_worker_not_interrupted_at_expected_checkpoint",
+                )
+                raw = self.call(stage, "container", "logs", identity)
+                observed = json.loads(raw)
+                require(
+                    type(observed) is dict
+                    and set(observed) == {"promoted_ca_sha256"}
+                    and re.fullmatch(r"[0-9a-f]{64}", observed["promoted_ca_sha256"]),
+                    "tls_interruption_checkpoint_missing",
+                )
+                checkpoint.update(worker_interrupted_exit=97, **observed)
+                return state
+
+        # Fault injection changes only this disposable worker invocation.
+        with patch.object(renewal, "_Docker", InterruptedRenewalDocker):
+            refusal = run_cli("--renew-tls", 1)
+        require(
+            refusal == {"status": "REFUSED", "code": "renew_tls_worker"} and checkpoint,
+            "interrupted_renewal_did_not_fail_closed",
+        )
+        return checkpoint
 
     install_id = token_hex(16)
     root = temp / ("ctcc-analysis-" + install_id)
@@ -683,6 +994,7 @@ def measure(source, temp, result):
         patch.object(provision, "_Docker", HostedDocker),
         patch.object(tls, "_Docker", HostedDocker),
         patch.object(recovery, "_Docker", HostedDocker),
+        patch.object(renewal, "_Docker", HostedDocker),
     ):
         result["stage"] = "stock_preparation"
         expected = installation.prepare(host_port=PORT)
@@ -748,12 +1060,43 @@ def measure(source, temp, result):
             )
             require(stack.restarts == 2, "restart_count")
             result["stage"] = "paper_socket_recovery"
-            result["socket_recovery"] = exercise_socket_recovery(
+            terminal = result["lifecycle"]["terminal_state_checksum"]
+            result["socket_recovery"] = exercise_maintenance_restart(
                 PORT,
                 token,
                 lambda: stack.recover_socket(receipt, installation.main),
                 stack.read_sql_checksum,
-                result["lifecycle"]["terminal_state_checksum"],
+                terminal,
+                "socket recovery",
+            )
+            result["stage"] = "paper_tls_renewal"
+            result["tls_renewal"] = {
+                "ordinary": exercise_maintenance_restart(
+                    PORT,
+                    token,
+                    lambda: stack.renew_db_tls(
+                        receipt, installation.main, tls.inspect_tls
+                    ),
+                    stack.read_sql_checksum,
+                    terminal,
+                    "TLS renewal",
+                ),
+            }
+            result["stage"] = "paper_tls_interrupted_renewal"
+            result["tls_renewal"]["interrupted_and_resumed"] = (
+                exercise_maintenance_restart(
+                    PORT,
+                    token,
+                    lambda: stack.renew_db_tls(
+                        receipt,
+                        installation.main,
+                        tls.inspect_tls,
+                        interrupt_renewal,
+                    ),
+                    stack.read_sql_checksum,
+                    terminal,
+                    "TLS renewal resume",
+                )
             )
             result["stage"] = "stock_shutdown"
             stack.stop()

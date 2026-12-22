@@ -22,7 +22,7 @@ jobs:
       - name: Check out the exact production source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e1dd3614cdf1ddd427a3fb4ca2f2bb520a0a6d23
+          ref: 4b3d52e1a45d615fdf1fcdff1000b794d27169ac
           path: source
           persist-credentials: false
       - name: Select the CPython 3.12 validation interpreter
@@ -39,7 +39,7 @@ jobs:
               --isolated --disable-pip-version-check --require-hashes --only-binary=:all: \
               -r source/requirements/validation-linux-py312.lock
           "$RUNNER_TEMP/paper-compose-python/bin/python" -I -m pip check
-      - name: Provision and restart the exact Paper Compose project
+      - name: Exercise the exact Paper Compose lifecycle and TLS maintenance
         shell: bash
         run: |
           set -euo pipefail
@@ -50,7 +50,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: paper-compose-e1dd3614-${{ github.run_id }}
+          name: paper-compose-4b3d52e1-${{ github.run_id }}
           path: ${{ runner.temp }}/paper-compose-result.json
           if-no-files-found: error
           retention-days: 30

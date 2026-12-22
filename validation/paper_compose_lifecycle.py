@@ -386,51 +386,67 @@ def exercise(
     }
 
 
-def exercise_socket_recovery(
+def exercise_maintenance_restart(
     port: int,
     token: str,
-    recover: Callable[[], dict[str, object]],
+    maintain: Callable[[], dict[str, object]],
     read_sql_checksum: Callable[[], str],
     expected_checksum: str,
+    operation: str,
 ) -> dict[str, object]:
-    """Read back the exact ledger on both sides of the hosted recovery."""
+    """Read back the same ledger across detached Paper maintenance."""
     binding = _installation_binding(token)
     before, _, checksum = _observe(
-        port, "precrash ledger", token, binding, read_sql_checksum, recovered=True
+        port,
+        f"{operation} prior ledger",
+        token,
+        binding,
+        read_sql_checksum,
+        recovered=True,
     )
-    _need(checksum == expected_checksum, "precrash ledger identity")
-    recovery = recover()
-    readiness_attempts = _wait_ready(port, "socket recovery readiness")
+    _need(checksum == expected_checksum, f"{operation} prior ledger identity")
+    maintenance = maintain()
+    readiness_attempts = _wait_ready(port, f"{operation} readiness")
     after, _, checksum = _observe(
-        port, "recovered ledger", token, binding, read_sql_checksum, recovered=True
-    )
-    _need(
-        after != before and checksum == expected_checksum, "recovered ledger identity"
-    )
-    rejected = _request(
         port,
-        "crashed runtime submit",
-        _ORDERS,
-        409,
-        method="POST",
-        token=token,
-        runtime_id=before,
-        body=_order("compose-paper-crashed-runtime"),
-    )
-    _need(rejected == {"detail": "paper_runtime_changed"}, "crashed runtime denial")
-    final, _, checksum = _observe(
-        port,
-        "postcrash stale write readback",
+        f"{operation} restored ledger",
         token,
         binding,
         read_sql_checksum,
         recovered=True,
     )
     _need(
-        final == after and checksum == expected_checksum, "postcrash unchanged ledger"
+        after != before and checksum == expected_checksum,
+        f"{operation} restored ledger identity",
+    )
+    rejected = _request(
+        port,
+        f"{operation} stale runtime submit",
+        _ORDERS,
+        409,
+        method="POST",
+        token=token,
+        runtime_id=before,
+        body=_order("compose-paper-maintenance-stale"),
+    )
+    _need(
+        rejected == {"detail": "paper_runtime_changed"},
+        f"{operation} stale runtime denial",
+    )
+    final, _, checksum = _observe(
+        port,
+        f"{operation} stale write readback",
+        token,
+        binding,
+        read_sql_checksum,
+        recovered=True,
+    )
+    _need(
+        final == after and checksum == expected_checksum,
+        f"{operation} unchanged ledger",
     )
     return {
-        **recovery,
+        **maintenance,
         "readiness_probe_attempts": readiness_attempts,
         "runtime_generation_changed": True,
         "stale_request": 409,
