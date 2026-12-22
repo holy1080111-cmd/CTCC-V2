@@ -36,7 +36,7 @@ def _fixture_install(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     monkeypatch.setattr(installer, "_checked_root", checked_root)
 
 
-@pytest.mark.parametrize("case", ["approved", "changed", "missing"])
+@pytest.mark.parametrize("case", ["approved", "changed", "missing", "renewal_pending"])
 def test_postgres_startup_uses_only_the_approved_policy(tmp_path: Path, case: str):
     shell = shutil.which("sh")
     if shell is None:
@@ -55,14 +55,18 @@ def test_postgres_startup_uses_only_the_approved_policy(tmp_path: Path, case: st
     )
     source = tmp_path / "provisioned.conf"
     policy = tmp_path / "private.conf"
+    pending = tmp_path / ".paper58-tls-next"
+    if case == "renewal_pending":
+        pending.mkdir()
     if case != "missing":
-        source.write_bytes(
-            approved if case == "approved" else approved + b"# changed\n"
-        )
+        source.write_bytes(approved + b"# changed\n" if case == "changed" else approved)
     template = yaml.safe_load(installer._TEMPLATE.read_bytes())
     startup = template["services"]["postgres"]["entrypoint"][2]
     startup = (
         startup.replace("$$", "$")
+        .replace(
+            "/run/ctcc-postgres-tls/.paper58-tls-next", shlex.quote(pending.as_posix())
+        )
         .replace("/run/ctcc-postgres-tls/pg_hba.conf", shlex.quote(source.as_posix()))
         .replace(
             "/run/ctcc-postgres-policy/pg_hba.conf", shlex.quote(policy.as_posix())
@@ -81,6 +85,11 @@ def test_postgres_startup_uses_only_the_approved_policy(tmp_path: Path, case: st
         assert result.stdout == "started: -D\nstarted: data path\n"
         assert result.stderr == ""
         assert policy.read_bytes() == approved
+    elif case == "renewal_pending":
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert result.stderr == "CTCC_POSTGRES_TLS_MAINTENANCE_PENDING\n"
+        assert not policy.exists()
     else:
         assert result.returncode == 1
         assert result.stdout == ""

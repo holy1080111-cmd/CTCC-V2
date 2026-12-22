@@ -335,12 +335,14 @@ def verify(root: Path) -> dict[str, object]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--prepare", action="store_true")
     action.add_argument("--check", type=Path)
     action.add_argument("--provision-fresh", type=Path, metavar="INSTALLATION")
     action.add_argument("--recover-socket", type=Path, metavar="INSTALLATION")
+    action.add_argument("--renew-tls", type=Path, metavar="INSTALLATION")
+    action.add_argument("--resume-tls-renewal", type=Path, metavar="INSTALLATION")
     parser.add_argument("--host-port", type=int, default=8100)
     try:
         args = parser.parse_args(argv)
@@ -349,7 +351,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.check is not None:
             result = verify(args.check.absolute())
         else:
-            root = (args.provision_fresh or args.recover_socket).absolute()
+            root = (
+                args.provision_fresh
+                or args.recover_socket
+                or args.renew_tls
+                or args.resume_tls_renewal
+            ).absolute()
             verified = verify(root)
             from scripts.provision_paper58_docker_v1 import (
                 Paper58DockerProvisionRefused,
@@ -363,6 +370,12 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
                     result = recover_stale_socket(root, verified)
+                elif args.renew_tls is not None or args.resume_tls_renewal is not None:
+                    from scripts.renew_paper58_docker_tls_v1 import renew_tls
+
+                    result = renew_tls(
+                        root, verified, resume=args.resume_tls_renewal is not None
+                    )
                 else:
                     result = provision_fresh(root, verified)
             except Paper58DockerProvisionRefused as error:

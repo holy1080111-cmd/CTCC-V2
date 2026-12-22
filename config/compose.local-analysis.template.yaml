@@ -95,6 +95,11 @@ services:
       - |
         umask 077
         set -C
+        pending=/run/ctcc-postgres-tls/.paper58-tls-next
+        if test -e "$$pending" || test -L "$$pending"; then
+          printf '%s\n' 'CTCC_POSTGRES_TLS_MAINTENANCE_PENDING' >&2
+          exit 1
+        fi
         source=/run/ctcc-postgres-tls/pg_hba.conf
         policy=/run/ctcc-postgres-policy/pg_hba.conf
         if ! {

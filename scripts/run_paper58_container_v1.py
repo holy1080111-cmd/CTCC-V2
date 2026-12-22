@@ -279,10 +279,13 @@ def serve_paper58_container_v1() -> None:
     stage = "platform"
     try:
         _need(sys.platform == "linux")
+        import fcntl
+
         stage = "profile"
         with _directory(
             _PROFILE_DIRECTORY, modes=(0o500, 0o700), read_only=True
         ) as directory_fd:
+            fcntl.flock(directory_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             inputs = _read_inputs(directory_fd)
             profile = _profile(inputs)
             stage = "source"

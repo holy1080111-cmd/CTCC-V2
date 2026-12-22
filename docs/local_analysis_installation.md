@@ -129,8 +129,9 @@ socket.
 The provisioned PostgreSQL server certificate is valid for 365 days and the
 CA certificate for 397 days. Paper verifies the server certificate chain
 and hostname when it connects. Expired or mismatched TLS material blocks
-Paper startup and keeps readiness from passing. Preserve the existing
-installation and volumes if this occurs. Docker TLS renewal remains pending.
+Paper startup and keeps readiness from passing. Use the [stopped TLS
+maintenance procedure](#renew-postgresql-tls) with the deployment that
+includes it.
 
 Use the read-only TLS inspector to see the installed CA and server certificate
 dates and verify the provisioned authentication policy. The inspector uses one
@@ -254,6 +255,50 @@ remaining volumes for review.
 Keep the original deployment checkout, private installation directory, and
 volumes together for rollback. Use a separate deployment checkout and
 installation for a newer commit.
+
+## Renew PostgreSQL TLS
+
+Run this procedure from the exact deployment checkout that prepared the
+installation and that includes the renewal command. A deployment prepared
+from an earlier commit remains bound to that commit.
+
+Stop manual activity, run the project's `down` command above, and keep the
+project detached during maintenance. Retain a private backup of the stopped
+installation and its volumes. Renew the certificate as follows.
+
+```powershell
+& $CtccPython -B -m scripts.prepare_local_analysis_installation --renew-tls "$Install"
+```
+
+The command checks the stopped project's volume and image identities. A
+network-disabled maintenance worker replaces the dedicated CA, PostgreSQL
+server certificate and key, and the Paper profile's CA pin. It verifies the
+hostname `postgres` and the new chain before publication. The database and
+Redis volumes stay detached. The SCRAM policy, local tokens, connection files,
+and bound database identity are preserved. A separate read-only inspection
+verifies the new certificate after the worker exits. The command reports
+`PAPER_TLS_RENEWED` and leaves the project stopped.
+
+If the command was interrupted before reporting success, keep the project
+stopped and use the explicit resume command from the same checkout.
+
+```powershell
+& $CtccPython -B -m scripts.prepare_local_analysis_installation --resume-tls-renewal "$Install"
+```
+
+While a prepared renewal is incomplete, the staged files or journal block
+Paper startup. Resume reads the retained journal and completes only the
+recorded replacement. If the interruption left no complete journal, use the
+read-only TLS inspection to check whether a clean pair is already published.
+If the inventory remains uncertain, preserve the stopped installation and
+backup for review. Keep the old and new certificate files paired with their
+respective trust roots when handling backups.
+
+After `PAPER_TLS_RENEWED`, use the normal `--check` and
+`up -d --wait --no-build` commands. Confirm `/readiness` and read the existing
+Paper ledger before continuing manual operations. PostgreSQL's
+[`verify-full` certificate verification](https://www.postgresql.org/docs/17/libpq-ssl.html)
+checks both the chain of trust and the server hostname.
 
 ## Save and review the Paper ledger offline
 
