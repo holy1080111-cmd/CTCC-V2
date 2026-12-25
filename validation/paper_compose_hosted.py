@@ -248,6 +248,7 @@ class Stack:
         self.env_file = str(client.root / "compose.env")
         self.file = str(client.root / "compose.yaml")
         self.ids = {}
+        self.images = {}
         self.starts = {}
         self.volumes = {}
         self.redis_key = "ctcc:paper-compose:isolated"
@@ -319,6 +320,17 @@ class Stack:
             identity = self.compose("compose_identity", "ps", "--quiet", service)
             require(re.fullmatch(r"[0-9a-f]{64}", identity), "bad_service_identity")
             item = self.client.inspect("service_inspect", "container", identity)
+            # Image inspect with --platform can report the platform manifest.
+            # Compare container identities with the same engine's container
+            # readback from the first healthy, pinned Compose deployment.
+            image = (item["Image"], item["Config"]["Image"])
+            require(
+                re.fullmatch(r"sha256:[0-9a-f]{64}", image[0])
+                and bool(image[1])
+                and (not self.ids or image == self.images[service]),
+                "service_image_changed",
+            )
+            self.images[service] = image
             labels = item["Config"]["Labels"]
             require(
                 labels["com.docker.compose.project"] == self.project
@@ -586,7 +598,7 @@ class Stack:
                 == {"status": "REFUSED", "code": "paper58_tls_probe_refused"},
                 "interrupted_renewal_accepted_as_fresh",
             )
-            checkpoint.update(self.require_pending_tls_start_refusal(provision))
+            checkpoint.update(self.require_pending_tls_start_refusal())
             checkpoint["fresh_renewal_after_interrupt_refused"] = True
         flag = "--resume-tls-renewal" if checkpoint else "--renew-tls"
         receipt = run_cli(flag, 0)
@@ -648,23 +660,21 @@ class Stack:
             **checkpoint,
         }
 
-    def require_pending_tls_start_refusal(self, provision):
+    def require_pending_tls_start_refusal(self):
         checks = (
             (
                 "api",
-                "paper_image_id",
                 78,
                 {"status": "REFUSED", "code": "container_paper_profile_refused"},
             ),
             (
                 "postgres",
-                "postgres_image_id",
                 1,
                 b"CTCC_POSTGRES_TLS_MAINTENANCE_PENDING\n",
             ),
         )
         exits = {}
-        for service, image, code, expected in checks:
+        for service, code, expected in checks:
             self.compose(
                 "create_pending_tls_startup_probe",
                 "up",
@@ -694,9 +704,12 @@ class Stack:
                 labels["com.docker.compose.project"] == self.project
                 and labels["com.docker.compose.service"] == service
                 and item["Id"] == identity
-                and item["Image"] == provision[image]
                 and item["State"]["Status"] == "created",
                 "foreign_pending_tls_service",
+            )
+            require(
+                (item["Image"], item["Config"]["Image"]) == self.images[service],
+                "pending_tls_service_image_changed",
             )
             if service == "postgres":
                 # Hold the failed probe for exit and stderr readback.
@@ -1001,6 +1014,10 @@ def measure(source, temp, result):
         stack = Stack(client, expected, label)
         try:
             config = stack.config()
+            require(
+                config["services"]["postgres"]["image"] == provision._POSTGRES,
+                "unexpected_postgres_image_reference",
+            )
             result["compose_sha256"] = digest(root / "compose.yaml")
             result["stage"] = "stock_provision"
             receipt = provision.provision_fresh(root, expected)
