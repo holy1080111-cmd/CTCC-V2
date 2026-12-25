@@ -30,6 +30,16 @@ volume/default server settings are not proof of these prerequisites. Do not
 activate it until a separately reviewed retained-volume/TLS setup is present.
 Do not inject a host `.env` or expose a DSN/password on a command line or report.
 
+For the sealed revision-1 Stop copy, the offline verifier
+`scripts.retained0055_stop_inventory_v1.verify_stopped0055_files_v1` takes a
+held directory descriptor, the two original private inventory byte strings,
+the retained acceptance receipt and independently reviewed SHA256 pins. It
+checks the revision-0 parent and revision-1 journal, directory identity, entry
+set, file metadata and content hashes. Its receipt covers stopped files only.
+Keep both sealed copies offline. A separate approved working copy is required
+for catalog inspection, and the revision-0 Stop command must never be replayed
+against revision 1.
+
 When using the old Compose loader, its base file still interpolates
 `POSTGRES_PASSWORD` before the override removes that field. An isolated,
 reviewed owner environment can use a clearly synthetic nonsecret placeholder
@@ -52,8 +62,28 @@ back. A partial commit is a failure requiring review, never a grant retry. The
 effective Compose dependency is `postgres healthy -> migration55 completed ->
 provision55`; it cannot run the provisioner directly after58.
 
-For an already verified physical55 database with those42 grants, use the existing
-reviewed55-to56 migration (no new grants):
+For a stopped physical55 database with reviewed V2 pins, check the owner
+inventory before selecting the upgrade command. The pins must identify all
+three existing roles and their OIDs. The check uses the owner login only.
+
+```sh
+python -B -m scripts.native_owner_upgrade_0056_v1 \
+  --inspect-reviewed-native-owner-0055 \
+  --reviewed-pins-file "$PINS56_FILE" --reviewed-pins-sha256 "$PINS56_SHA256" \
+  --owner-dsn-file "$OWNER_DSN_FILE" --ca-file "$CA_FILE" \
+  --source-archive-file "$SOURCE_ARCHIVE_FILE"
+```
+
+`DB0055_OWNER_INVENTORY_VERIFIED` requires two matching read-only inventories.
+These cover the native profile catalog, the three pinned role identities,
+all 42 existing grants, stopped controls, unresolved local activity and the
+retained rows. The receipt reports zero role logins and zero commit attempts.
+The upgrade independently checks all three logins and repeats its own checks.
+Missing role pins, unsupported catalog state or an incomplete inventory
+require review. Keep sealed retained copies offline throughout this process.
+
+For an already verified physical55 database with those 42 grants, use the
+reviewed55-to56 migration:
 
 ```sh
 python -B -m scripts.native_owner_upgrade_0056_v1 \

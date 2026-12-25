@@ -508,7 +508,7 @@ async def _actual0055_reviewed_cli_lab(tmp_path):
             restricted[2],
         )
 
-        async def invoke(*, observe_demoted_owner_gate=False):
+        async def invoke(*, observe_demoted_owner_gate=False, inspect_only=False):
             code, receipt = await run_actual_owner55_cli_v2(
                 tmp_path,
                 pins,
@@ -517,6 +517,7 @@ async def _actual0055_reviewed_cli_lab(tmp_path):
                 source_archive_file=archive,
                 role_urls=role_urls,
                 observe_demoted_owner_gate=observe_demoted_owner_gate,
+                inspect_only=inspect_only,
             )
             assert password not in json.dumps(receipt)
             return code, receipt
@@ -588,6 +589,23 @@ async def test_actual0056_reviewed_superowner_upgrades_0055_once_with_fresh_read
         lab.selected, owner, pins, "0055"
     )
     before = await owner_upgrade._readonly_inventory_v2(owner, pins, "0055")
+    code, inspected = await lab.invoke(inspect_only=True)
+    assert code == 0 and inspected["status"] == "DB0055_OWNER_INVENTORY_VERIFIED"
+    assert inspected["independent_readonly_inventories"] == 2
+    assert inspected["role_catalog_identities_verified"] == 3
+    assert inspected["existing_demo_grants_verified"] == 42
+    assert (
+        inspected["independent_role_logins_verified"]
+        == inspected["commit_attempts"]
+        == 0
+    )
+    assert (
+        inspected["schema_upgrade_authorized"]
+        is inspected["execution_authority"]
+        is False
+    )
+    assert inspected["logical_catalog_sha256"] == before["logical_sha256"]
+    assert await owner_upgrade._readonly_inventory_v2(owner, pins, "0055") == before
     wait_sql = text("""SELECT EXISTS (
         SELECT 1 FROM pg_catalog.pg_locks pending
         JOIN pg_catalog.pg_stat_activity actor ON actor.pid=pending.pid
@@ -649,6 +667,7 @@ async def test_actual0056_reviewed_superowner_upgrades_0055_once_with_fresh_read
     )
     assert await owner_upgrade._readonly_inventory_v2(owner, pins, "0056") == after
     assert await lab.invoke() == _OWNER_CLI_REFUSAL
+    assert await lab.invoke(inspect_only=True) == _OWNER_CLI_REFUSAL
     assert await owner_upgrade._readonly_inventory_v2(owner, pins, "0056") == after
 
 

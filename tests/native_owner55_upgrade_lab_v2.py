@@ -48,6 +48,7 @@ async def run_actual_owner55_cli_v2(
     source_archive_file,
     role_urls,
     observe_demoted_owner_gate=False,
+    inspect_only=False,
 ):
     """A fresh CLI with actual reviewed source/private files and configured3 TLS DSNs.
 
@@ -70,21 +71,26 @@ async def run_actual_owner55_cli_v2(
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONHASHSEED="0",
         ENVIRONMENT="test",
-        DATABASE_URL=role_urls[0].render_as_string(hide_password=False),
-        OKX_DEMO_NATIVE_CUSTODY_DATABASE_URL=role_urls[1].render_as_string(
-            hide_password=False
-        ),
-        OKX_DEMO_NATIVE_FRAME_READER_DATABASE_URL=role_urls[2].render_as_string(
-            hide_password=False
-        ),
         CTCC_NATIVE_PG_TLS_CA_FILE=str(ca_file),
         CTCC_NATIVE_PG_TLS_CA_SHA256=pins.route.ca_sha256,
     )
+    if not inspect_only:
+        environment.update(
+            DATABASE_URL=role_urls[0].render_as_string(hide_password=False),
+            OKX_DEMO_NATIVE_CUSTODY_DATABASE_URL=role_urls[1].render_as_string(
+                hide_password=False
+            ),
+            OKX_DEMO_NATIVE_FRAME_READER_DATABASE_URL=role_urls[2].render_as_string(
+                hide_password=False
+            ),
+        )
     command = [
         sys.executable,
         "-m",
         "scripts.native_owner_upgrade_0056_v1",
-        "--upgrade-reviewed-native-owner-0055-to-0056",
+        "--inspect-reviewed-native-owner-0055"
+        if inspect_only
+        else "--upgrade-reviewed-native-owner-0055-to-0056",
         "--reviewed-pins-file",
         str(pin_file),
         "--reviewed-pins-sha256",

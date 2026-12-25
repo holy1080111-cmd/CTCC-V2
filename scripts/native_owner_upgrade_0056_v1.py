@@ -1,4 +1,4 @@
-"""Explicit owner-only DB0055 to DB0056 migration; no role grants or API start.
+"""Read-only DB0055 inventory and explicit owner-only migration to DB0056.
 
 The positive path requires reviewed V2 source/archive/route/CA and three exact
 restricted-role identities. It rehearses the fixed migration in a savepoint,
@@ -865,6 +865,84 @@ async def _independent_readback(prepared, pins, owner_dsn_file, ca_file, archive
     return observed
 
 
+async def _inspect_stopped_inventory_v2(owner, pins):
+    """Compare two independent read-only transactions on the stopped database."""
+    first = await _readonly_inventory_v2(owner, pins, "0055")
+    second = await _readonly_inventory_v2(owner, pins, "0055")
+    _need(first == second)
+    return first
+
+
+async def inspect_owner_0055_v2(
+    pins: OwnerUpgradePinsV2,
+    *,
+    owner_dsn_file: Path,
+    ca_file: Path,
+    source_archive_file: Path,
+) -> dict[str, object]:
+    """Check the granted catalog from the owner connection without actor DSNs."""
+    try:
+        reviewed = _upgrade_pins_v2(pins)
+        _require_positive_private_file_v2(owner_dsn_file)
+        inputs = (reviewed, owner_dsn_file, ca_file, source_archive_file)
+        route, _, _, _ = _prepared(*inputs)
+        async with asyncio.timeout(120):
+            prior = await preflight_owner_route_0056_v1(
+                pins.route, owner_dsn_file=owner_dsn_file, ca_file=ca_file
+            )
+            _checked_preflight(prior, route, pins.route)
+            owner = create_async_engine(
+                route.url,
+                poolclass=NullPool,
+                connect_args={
+                    "ssl": route.tls,
+                    "timeout": 10,
+                    "server_settings": {"default_transaction_read_only": "on"},
+                },
+                hide_parameters=True,
+            )
+            try:
+                observed = await _inspect_stopped_inventory_v2(owner, pins)
+            finally:
+                await owner.dispose()
+        current, _, _, _ = _prepared(*inputs)
+        _need(
+            current.url == route.url
+            and current.route_sha256 == route.route_sha256
+            and current.manifest_sha256 == route.manifest_sha256
+            and current.migration_sha256 == route.migration_sha256
+        )
+        rows = json.dumps(
+            observed["snapshot"], sort_keys=True, separators=(",", ":")
+        ).encode("ascii")
+    except BaseException:  # noqa: BLE001 -- Never expose private connection details.
+        _deny("native_owner_0055_inventory_refused")
+    return {
+        "schema": "ctcc.native_owner_0055.stopped_inventory.v2",
+        "status": "DB0055_OWNER_INVENTORY_VERIFIED",
+        "source_commit": pins.source_commit,
+        "source_tree": pins.source_tree,
+        "source_archive_sha256": pins.source_archive_sha256,
+        "source_manifest_sha256": route.manifest_sha256,
+        "source_head": route.source_head,
+        "route_sha256": route.route_sha256,
+        "cluster_system_identifier_sha256": pins.route.cluster_system_identifier_sha256,
+        "database_head": "0055",
+        "independent_readonly_inventories": 2,
+        "native_profile_catalog_verified": True,
+        "stopped_local_state_verified": True,
+        "role_catalog_identities_verified": 3,
+        "existing_demo_grants_verified": 42,
+        "independent_role_logins_verified": 0,
+        "logical_catalog_sha256": observed["logical_sha256"],
+        "preserved_rows_sha256": _sha(rows),
+        "commit_attempts": 0,
+        "schema_upgrade_authorized": False,
+        "startup_admission": False,
+        "execution_authority": False,
+    }
+
+
 async def upgrade_owner_0055_to_0056_v1(
     pins: OwnerUpgradePinsV2,
     *,
@@ -1024,8 +1102,10 @@ def _load_upgrade_pins_v2(path: Path, expected_sha256: str) -> OwnerUpgradePinsV
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _PrivateParser(add_help=False)
-    parser.add_argument(
+    parser = _PrivateParser(add_help=False, allow_abbrev=False)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--inspect-reviewed-native-owner-0055", action="store_true")
+    action.add_argument(
         "--upgrade-reviewed-native-owner-0055-to-0056", action="store_true"
     )
     parser.add_argument("--reviewed-pins-file", type=Path)
@@ -1035,10 +1115,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-archive-file", type=Path)
     try:
         args = parser.parse_args(argv)
-        _need(args.upgrade_reviewed_native_owner_0055_to_0056 is True)
         pins = _load_upgrade_pins_v2(args.reviewed_pins_file, args.reviewed_pins_sha256)
+        operation = (
+            inspect_owner_0055_v2
+            if args.inspect_reviewed_native_owner_0055
+            else upgrade_owner_0055_to_0056_v1
+        )
         receipt = asyncio.run(
-            upgrade_owner_0055_to_0056_v1(
+            operation(
                 pins,
                 owner_dsn_file=args.owner_dsn_file,
                 ca_file=args.ca_file,

@@ -73,6 +73,30 @@ def test_default_cli_refuses_before_opening_any_input(capsys, monkeypatch):
     )
 
 
+def test_inventory_and_upgrade_are_explicit_and_mutually_exclusive(monkeypatch):
+    monkeypatch.setattr(
+        subject, "_load_upgrade_pins_v2", lambda *a: pytest.fail("input opened")
+    )
+    inspect = "--inspect-reviewed-native-owner-0055"
+    upgrade = "--upgrade-reviewed-native-owner-0055-to-0056"
+    assert subject.main([inspect, upgrade]) == 1
+    assert subject.main(["--upgrade-reviewed-native-owner-0055"]) == 1
+    assert subject.main(["--inspect-reviewed-native-owner"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_changed_inventory_fails_closed(monkeypatch):
+    observations = iter([{"logical_sha256": "a" * 64}, {"logical_sha256": "b" * 64}])
+
+    async def read(owner, pins, head):
+        assert head == "0055"
+        return next(observations)
+
+    monkeypatch.setattr(subject, "_readonly_inventory_v2", read)
+    with pytest.raises(subject.NativeOwnerUpgradeRefusal):
+        await subject._inspect_stopped_inventory_v2(object(), _upgrade_pins())
+
+
 @pytest.mark.parametrize(
     ("error", "exit_code", "terminal"),
     (
