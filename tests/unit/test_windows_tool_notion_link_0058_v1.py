@@ -7,10 +7,14 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from app.config import settings as configuration
 from app.config import windows_tool_profile_0058_v1 as profile
+from app.core.native_manual_demo_lifespan_0056_v1 import (
+    require_manual_demo_settings_0056_v1,
+)
+from app.trade_evidence import native_private_root_v2, outbox
 from app.trade_evidence import notion_adapter as notion
 from app.trade_evidence import notion_binding as binding
-from app.trade_evidence import outbox
 from app.trade_evidence.runtime import NotionOutboxRuntime
 from scripts import configure_windows_tool_0058_v1 as wizard
 from scripts import setup_notion_outbox as setup
@@ -55,8 +59,8 @@ def existing(tmp_path):
     return path, wizard.package.sha(raw), token
 
 
-def prompts(monkeypatch, path, digest, token):
-    answers = iter(("2", digest))
+def prompts(monkeypatch, path, digest, token, *, choice="2"):
+    answers = iter((choice, digest))
     paths = iter((path, token))
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
     monkeypatch.setattr(wizard, "_path", lambda _: next(paths))
@@ -69,6 +73,12 @@ def prompts(monkeypatch, path, digest, token):
         return folder
 
     monkeypatch.setattr(wizard, "_new_notion_outbox", create)
+    # The native private ACL is tested separately with a real private directory.
+    monkeypatch.setattr(
+        native_private_root_v2,
+        "require_private_evidence_base_v2",
+        lambda raw: created[0],
+    )
     return created
 
 
@@ -118,11 +128,74 @@ def test_existing_private_binding_stores_only_three_locators_and_new_empty_root(
     assert TOKEN.get_secret_value() not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("choice", ("3", "4"))
+def test_opt_in_survives_demo_profile_loading_without_starting_workers(
+    tmp_path, monkeypatch, choice
+):
+    if choice == "4":
+        created = prompts(monkeypatch, *existing(tmp_path), choice=choice)
+    else:
+        created = prompts(monkeypatch, None, None, None, choice=choice)
+        monkeypatch.setattr(
+            wizard,
+            "_existing_notion_locators",
+            lambda: pytest.fail("opened Notion files"),
+        )
+    values = {}
+    wizard._link_existing_notion(values, tmp_path)
+    settings = profile.build_profile_settings(
+        configuration.Settings,
+        {
+            "mode": "demo",
+            "port": 8128,
+            "settings": {
+                "api_token": "synthetic_" + "a" * 48,
+                "okx_demo_api_key": "synthetic_key",
+                "okx_demo_api_secret": "synthetic_secret",
+                "okx_demo_api_passphrase": "synthetic_passphrase",
+                "ctcc_native_pg_tls_ca_sha256": "a" * 64,
+                "ctcc_native_pg_tls_ca_file": "synthetic_ca_not_opened",
+                **values,
+            },
+        },
+    )
+    require_manual_demo_settings_0056_v1(settings)
+    assert settings.submission_outbox_enabled is True
+    assert settings.submission_outbox_root == str(created[0])
+    assert settings.notion_outbox_enabled is (choice == "4")
+    if choice == "4":
+        assert settings.notion_outbox_root == settings.submission_outbox_root
+        root, pinned, token = NotionOutboxRuntime(settings)._configuration()
+        assert root == created[0] and pinned == destination() and token == TOKEN
+    else:
+        assert not settings.notion_outbox_root and not settings.notion_outbox_token_file
+    assert not list(created[0].iterdir())
+    assert TOKEN.get_secret_value() not in json.dumps(values)
+
+
+@pytest.mark.parametrize("choice", ("3", "4"))
+def test_unsafe_queue_refuses_before_enabling_either_worker(
+    tmp_path, monkeypatch, choice
+):
+    prompts(monkeypatch, *existing(tmp_path), choice=choice)
+    monkeypatch.setattr(
+        native_private_root_v2, "require_private_evidence_base_v2", lambda raw: None
+    )
+    values = {}
+    with pytest.raises(wizard.package.WindowsToolRefused):
+        wizard._link_existing_notion(values, tmp_path)
+    assert values == {
+        "notion_outbox_enabled": False,
+        "submission_outbox_enabled": False,
+    }
+
+
+@pytest.mark.parametrize("choice", ("2", "4"))
 def test_wrong_reviewed_hash_refuses_before_new_queue_or_profile_binding(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, choice
 ):
     path, _digest, token = existing(tmp_path)
-    created = prompts(monkeypatch, path, "a" * 64, token)
+    created = prompts(monkeypatch, path, "a" * 64, token, choice=choice)
     values = {}
     with pytest.raises(wizard.package.WindowsToolRefused):
         wizard._link_existing_notion(values, tmp_path)

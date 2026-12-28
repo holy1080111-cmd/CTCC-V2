@@ -906,8 +906,14 @@ try:
     child = wizard._new_private_evidence_directory(root, "demo-evidence")
     assert child == root / "demo-evidence" and child.is_dir()
     child.rmdir()
-    outbox = wizard._new_notion_outbox(root)
-    assert outbox == root / "notion-outbox" and outbox.is_dir()
+    import builtins
+    builtins.input = lambda prompt: "3"
+    reporting = {}
+    wizard._link_existing_notion(reporting, root)
+    outbox = root / "notion-outbox"
+    assert reporting["submission_outbox_root"] == str(outbox) and outbox.is_dir()
+    assert reporting["submission_outbox_enabled"] is True
+    assert reporting["notion_outbox_enabled"] is False
     outbox.rmdir()
 finally:
     root.rmdir()

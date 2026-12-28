@@ -85,6 +85,7 @@ async def test_stopped_copy_plan_reads_continuity_twice_and_reports_no_mutation(
 
 @pytest.fixture
 def stopped_role_reader(monkeypatch):
+    from scripts import native_owner_upgrade_0057_v1 as shared
     from scripts import retained_pg_bootstrap_custody_v1 as custody
 
     snapshot = {"control": _control(revision=1), "roles_sha256": "1" * 64}
@@ -130,6 +131,17 @@ def stopped_role_reader(monkeypatch):
         events.append("maintenance")
         return "e" * 64
 
+    async def read_local(_connection):
+        events.append("local")
+        return {
+            "now": "2026-01-01T00:00:00+00:00",
+            "controls": [],
+            "automation": [],
+            "counts": dict.fromkeys(shared._COUNTS, 0),
+        }
+
+    monkeypatch.setattr(shared, "_read_local", read_local)
+
     monkeypatch.setattr(subject, "AsyncEngine", Engine)
     monkeypatch.setattr(subject, "_source", lambda *_args: events.append("source"))
     monkeypatch.setattr(subject, "_begin", begin)
@@ -165,6 +177,8 @@ async def test_revision_one_rejects_a_different_lock_profile(stopped_role_reader
 async def test_revision_one_role_inventory_is_bounded_redacted_and_repeated(
     stopped_role_reader,
 ):
+    from scripts import native_owner_upgrade_0057_v1 as shared
+
     reader = stopped_role_reader
     result = await reader.read()
     assert result == {
@@ -179,6 +193,9 @@ async def test_revision_one_role_inventory_is_bounded_redacted_and_repeated(
         "membership_count": 1,
         "non_owner_login_count": 2,
         "potential_restricted_login_count": 1,
+        "account_control_count": 0,
+        "unresolved_local_counts": dict.fromkeys(shared._COUNTS, 0),
+        "local_upgrade_preconditions_verified": False,
         "owner_only_table_grants_verified": True,
         "independent_readbacks": 2,
         "commit_attempts": 0,
@@ -188,7 +205,7 @@ async def test_revision_one_role_inventory_is_bounded_redacted_and_repeated(
     }
     assert [event for event in reader.events if event != "guard"] == [
         "source",
-        *["connect", "maintenance", "roles", "snapshot", "rollback"] * 2,
+        *["connect", "maintenance", "roles", "snapshot", "local", "rollback"] * 2,
         "source",
     ]
     query = str(subject._ROLE_INVENTORY_SQL)

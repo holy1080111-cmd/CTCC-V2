@@ -5,10 +5,25 @@ outbox flags, the same pinned private producer and delivery root, and an
 eligible issuer-backed submission. Before loading the token or contacting
 Notion, it obtains two independent readbacks of the exact outcome, transport
 issuer, projection receipt, envelope digest and eligibility. A local
-`.json`/`.state` pair alone cannot grant delivery. The packaged Windows wizard
-leaves both flags OFF. The Analysis and Paper tools do not start the reporting
-worker. Synthetic worker tests exercise downstream recovery and do not establish
-real Notion delivery.
+`.json`/`.state` pair alone cannot grant delivery. The Analysis and Paper tools
+do not start the reporting worker. Synthetic worker tests exercise downstream
+recovery and do not establish real Notion delivery.
+
+When creating a new Windows Demo profile with `Configure -Tool demo`, choose
+the reporting mode at the final prompt.
+
+| Choice | Effect on the new profile |
+| --- | --- |
+| 1 or Enter | Both workers remain off. |
+| 2 | Verify and link the local Notion destination and token files. Both workers remain off. |
+| 3 | Enable the local submission projector only. No Notion token is required. |
+| 4 | Enable the projector and Notion delivery on the same new private queue. |
+
+For 2 or 4, provide the existing private destination file, its reviewed SHA256
+and the private token file path. Setup validates those files locally. The
+workers start only after successful Demo startup and recovery. Option 4 still
+requires fresh Notion schema verification and source admission for delivery.
+Existing profiles and their queues retain their own settings and journals.
 
 `SubmissionReportingRepository.inspect_notion_delivery_source(...)` provides a
 read-only diagnostic for one exact report ID and envelope hash. It verifies the

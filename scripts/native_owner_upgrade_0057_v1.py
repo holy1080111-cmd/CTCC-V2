@@ -432,7 +432,7 @@ def _validate_local(document):
     )
 
 
-async def _local(connection):
+async def _read_local(connection):
     now = (
         (await connection.scalar(text("SELECT pg_catalog.clock_timestamp()")))
         .astimezone(UTC)
@@ -465,12 +465,16 @@ async def _local(connection):
         )
     )
     counts = {name: await connection.scalar(text(sql)) for name, sql in _COUNTS.items()}
-    result = {
+    return {
         "now": now,
         "controls": controls,
         "automation": automation,
         "counts": counts,
     }
+
+
+async def _local(connection):
+    result = await _read_local(connection)
     _validate_local(result)
     return result
 

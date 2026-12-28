@@ -360,6 +360,32 @@ async def _role_inventory_v1(connection, owner_oid):
     }
 
 
+async def _local_preconditions_v1(connection):
+    """Report only counts and eligibility from the existing migration checks."""
+    from scripts import native_owner_upgrade_0057_v1 as shared
+
+    document = await shared._read_local(connection)
+    controls = document["controls"]
+    counts = document["counts"]
+    _need(type(controls) is list and len(controls) <= 4096)
+    _need(
+        type(counts) is dict
+        and set(counts) == set(shared._COUNTS)
+        and all(type(value) is int and value >= 0 for value in counts.values())
+    )
+    try:
+        shared._validate_local(document)
+    except shared.OwnerProfileUpgrade0057Refused:
+        verified = False
+    else:
+        verified = True
+    return {
+        "account_control_count": len(controls),
+        "unresolved_local_counts": counts,
+        "local_upgrade_preconditions_verified": verified,
+    }
+
+
 async def observe_stopped_revision_one_v1(
     engine, pins, archive_file, *, expected_after_sha256, expected_lock_profile_sha256
 ) -> dict:
@@ -405,13 +431,14 @@ async def observe_stopped_revision_one_v1(
                     control = _control(snapshot["control"], revision=1)
                     _need(control["lock_reasons"][-1:] == [guard.REASON])
                     _need(_digest(snapshot) == expected_after_sha256)
-                    observations.append((snapshot, roles))
+                    local = await _local_preconditions_v1(connection)
+                    observations.append((snapshot, roles, local))
                 finally:
                     await transaction.rollback()
     _need(observations[0] == observations[1])
     custody._guard()
     _source(pins, archive_file)
-    snapshot, roles = observations[0]
+    snapshot, roles, local = observations[0]
     return {
         "schema": "ctcc.retained0055.stopped_role_inventory.v1",
         "status": "STOPPED0055_ROLE_INVENTORY_VERIFIED",
@@ -420,6 +447,7 @@ async def observe_stopped_revision_one_v1(
         "after_snapshot_sha256": expected_after_sha256,
         "roles_sha256": snapshot["roles_sha256"],
         **roles,
+        **local,
         "owner_only_table_grants_verified": True,
         "independent_readbacks": 2,
         "commit_attempts": 0,

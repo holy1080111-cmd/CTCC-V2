@@ -125,22 +125,44 @@ def _existing_notion_locators():
 
 
 def _link_existing_notion(values, root):
-    """Optional existing private locators for one NEW profile; no remote IO."""
+    """Configure only a new Demo profile. Setup itself never starts a worker."""
     values.update(notion_outbox_enabled=False, submission_outbox_enabled=False)
     selected = input(
-        "報告同步：1 略過，2 連結這台電腦已核對的 Notion 設定（預設 1）："
+        "Demo 報表：1 關閉（預設），2 僅連結 Notion，"
+        "3 啟用本機佇列，4 啟用本機佇列及 Notion 同步："
     ).strip()
-    package.need(selected in ("", "1", "2"))
-    if selected != "2":
+    package.need(selected in ("", "1", "2", "3", "4"))
+    if selected in ("", "1"):
         return
-    locators = _existing_notion_locators()
+    locators = _existing_notion_locators() if selected in ("2", "4") else {}
     outbox = _new_notion_outbox(root)
+    package.need(outbox == root / "notion-outbox")
+    if selected in ("3", "4"):
+        from app.trade_evidence.native_private_root_v2 import (
+            require_private_evidence_base_v2,
+        )
+
+        package.need(require_private_evidence_base_v2(str(outbox)) == outbox)
+        package.need(not any(outbox.iterdir()))
+        if selected == "4":
+            package.need(
+                all(
+                    not Path(locators[key]).is_relative_to(outbox)
+                    for key in (
+                        "notion_outbox_destination_file",
+                        "notion_outbox_token_file",
+                    )
+                )
+            )
     values.update(
         **locators,
-        notion_outbox_root=str(outbox),
         submission_outbox_root=str(outbox),
+        submission_outbox_enabled=selected in ("3", "4"),
+        notion_outbox_enabled=selected == "4",
     )
-    print("既有設定已連結；同步程式與報告佇列仍關閉，沒有送出任何內容。")
+    if locators:
+        values["notion_outbox_root"] = str(outbox)
+    print("報表設定只套用於新設定檔。啟動 Demo 後才會執行已選的報表功能。")
 
 
 def _stopped_report_settings(mode):

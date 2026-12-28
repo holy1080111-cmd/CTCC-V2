@@ -57,8 +57,10 @@ physical inventories, the accepted Stop receipt and the post-Stop snapshot.
 The supervisor mounts the sealed copy read-only and starts PostgreSQL on a
 new isolated copy. Two independent read-only transactions must agree with
 the recorded revision 1 snapshot. Both transactions roll back. The report
-contains counts and digests. Role counts alone confer no privileges or
-authority to migrate, unlock, or trade.
+contains counts and digests. It checks the same stopped account controls
+and unresolved activity counts required by the 0055-to-0056 upgrade. An
+empty account control table is reported as a failed prerequisite. The
+report grants no authority to migrate, unlock, or trade.
 
 ## Existing42-grant physical55 route
 
