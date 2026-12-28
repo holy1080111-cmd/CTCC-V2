@@ -135,6 +135,11 @@ _STOPPED55_REHEARSAL_CONFIRMATION = (
     "REHEARSE 0055 RESTRICTED GRANTS ON DISPOSABLE COPY ONLY"
 )
 _STOPPED55_REHEARSAL_SCHEMA = "ctcc.retained_pg.stopped0055_role_rehearsal_request.v1"
+_WORKSPACE_SCHEMA = "ctcc.retained_pg.stopped0055_workspace_request.v1"
+_WORKSPACE_CONFIRMATION = "PREPARE ONE OFFLINE STOPPED 0055 WORKSPACE"
+_WORKSPACE_STATUS = "STOPPED0055_PRIVATE_WORKSPACE_VERIFIED"
+_WORKSPACE_ROOT = Path("/root/ctcc-retained-0055-workspace")
+_WORKSPACE_LOGINS = ("ctcc_demo_writer", "ctcc_demo_custody", "ctcc_demo_frame")
 _REHEARSAL_LOGINS = (
     "ctcc_rehearsal_writer",
     "ctcc_rehearsal_custody",
@@ -263,6 +268,7 @@ class _Origin(Enum):
     STOPPED55_READER = "preserved_stopped0055_reader"
     STOPPED55_ROLE_READER = "preserved_stopped0055_revision_one_role_reader"
     STOPPED55_ROLE_REHEARSAL = "disposable_stopped0055_revision_one_role_rehearsal"
+    STOPPED55_WORKSPACE = "private_stopped0055_revision_one_workspace"
     STOPPED55_NEGATIVE = "preserved_stopped0055_negative_stop"
     FRESH_STOPPED55_NEGATIVE = "fresh_stopped0055_negative_stop_fixture"
 
@@ -2048,9 +2054,17 @@ def _mount_pg_image(image, rootfs, runtime):
 
 
 def _bootstrap_config(
-    runtime, *, database, owner, cluster_name, tls, role_rehearsal=False
+    runtime,
+    *,
+    database,
+    owner,
+    cluster_name,
+    tls,
+    role_rehearsal=False,
+    workspace=False,
 ):
-    _need(type(role_rehearsal) is bool)
+    _need(type(role_rehearsal) is type(workspace) is bool)
+    _need(not workspace or role_rehearsal)
     _need(
         all(
             type(value) is str and _NAME.fullmatch(value) is not None
@@ -2121,8 +2135,9 @@ def _bootstrap_config(
     )
     hba = f"hostssl {database} {owner} 127.0.0.1/32 trust\n"
     if role_rehearsal:
-        _need(owner not in _REHEARSAL_LOGINS)
-        hba += f"hostssl {database} {','.join(_REHEARSAL_LOGINS)} 127.0.0.1/32 scram-sha-256\n"
+        logins = _WORKSPACE_LOGINS if workspace else _REHEARSAL_LOGINS
+        _need(owner not in logins)
+        hba += f"hostssl {database} {','.join(logins)} 127.0.0.1/32 scram-sha-256\n"
     _write_private(
         runtime / "hba.conf",
         (
@@ -3081,11 +3096,15 @@ def _read_request(path):
 
 
 def _read_stopped55_request(
-    path, *, apply=False, role_inventory=False, role_rehearsal=False
+    path, *, apply=False, role_inventory=False, role_rehearsal=False, workspace=False
 ):
     _need(
-        type(apply) is type(role_inventory) is type(role_rehearsal) is bool
-        and sum((apply, role_inventory, role_rehearsal)) <= 1
+        type(apply)
+        is type(role_inventory)
+        is type(role_rehearsal)
+        is type(workspace)
+        is bool
+        and sum((apply, role_inventory, role_rehearsal, workspace)) <= 1
     )
     raw = _private_bytes(path, 65536)
     value = json.loads(raw)
@@ -3104,13 +3123,20 @@ def _read_stopped55_request(
     if role_inventory:
         keys.add("stop_evidence")
         schema = "ctcc.retained_pg.stopped0055_role_inventory_request.v1"
-    if role_rehearsal:
+    if role_rehearsal or workspace:
         keys |= {"stop_evidence", "confirmation"}
-        schema = _STOPPED55_REHEARSAL_SCHEMA
+        schema = _WORKSPACE_SCHEMA if workspace else _STOPPED55_REHEARSAL_SCHEMA
     _need(type(value) is dict and set(value) == keys and value["schema"] == schema)
-    if role_rehearsal:
-        _need(value["confirmation"] == _STOPPED55_REHEARSAL_CONFIRMATION)
-    if role_inventory or role_rehearsal:
+    if role_rehearsal or workspace:
+        _need(
+            value["confirmation"]
+            == (
+                _WORKSPACE_CONFIRMATION
+                if workspace
+                else _STOPPED55_REHEARSAL_CONFIRMATION
+            )
+        )
+    if role_inventory or role_rehearsal or workspace:
         evidence = value["stop_evidence"]
         _need(
             raw == _canonical(value)
@@ -3521,11 +3547,23 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _Origin.FRESH_STOPPED55_NEGATIVE,
     )
     negative_stop = origin is _Origin.STOPPED55_NEGATIVE
-    rehearsal = origin is _Origin.STOPPED55_ROLE_REHEARSAL
+    workspace = origin is _Origin.STOPPED55_WORKSPACE
+    rehearsal = origin is _Origin.STOPPED55_ROLE_REHEARSAL or workspace
     role_inventory = origin is _Origin.STOPPED55_ROLE_READER or rehearsal
-    _need((request.get("schema") == _STOPPED55_REHEARSAL_SCHEMA) is rehearsal)
+    _need((request.get("schema") == _WORKSPACE_SCHEMA) is workspace)
+    _need(
+        (request.get("schema") == _STOPPED55_REHEARSAL_SCHEMA)
+        is (rehearsal and not workspace)
+    )
     if rehearsal:
-        _need(request.get("confirmation") == _STOPPED55_REHEARSAL_CONFIRMATION)
+        _need(
+            request.get("confirmation")
+            == (
+                _WORKSPACE_CONFIRMATION
+                if workspace
+                else _STOPPED55_REHEARSAL_CONFIRMATION
+            )
+        )
         _require_rehearsal_tmpfs(Path(files.private_output_parent).parent)
     _need(("stop_evidence" in request) is role_inventory)
     _need(
@@ -3675,6 +3713,7 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _Origin.STOPPED55_READER: "_supervisor_stopped55_main_v1",
         _Origin.STOPPED55_ROLE_READER: "_supervisor_stopped55_role_main_v1",
         _Origin.STOPPED55_ROLE_REHEARSAL: "_supervisor_stopped55_rehearsal_main_v1",
+        _Origin.STOPPED55_WORKSPACE: "_supervisor_stopped55_workspace_main_v1",
         _Origin.STOPPED55_NEGATIVE: "_supervisor_stopped55_negative_main_v1",
     }[origin]
     program = (
@@ -3746,6 +3785,7 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
             _Origin.STOPPED55_READER: _STOPPED55_READONLY_STATUS,
             _Origin.STOPPED55_ROLE_READER: _STOPPED55_ROLE_STATUS,
             _Origin.STOPPED55_ROLE_REHEARSAL: _STOPPED55_REHEARSAL_STATUS,
+            _Origin.STOPPED55_WORKSPACE: _WORKSPACE_STATUS,
             _Origin.STOPPED55_NEGATIVE: _STOPPED55_NEGATIVE_STATUS,
         }[origin]
     )
@@ -3755,7 +3795,9 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _need(
             result.get("schema")
             == (
-                "ctcc.retained0055.stopped_role_rehearsal.v1"
+                "ctcc.retained0055.stopped_workspace.v1"
+                if workspace
+                else "ctcc.retained0055.stopped_role_rehearsal.v1"
                 if rehearsal
                 else "ctcc.retained0055.stopped_role_inventory.v1"
             )
@@ -3781,13 +3823,15 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
                 result.get("grants") == [28, 11, 3]
                 and result.get("restricted_logins_verified") == 3
                 and result.get("non_owner_login_count") == 0
-                and result.get("disposable_copy_only") is True
+                and result.get("disposable_copy_only") is (not workspace)
                 and result.get("retained_rows_unchanged_verified") is True
                 and result.get("post_grant_readbacks") == 2
                 and result.get("authenticated_owner_readbacks") == 2
                 and result.get("wrong_owner_password_refused") is True
                 and result.get("owner_trust_removed") is True
             )
+    if workspace:
+        return _publish_workspace_v1(runtime, files, request, result)
     return result
 
 
@@ -3874,11 +3918,26 @@ def _require_rehearsal_tmpfs(directory):
 
 def run_stopped0055_role_rehearsal_supervisor_v1(request_file):
     """Rehearse only the restricted role grants inside isolated disposable storage."""
+    return _run_stopped55_grants_v1(request_file, workspace=False)
+
+
+def run_stopped0055_workspace_supervisor_v1(request_file):
+    """Prepare a single private, offline descendant without opening a service."""
+    return _run_stopped55_grants_v1(request_file, workspace=True)
+
+
+def _run_stopped55_grants_v1(request_file, *, workspace):
     _linux()
     _need(type(request_file) is type(Path()))
-    request, files, source = _read_stopped55_request(request_file, role_rehearsal=True)
+    request, files, source = _read_stopped55_request(
+        request_file, role_rehearsal=not workspace, workspace=workspace
+    )
     root = request_file.parent
     _require_rehearsal_tmpfs(root)
+    if workspace:
+        _private_parent(_WORKSPACE_ROOT.parent)
+        _need(not _WORKSPACE_ROOT.exists() and not _WORKSPACE_ROOT.is_symlink())
+        _need(not _WORKSPACE_ROOT.is_relative_to(root))
     _need(
         request_file == root / "request.json"
         and Path(files.private_output_parent) == root / "operations"
@@ -3906,8 +3965,186 @@ def run_stopped0055_role_rehearsal_supervisor_v1(request_file):
         _canonical({"source": source, "execution_authority": False}),
     )
     return _run_fixed_supervisor_v1(
-        request, files, source, _Origin.STOPPED55_ROLE_REHEARSAL
+        request,
+        files,
+        source,
+        _Origin.STOPPED55_WORKSPACE if workspace else _Origin.STOPPED55_ROLE_REHEARSAL,
     )
+
+
+def _seal_workspace_v1(parent, fd, request, result, identity):
+    """Capture the granted descendant only after a clean shutdown."""
+    _guard()
+    _require_rehearsal_tmpfs(Path("/run"))
+    _need(parent == Path("/run/operations"))
+    _need(_directory_identity(os.fstat(fd)) == identity)
+    _need(
+        result["status"] == _WORKSPACE_STATUS and result["execution_authority"] is False
+    )
+    entries, total = _snapshot_cold_entries_v1(fd)
+    document = {
+        "schema": "ctcc.retained_pg.stopped0055_workspace_inventory.v1",
+        "source": request["source"],
+        "predecessor": request["predecessor"],
+        "system_identifier_sha256": request["route"][
+            "cluster_system_identifier_sha256"
+        ],
+        "reviewed_pins_sha256": _sha(
+            _private_bytes(parent / "reviewed-pins.json", 65536)
+        ),
+        "entries": entries,
+        "regular_bytes": total,
+        "execution_authority": False,
+    }
+    raw = _canonical(document)
+    _need(len(raw) <= 16 * 1024 * 1024)
+    parsed = _cold_tree_entries_v1(document, origin_sha256=_sha(raw))
+    _verify_cold_tree(fd, parsed)
+    _write_private(parent / "workspace-inventory.json", raw)
+    result["workspace_inventory_sha256"] = _sha(raw)
+    result["reviewed_pins_sha256"] = document["reviewed_pins_sha256"]
+
+
+def _publish_workspace_v1(runtime, files, request, result):
+    """Only the verified private working tree and required connection files survive."""
+    _need(request["schema"] == _WORKSPACE_SCHEMA)
+    _need(request["confirmation"] == _WORKSPACE_CONFIRMATION)
+    _need(
+        result["status"] == _WORKSPACE_STATUS
+        and result["disposable_copy_only"] is False
+    )
+    _require_rehearsal_tmpfs(Path(files.private_output_parent).parent)
+    operations = runtime / "operations"
+    _private_parent(operations)
+    working = tuple(operations.glob("ctcc-stopped0055-readonly-*"))
+    _need(
+        len(working) == 1
+        and re.fullmatch(r"ctcc-stopped0055-readonly-[0-9a-f]{32}", working[0].name)
+        is not None
+    )
+    data = working[0] / "runtime/data"
+    _need(data.resolve(strict=True) == data)
+    _need(data.stat().st_dev == operations.stat().st_dev)
+    raw = _private_bytes(
+        operations / "workspace-inventory.json",
+        16 * 1024 * 1024,
+        expected=result["workspace_inventory_sha256"],
+    )
+    document = json.loads(raw)
+    _need(
+        raw == _canonical(document)
+        and document["schema"] == "ctcc.retained_pg.stopped0055_workspace_inventory.v1"
+        and document["source"] == request["source"]
+        and document["predecessor"] == request["predecessor"]
+        and document["system_identifier_sha256"]
+        == request["route"]["cluster_system_identifier_sha256"]
+        and document["reviewed_pins_sha256"] == result["reviewed_pins_sha256"]
+        and document["execution_authority"] is False
+    )
+    parsed = _cold_tree_entries_v1(document, origin_sha256=_sha(raw))
+    pins_bytes = _private_bytes(
+        operations / "reviewed-pins.json",
+        65536,
+        expected=result["reviewed_pins_sha256"],
+    )
+    pins = json.loads(pins_bytes)
+    route = request["route"]
+    source = request["source"]
+    role_oids = pins["role_oids"]
+    _need(type(role_oids) is list and len(role_oids) == 3)
+    _need(
+        all(
+            type(oid) is int and 0 < oid < 2**32 and oid != route["owner_oid"]
+            for oid in role_oids
+        )
+    )
+    _need(len(set(role_oids)) == 3)
+    _need(
+        pins_bytes
+        == _canonical(
+            {
+                "schema": "ctcc.native_owner_0056.reviewed_upgrade_inputs.v2",
+                "route": route,
+                "role_names": list(_WORKSPACE_LOGINS),
+                "role_oids": role_oids,
+                "source_commit": source["commit"],
+                "source_tree": source["tree"],
+                "source_archive_sha256": source["archive"],
+            }
+        )
+    )
+    private = {"reviewed-pins.json": pins_bytes}
+    for label, role in zip(
+        ("rehearsal-owner", "writer", "custody", "frame-reader"),
+        (route["owner"], *_WORKSPACE_LOGINS),
+        strict=True,
+    ):
+        path = operations / (label + ".private")
+        dsn = _private_bytes(path, 8192)
+        prefix = f"postgresql+asyncpg://{role}:".encode("ascii")
+        suffix = f"@127.0.0.1:{PORT}/{route['database']}".encode("ascii")
+        _need(
+            dsn.startswith(prefix)
+            and dsn.endswith(suffix)
+            and re.fullmatch(rb"[A-Za-z0-9_-]{64}", dsn[len(prefix) : -len(suffix)])
+            is not None
+        )
+        private[("owner" if label == "rehearsal-owner" else label) + ".private"] = dsn
+    tls = _tls_inputs(files)
+    _need(_sha(tls[0]) == route["ca_sha256"])
+    private.update(zip(("ca.pem", "server.pem", "server.key"), tls, strict=True))
+    hba = _private_bytes(working[0] / "runtime/hba.conf", 4096, owner=70)
+    _need(
+        hba
+        == (
+            f"hostssl {route['database']} {route['owner']} 127.0.0.1/32 scram-sha-256\n"
+            f"hostssl {route['database']} {','.join(_WORKSPACE_LOGINS)} 127.0.0.1/32 scram-sha-256\n"
+            "local all all reject\nhost all all 0.0.0.0/0 reject\nhost all all ::0/0 reject\n"
+        ).encode("ascii")
+    )
+    private["hba.conf"] = hba
+    destination = _WORKSPACE_ROOT
+    _private_parent(destination.parent)
+    _need(not destination.is_relative_to(Path(files.private_output_parent).parent))
+    source_fd = os.open(data, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        _verify_cold_tree(source_fd, parsed)
+        destination.mkdir(mode=0o700)
+        _private_parent(destination)
+        parent_fd = os.open(
+            destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        secret = destination / "private"
+        secret.mkdir(mode=0o700)
+        for name, payload in private.items():
+            _write_private(secret / name, payload)
+        copied = _copy_cold_tree(source_fd, destination / "data", parsed)
+        os.close(copied)
+        _verify_cold_tree(source_fd, parsed)
+    finally:
+        os.close(source_fd)
+    _write_private(destination / "inventory.json", raw)
+    for name, payload in private.items():
+        _need(_private_bytes(secret / name, 65536) == payload)
+    copied = os.open(destination / "data", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        _verify_cold_tree(copied, parsed)
+    finally:
+        os.close(copied)
+    _need(_private_bytes(destination / "inventory.json", 16 * 1024 * 1024) == raw)
+    completed = {
+        **result,
+        "workspace_held_offline": True,
+        "activation_authorized": False,
+    }
+    receipt = _canonical(completed)
+    _write_private(destination / "accepted.json", receipt)
+    _need(_private_bytes(destination / "accepted.json", 65536) == receipt)
+    return completed
 
 
 def _completed_owned_data_v1(owned, origin, *, committed):
@@ -4166,11 +4403,17 @@ async def _execute_stopped55_v1(
     route = negative.canonical.OwnerRoutePinsV1(**request["route"])
     source = request["source"]
     role_inventory = "stop_evidence" in request
-    rehearsal = request.get("schema") == _STOPPED55_REHEARSAL_SCHEMA
+    workspace = request.get("schema") == _WORKSPACE_SCHEMA
+    rehearsal = workspace or request.get("schema") == _STOPPED55_REHEARSAL_SCHEMA
     if rehearsal:
         _need(
             role_inventory
-            and request.get("confirmation") == _STOPPED55_REHEARSAL_CONFIRMATION
+            and request.get("confirmation")
+            == (
+                _WORKSPACE_CONFIRMATION
+                if workspace
+                else _STOPPED55_REHEARSAL_CONFIRMATION
+            )
         )
         _require_rehearsal_tmpfs(Path("/run"))
     _need(
@@ -4296,6 +4539,7 @@ async def _execute_stopped55_v1(
             cluster_name=cluster_name,
             tls=tls,
             role_rehearsal=rehearsal,
+            workspace=workspace,
         )
         _need(settings["default_transaction_read_only"] == "on")
         _mount_pg_image(Path(files.pg_rootfs), pg_rootfs, runtime)
@@ -4434,7 +4678,14 @@ async def _execute_stopped55_v1(
                 _need(_namespaces() == namespaces and server.poll() is None)
                 _need(_directory_identity(os.fstat(working_fd)) == working_identity)
                 result = await negative._rehearse_restricted_grants_v1(
-                    engine, pins, archive, context, result, namespaces, runtime=runtime
+                    engine,
+                    pins,
+                    archive,
+                    context,
+                    result,
+                    namespaces,
+                    runtime=runtime,
+                    workspace=workspace,
                 )
         else:
             result = await negative._plan_stopped_copy_v1(
@@ -4450,6 +4701,8 @@ async def _execute_stopped55_v1(
         _need(stopped_status == "FAST_SHUTDOWN_0")
         _need(_control_state(_run_image(control, common, 5)) == system)
         _verify_cold_tree(cold_fd, parsed)
+        if workspace:
+            _seal_workspace_v1(parent, working_fd, request, result, working_identity)
         if fault_lane is not None:
             return {
                 **result,
@@ -4526,8 +4779,12 @@ def _supervisor_stopped55_rehearsal_main_v1():
     return _supervisor_stopped55_main_v1(role_rehearsal=True)
 
 
+def _supervisor_stopped55_workspace_main_v1():
+    return _supervisor_stopped55_main_v1(workspace=True)
+
+
 def _supervisor_stopped55_main_v1(
-    *, negative_stop=False, role_inventory=False, role_rehearsal=False
+    *, negative_stop=False, role_inventory=False, role_rehearsal=False, workspace=False
 ):
     try:
         _linux()
@@ -4537,6 +4794,7 @@ def _supervisor_stopped55_main_v1(
             apply=negative_stop,
             role_inventory=role_inventory,
             role_rehearsal=role_rehearsal,
+            workspace=workspace,
         )
         _need(_current_executable_sha() == PYTHON_ELF_SHA256)
         _require_runtime_provider(files, logical=True)

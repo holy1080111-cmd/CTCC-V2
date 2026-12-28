@@ -197,6 +197,8 @@ def test_role_rehearsal_requires_distinct_confirmed_request(tmp_path, monkeypatc
     )
     path = tmp_path / "request.json"
     assert subject._read_stopped55_request(path, role_rehearsal=True)[0] == packet
+    with pytest.raises(subject.RetainedBootstrapRefused):
+        subject._read_stopped55_request(path, workspace=True)
     for flags in (
         {},
         {"apply": True},
@@ -209,6 +211,32 @@ def test_role_rehearsal_requires_distinct_confirmed_request(tmp_path, monkeypatc
     packet["confirmation"] = subject._STOPPED55_NEGATIVE_CONFIRMATION
     with pytest.raises(subject.RetainedBootstrapRefused):
         subject._read_stopped55_request(path, role_rehearsal=True)
+    packet.update(
+        schema=subject._WORKSPACE_SCHEMA, confirmation=subject._WORKSPACE_CONFIRMATION
+    )
+    assert subject._read_stopped55_request(path, workspace=True)[0] == packet
+    for flags in (
+        {"role_rehearsal": True},
+        {"workspace": True, "role_rehearsal": True},
+    ):
+        with pytest.raises(subject.RetainedBootstrapRefused):
+            subject._read_stopped55_request(path, **flags)
+    packet["confirmation"] = subject._STOPPED55_REHEARSAL_CONFIRMATION
+    with pytest.raises(subject.RetainedBootstrapRefused):
+        subject._read_stopped55_request(path, workspace=True)
+
+
+def test_workspace_refuses_existing_destination_before_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(subject, "_linux", lambda: None)
+    monkeypatch.setattr(subject, "_require_rehearsal_tmpfs", lambda _: None)
+    monkeypatch.setattr(subject, "_private_parent", lambda _: None)
+    monkeypatch.setattr(subject, "_WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(
+        subject, "_read_stopped55_request", lambda *a, **kw: ({}, None, {})
+    )
+    with pytest.raises(subject.RetainedBootstrapRefused):
+        subject.run_stopped0055_workspace_supervisor_v1(tmp_path / "request.json")
+    assert not any(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(

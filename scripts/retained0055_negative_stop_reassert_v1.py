@@ -627,7 +627,7 @@ async def _verify_rehearsal_owner_v1(
 
 
 async def _rehearse_restricted_grants_v1(
-    engine, pins, archive, context, inventory, namespaces, *, runtime
+    engine, pins, archive, context, inventory, namespaces, *, runtime, workspace=False
 ):
     """Private native child only. Never return a credential or a reusable authorization."""
     import secrets
@@ -663,7 +663,8 @@ async def _rehearse_restricted_grants_v1(
     layouts, before = await _rehearsal_snapshot_v1(
         engine, pins, expected_after_sha256=inventory["after_snapshot_sha256"]
     )
-    names = custody._REHEARSAL_LOGINS
+    _need(type(workspace) is bool)
+    names = custody._WORKSPACE_LOGINS if workspace else custody._REHEARSAL_LOGINS
     arguments = dict(zip(("writer", "custody", "frame_reader"), names, strict=True))
     passwords = tuple(secrets.token_urlsafe(48) for _ in names)
     owner_password = secrets.token_urlsafe(48)
@@ -742,7 +743,7 @@ async def _rehearse_restricted_grants_v1(
                   END LOOP;
                 END $roles$
             """)
-            await provision.core._roles(connection, names, route.owner_oid)
+            role_oids = await provision.core._roles(connection, names, route.owner_oid)
         async with admin.connect() as connection:
             core = await provision.core.provision_current55_core_grants(
                 connection, **arguments
@@ -808,11 +809,41 @@ async def _rehearse_restricted_grants_v1(
                 )
             )
             _need(current["roles_sha256"] != before["roles_sha256"])
+        if workspace:
+            from dataclasses import asdict
+
+            from scripts.native_owner_route_preflight_0056_v1 import _private_owner_url
+
+            private = Path("/run/operations")
+            reviewed = {
+                "schema": "ctcc.native_owner_0056.reviewed_upgrade_inputs.v2",
+                **asdict(pins.retained),
+                "role_names": list(names),
+                "role_oids": [role_oids[name] for name in names],
+            }
+            raw = custody._canonical(reviewed)
+            path = private / "reviewed-pins.json"
+            custody._write_private(path, raw)
+            approved = canonical._load_upgrade_pins_v2(path, custody._sha(raw))
+            _need(approved.role_names == names and approved.route == route)
+            for label, actor in zip(
+                ("writer", "custody", "frame-reader"), engines[1:], strict=True
+            ):
+                dsn = private / (label + ".private")
+                custody._write_private(
+                    dsn, actor.url.render_as_string(hide_password=False).encode("ascii")
+                )
+                canonical._require_positive_private_file_v2(dsn)
+                _need(_private_owner_url(dsn) == actor.url)
     _source(pins, archive)
     return {
         **inventory,
-        "schema": "ctcc.retained0055.stopped_role_rehearsal.v1",
-        "status": custody._STOPPED55_REHEARSAL_STATUS,
+        "schema": "ctcc.retained0055.stopped_workspace.v1"
+        if workspace
+        else "ctcc.retained0055.stopped_role_rehearsal.v1",
+        "status": custody._WORKSPACE_STATUS
+        if workspace
+        else custody._STOPPED55_REHEARSAL_STATUS,
         "grants": grants,
         "restricted_logins_verified": 3,
         "retained_rows_unchanged_verified": True,
@@ -822,7 +853,7 @@ async def _rehearse_restricted_grants_v1(
         "owner_trust_removed": True,
         "mutation_performed": True,
         "commit_attempts": 4,
-        "disposable_copy_only": True,
+        "disposable_copy_only": not workspace,
     }
 
 

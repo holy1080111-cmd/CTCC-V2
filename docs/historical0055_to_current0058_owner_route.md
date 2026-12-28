@@ -73,6 +73,21 @@ SCRAM over TLS. The verifier requires rejection of an incorrect password,
 two successful owner observations and two post-grant readbacks. Destroy
 the temporary mount on exit. Credentials stay inside the private copy.
 
+To prepare a single offline working database, the distinct Linux supervisor
+`run_stopped0055_workspace_supervisor_v1` requires the same private temporary
+mount, two sealed inventories and Stop receipt, with request schema
+`ctcc.retained_pg.stopped0055_workspace_request.v1` and confirmation
+`PREPARE ONE OFFLINE STOPPED 0055 WORKSPACE`. It refuses an existing
+destination. After role and TLS verification, clean shutdown and original
+file verification, it copies the descendant into a new root-owned directory
+`/root/ctcc-retained-0055-workspace`. It reads the full copy back against
+the post-grant inventory. Verify the full canonical `accepted.json` against
+the supervisor receipt and inventory digest. The separate `private` directory contains the four
+connection files, TLS material, host access rules and reviewed owner pins.
+Keep these files outside exports and reports. Revalidate these inputs before
+using the separate stopped-account procedure. The workspace receipt grants
+no permission to launch services or authorize trading.
+
 ## Existing42-grant physical55 route
 
 Run the following only from the exact reviewed source on the Linux owner host.
