@@ -3229,8 +3229,6 @@ def _stopped55_role_evidence(request, raw):
         and stopped["source_archive_sha256"] == previous["source_archive_sha256"]
         and binding["database_oid"] == route["database_oid"]
         and binding["owner_oid"] == route["owner_oid"]
-        and binding["maintenance_lock_profile_sha256"]
-        == request["maintenance_settings_sha256"]
     )
     return stopped, parsed, prior, accepted
 
@@ -4305,7 +4303,13 @@ async def _execute_stopped55_v1(
                 result["negative_eligibility_sha256"] = request["eligibility"]["sha256"]
         elif role_inventory:
             result = await negative.observe_stopped_revision_one_v1(
-                engine, pins, archive, expected_after_sha256=expected_after_sha256
+                engine,
+                pins,
+                archive,
+                expected_after_sha256=expected_after_sha256,
+                expected_lock_profile_sha256=stopped["private_parent_operation"][
+                    "maintenance_lock_profile_sha256"
+                ],
             )
         else:
             result = await negative._plan_stopped_copy_v1(

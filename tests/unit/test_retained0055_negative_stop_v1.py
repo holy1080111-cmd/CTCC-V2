@@ -128,6 +128,7 @@ def stopped_role_reader(monkeypatch):
 
     async def maintenance(_connection):
         events.append("maintenance")
+        return "e" * 64
 
     monkeypatch.setattr(subject, "AsyncEngine", Engine)
     monkeypatch.setattr(subject, "_source", lambda *_args: events.append("source"))
@@ -138,14 +139,26 @@ def stopped_role_reader(monkeypatch):
     engine = Engine()
     expected = subject._digest(snapshot)
 
-    async def read():
+    async def read(lock_profile="e" * 64):
         return await subject.observe_stopped_revision_one_v1(
-            engine, _pins(), object(), expected_after_sha256=expected
+            engine,
+            _pins(),
+            object(),
+            expected_after_sha256=expected,
+            expected_lock_profile_sha256=lock_profile,
         )
 
     return SimpleNamespace(
         read=read, snapshot=snapshot, rows=rows, settings=settings, events=events
     )
+
+
+@pytest.mark.asyncio
+async def test_revision_one_rejects_a_different_lock_profile(stopped_role_reader):
+    with pytest.raises(subject.NegativeStopRefused):
+        await stopped_role_reader.read("a" * 64)
+    assert "snapshot" not in stopped_role_reader.events
+    assert stopped_role_reader.events[-1] == "rollback"
 
 
 @pytest.mark.asyncio

@@ -361,7 +361,7 @@ async def _role_inventory_v1(connection, owner_oid):
 
 
 async def observe_stopped_revision_one_v1(
-    engine, pins, archive_file, *, expected_after_sha256
+    engine, pins, archive_file, *, expected_after_sha256, expected_lock_profile_sha256
 ) -> dict:
     """Observe an isolated descendant of the sealed post-Stop copy. DATA only."""
     from scripts import retained_pg_bootstrap_custody_v1 as custody
@@ -371,6 +371,7 @@ async def observe_stopped_revision_one_v1(
     _need(type(engine) is AsyncEngine and type(engine.pool) is NullPool)
     _need(pins.reviewed_snapshot_sha256 is None)
     _need(owner.original._digest(expected_after_sha256))
+    _need(owner.original._digest(expected_lock_profile_sha256))
     _source(pins, archive_file)
     observations = []
     async with asyncio.timeout(300):
@@ -389,7 +390,10 @@ async def observe_stopped_revision_one_v1(
                         tuple(settings.one())
                         == ("on", "on", "repeatable read", "127.0.0.1")
                     )
-                    await custody._read_maintenance_lock_profile_v1(connection)
+                    _need(
+                        await custody._read_maintenance_lock_profile_v1(connection)
+                        == expected_lock_profile_sha256
+                    )
                     custody._guard()
                     # Bound both catalog sets before _observe hashes the full
                     # cluster role state in this same repeatable-read snapshot.

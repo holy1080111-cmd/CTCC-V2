@@ -296,11 +296,16 @@ def test_noncanonical_public_receipt_refused(evidence):
         _verify(evidence, acceptance_receipt=raw, acceptance_sha256=custody._sha(raw))
 
 
-@pytest.mark.parametrize("drift", ["origin", "receipt", "directory"])
+@pytest.mark.parametrize("drift", ["origin", "receipt", "directory", "lock_profile"])
 def test_pair_rejects_a_different_predecessor(evidence, monkeypatch, drift):
     current, wrapper = evidence
     previous = {
-        "private_parent_operation": {"database_oid": 21},
+        "private_parent_operation": {
+            "database_oid": 21,
+            "maintenance_lock_profile_sha256": current["private_parent_operation"][
+                "maintenance_lock_profile_sha256"
+            ],
+        },
         "native_result": {"after_sha256": _BEFORE},
         "accepted_native_result_sha256": current["native_result"][
             "native_predecessor_acceptance_sha256"
@@ -313,6 +318,10 @@ def test_pair_rejects_a_different_predecessor(evidence, monkeypatch, drift):
         old_tree[3] = "0" * 64
     elif drift == "receipt":
         previous["accepted_native_result_sha256"] = "0" * 64
+    elif drift == "lock_profile":
+        previous["private_parent_operation"]["maintenance_lock_profile_sha256"] = (
+            "0" * 64
+        )
     else:
         previous["stopped_directory_identity"] = current["stopped_directory_identity"]
     prior = custody._canonical(previous)

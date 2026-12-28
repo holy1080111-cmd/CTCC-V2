@@ -292,6 +292,8 @@ def verify_stopped0055_pair_v1(
         )
         custody._need(
             current["private_parent_operation"]["origin_sha256"] == old_tree[3]
+            and current["private_parent_operation"]["maintenance_lock_profile_sha256"]
+            == original["private_parent_operation"]["maintenance_lock_profile_sha256"]
             and current["native_result"]["native_predecessor_acceptance_sha256"]
             == original["accepted_native_result_sha256"]
             and current["stopped_directory_identity"]
