@@ -166,6 +166,28 @@ def stopped_role_reader(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_rehearsal_requires_no_other_login_or_uncertain_activity(
+    stopped_role_reader,
+):
+    from scripts import native_owner_upgrade_0057_v1 as shared
+
+    reader = stopped_role_reader
+    with pytest.raises(subject.NegativeStopRefused):
+        subject._require_rehearsal_inventory_v1(await reader.read())
+    del reader.rows[2:]
+    inventory = await reader.read()
+    subject._require_rehearsal_inventory_v1(inventory)
+    for key in shared._COUNTS:
+        inventory["unresolved_local_counts"][key] = 1
+        with pytest.raises(shared.OwnerProfileUpgrade0057Refused):
+            subject._require_rehearsal_inventory_v1(inventory)
+        inventory["unresolved_local_counts"][key] = 0
+    inventory["owner_only_table_grants_verified"] = False
+    with pytest.raises(subject.NegativeStopRefused):
+        subject._require_rehearsal_inventory_v1(inventory)
+
+
+@pytest.mark.asyncio
 async def test_revision_one_rejects_a_different_lock_profile(stopped_role_reader):
     with pytest.raises(subject.NegativeStopRefused):
         await stopped_role_reader.read("a" * 64)

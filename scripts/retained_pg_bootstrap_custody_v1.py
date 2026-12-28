@@ -130,6 +130,16 @@ _PRESERVED_PLAN_STATUS = "PRESERVED_COLD_0017_READ_ONLY_ELIGIBILITY_VERIFIED"
 _PRESERVED_UPGRADE_STATUS = "PRESERVED_COLD_0017_TO_STOPPED0055_VERIFIED"
 _STOPPED55_READONLY_STATUS = "READ_ONLY_STOPPED_COPY_NEGATIVE_ELIGIBILITY_DATA"
 _STOPPED55_ROLE_STATUS = "STOPPED0055_ROLE_INVENTORY_VERIFIED"
+_STOPPED55_REHEARSAL_STATUS = "STOPPED0055_RESTRICTED_GRANT_REHEARSAL_VERIFIED"
+_STOPPED55_REHEARSAL_CONFIRMATION = (
+    "REHEARSE 0055 RESTRICTED GRANTS ON DISPOSABLE COPY ONLY"
+)
+_STOPPED55_REHEARSAL_SCHEMA = "ctcc.retained_pg.stopped0055_role_rehearsal_request.v1"
+_REHEARSAL_LOGINS = (
+    "ctcc_rehearsal_writer",
+    "ctcc_rehearsal_custody",
+    "ctcc_rehearsal_frame",
+)
 _STOPPED55_NEGATIVE_STATUS = "COMMITTED_NEGATIVE_STOP_READBACK_VERIFIED"
 _STOPPED55_NEGATIVE_CONFIRMATION = "REASSERT STORED STOP AT DB0055 REVISION ZERO"
 _STOPPED55_NEGATIVE_LAUNCHES = "/root/ctcc-stopped0055-negative-stop-launches"
@@ -252,6 +262,7 @@ class _Origin(Enum):
     FRESH_FIXTURE = "fresh_canonical17_cold_fixture"
     STOPPED55_READER = "preserved_stopped0055_reader"
     STOPPED55_ROLE_READER = "preserved_stopped0055_revision_one_role_reader"
+    STOPPED55_ROLE_REHEARSAL = "disposable_stopped0055_revision_one_role_rehearsal"
     STOPPED55_NEGATIVE = "preserved_stopped0055_negative_stop"
     FRESH_STOPPED55_NEGATIVE = "fresh_stopped0055_negative_stop_fixture"
 
@@ -2036,7 +2047,10 @@ def _mount_pg_image(image, rootfs, runtime):
         os.chmod(path, 0o666)
 
 
-def _bootstrap_config(runtime, *, database, owner, cluster_name, tls):
+def _bootstrap_config(
+    runtime, *, database, owner, cluster_name, tls, role_rehearsal=False
+):
+    _need(type(role_rehearsal) is bool)
     _need(
         all(
             type(value) is str and _NAME.fullmatch(value) is not None
@@ -2105,14 +2119,15 @@ def _bootstrap_config(runtime, *, database, owner, cluster_name, tls):
         uid=70,
         gid=70,
     )
+    hba = f"hostssl {database} {owner} 127.0.0.1/32 trust\n"
+    if role_rehearsal:
+        _need(owner not in _REHEARSAL_LOGINS)
+        hba += f"hostssl {database} {','.join(_REHEARSAL_LOGINS)} 127.0.0.1/32 scram-sha-256\n"
     _write_private(
         runtime / "hba.conf",
         (
-            "hostssl "
-            + database
-            + " "
-            + owner
-            + " 127.0.0.1/32 trust\nlocal all all reject\nhost all all 0.0.0.0/0 reject\nhost all all ::0/0 reject\n"
+            hba
+            + "local all all reject\nhost all all 0.0.0.0/0 reject\nhost all all ::0/0 reject\n"
         ).encode("ascii"),
         uid=70,
         gid=70,
@@ -3065,9 +3080,12 @@ def _read_request(path):
     return value, RetainedBootstrapFilesV1(**value["files"]), source
 
 
-def _read_stopped55_request(path, *, apply=False, role_inventory=False):
+def _read_stopped55_request(
+    path, *, apply=False, role_inventory=False, role_rehearsal=False
+):
     _need(
-        type(apply) is type(role_inventory) is bool and not (apply and role_inventory)
+        type(apply) is type(role_inventory) is type(role_rehearsal) is bool
+        and sum((apply, role_inventory, role_rehearsal)) <= 1
     )
     raw = _private_bytes(path, 65536)
     value = json.loads(raw)
@@ -3086,8 +3104,13 @@ def _read_stopped55_request(path, *, apply=False, role_inventory=False):
     if role_inventory:
         keys.add("stop_evidence")
         schema = "ctcc.retained_pg.stopped0055_role_inventory_request.v1"
+    if role_rehearsal:
+        keys |= {"stop_evidence", "confirmation"}
+        schema = _STOPPED55_REHEARSAL_SCHEMA
     _need(type(value) is dict and set(value) == keys and value["schema"] == schema)
-    if role_inventory:
+    if role_rehearsal:
+        _need(value["confirmation"] == _STOPPED55_REHEARSAL_CONFIRMATION)
+    if role_inventory or role_rehearsal:
         evidence = value["stop_evidence"]
         _need(
             raw == _canonical(value)
@@ -3498,7 +3521,12 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _Origin.FRESH_STOPPED55_NEGATIVE,
     )
     negative_stop = origin is _Origin.STOPPED55_NEGATIVE
-    role_inventory = origin is _Origin.STOPPED55_ROLE_READER
+    rehearsal = origin is _Origin.STOPPED55_ROLE_REHEARSAL
+    role_inventory = origin is _Origin.STOPPED55_ROLE_READER or rehearsal
+    _need((request.get("schema") == _STOPPED55_REHEARSAL_SCHEMA) is rehearsal)
+    if rehearsal:
+        _need(request.get("confirmation") == _STOPPED55_REHEARSAL_CONFIRMATION)
+        _require_rehearsal_tmpfs(Path(files.private_output_parent).parent)
     _need(("stop_evidence" in request) is role_inventory)
     _need(
         type(files)
@@ -3646,6 +3674,7 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _Origin.FRESH_STOPPED55_NEGATIVE: "_supervisor_fresh_stop_main_v1",
         _Origin.STOPPED55_READER: "_supervisor_stopped55_main_v1",
         _Origin.STOPPED55_ROLE_READER: "_supervisor_stopped55_role_main_v1",
+        _Origin.STOPPED55_ROLE_REHEARSAL: "_supervisor_stopped55_rehearsal_main_v1",
         _Origin.STOPPED55_NEGATIVE: "_supervisor_stopped55_negative_main_v1",
     }[origin]
     program = (
@@ -3716,6 +3745,7 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
             _Origin.FRESH_STOPPED55_NEGATIVE: _FRESH_STOP_SUCCESS_STATUS,
             _Origin.STOPPED55_READER: _STOPPED55_READONLY_STATUS,
             _Origin.STOPPED55_ROLE_READER: _STOPPED55_ROLE_STATUS,
+            _Origin.STOPPED55_ROLE_REHEARSAL: _STOPPED55_REHEARSAL_STATUS,
             _Origin.STOPPED55_NEGATIVE: _STOPPED55_NEGATIVE_STATUS,
         }[origin]
     )
@@ -3723,13 +3753,18 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
     if role_inventory:
         previous = request["predecessor"]
         _need(
-            result.get("schema") == "ctcc.retained0055.stopped_role_inventory.v1"
+            result.get("schema")
+            == (
+                "ctcc.retained0055.stopped_role_rehearsal.v1"
+                if rehearsal
+                else "ctcc.retained0055.stopped_role_inventory.v1"
+            )
             and result.get("database_head") == "0055"
             and result.get("control_revision") == 1
             and result.get("independent_readbacks") == 2
             and type(result.get("commit_attempts")) is int
-            and result["commit_attempts"] == 0
-            and result.get("mutation_performed") is False
+            and result["commit_attempts"] == (4 if rehearsal else 0)
+            and result.get("mutation_performed") is rehearsal
             and result.get("schema_upgrade_authorized") is False
             and result.get("owner_only_table_grants_verified") is True
             and result.get("stopped_source_unchanged_verified") is True
@@ -3741,6 +3776,15 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
             and result.get("native_predecessor_acceptance_sha256")
             == previous["native_acceptance_sha256"]
         )
+        if rehearsal:
+            _need(
+                result.get("grants") == [28, 11, 3]
+                and result.get("restricted_logins_verified") == 3
+                and result.get("non_owner_login_count") == 0
+                and result.get("disposable_copy_only") is True
+                and result.get("retained_rows_unchanged_verified") is True
+                and result.get("post_grant_readbacks") == 2
+            )
     return result
 
 
@@ -3796,6 +3840,70 @@ def run_stopped0055_role_inventory_supervisor_v1(request_file):
         _private_parent(Path(request["stop_evidence"][key]).parent)
     return _run_fixed_supervisor_v1(
         request, files, source, _Origin.STOPPED55_ROLE_READER
+    )
+
+
+def _require_rehearsal_tmpfs(directory):
+    """Accept an exact private tmpfs mount, never a persistent output tree."""
+    _private_parent(directory)
+    info = directory.stat()
+    _need((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, 0, 0o700))
+    entries = Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines()
+    mounts = [line.split() for line in entries if line.split()[4] == str(directory)]
+    _need(len(mounts) == 1)
+    mount = mounts[0]
+    separator = mount.index("-")
+    expected_root = (
+        re.fullmatch(
+            r"/operations/ctcc-preserved-supervisor-[a-f0-9]{32}/runtime", mount[3]
+        )
+        if directory == Path("/run")
+        else mount[3] == "/"
+    )
+    _need(
+        expected_root
+        and mount[separator + 1] == "tmpfs"
+        and mount[2] == f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+        and {"rw", "nosuid", "nodev", "noexec"} <= set(mount[5].split(","))
+        and separator == 6
+    )
+
+
+def run_stopped0055_role_rehearsal_supervisor_v1(request_file):
+    """Rehearse only the restricted role grants inside isolated disposable storage."""
+    _linux()
+    _need(type(request_file) is type(Path()))
+    request, files, source = _read_stopped55_request(request_file, role_rehearsal=True)
+    root = request_file.parent
+    _require_rehearsal_tmpfs(root)
+    _need(
+        request_file == root / "request.json"
+        and Path(files.private_output_parent) == root / "operations"
+        and Path(files.ca_certificate_file) == root / "ca.pem"
+        and Path(files.server_certificate_file) == root / "cert.pem"
+        and Path(files.server_private_key_file) == root / "key.pem"
+        and Path(files.source_archive_file) == root / "source.tar"
+        and Path(request["stop_evidence"]["acceptance_file"])
+        == root / "stop-acceptance.json"
+        and all(
+            Path(item).is_absolute() and not Path(item).is_relative_to(root)
+            for item in (
+                files.cold_directory,
+                files.cold_manifest_file,
+                request["stop_evidence"]["prior_file"],
+            )
+        )
+    )
+    _private_parent(Path(request["stop_evidence"]["prior_file"]).parent)
+    _private_parent(root / "operations")
+    _need(not any((root / "operations").iterdir()))
+    _need((root / "operations").stat().st_dev == root.stat().st_dev)
+    _write_private(
+        root / "role-rehearsal.once",
+        _canonical({"source": source, "execution_authority": False}),
+    )
+    return _run_fixed_supervisor_v1(
+        request, files, source, _Origin.STOPPED55_ROLE_REHEARSAL
     )
 
 
@@ -4055,6 +4163,13 @@ async def _execute_stopped55_v1(
     route = negative.canonical.OwnerRoutePinsV1(**request["route"])
     source = request["source"]
     role_inventory = "stop_evidence" in request
+    rehearsal = request.get("schema") == _STOPPED55_REHEARSAL_SCHEMA
+    if rehearsal:
+        _need(
+            role_inventory
+            and request.get("confirmation") == _STOPPED55_REHEARSAL_CONFIRMATION
+        )
+        _require_rehearsal_tmpfs(Path("/run"))
     _need(
         not role_inventory
         or (not negative_stop and fresh_stopped is None and fault_lane is None)
@@ -4177,6 +4292,7 @@ async def _execute_stopped55_v1(
             owner=route.owner,
             cluster_name=cluster_name,
             tls=tls,
+            role_rehearsal=rehearsal,
         )
         _need(settings["default_transaction_read_only"] == "on")
         _mount_pg_image(Path(files.pg_rootfs), pg_rootfs, runtime)
@@ -4311,6 +4427,12 @@ async def _execute_stopped55_v1(
                     "maintenance_lock_profile_sha256"
                 ],
             )
+            if rehearsal:
+                _need(_namespaces() == namespaces and server.poll() is None)
+                _need(_directory_identity(os.fstat(working_fd)) == working_identity)
+                result = await negative._rehearse_restricted_grants_v1(
+                    engine, pins, archive, context, result, namespaces
+                )
         else:
             result = await negative._plan_stopped_copy_v1(
                 engine, pins, archive, expected_after_sha256=expected_after_sha256
@@ -4351,7 +4473,7 @@ async def _execute_stopped55_v1(
             "stopped_source_unchanged_verified": True,
             "distinct_working_copy_verified": True,
             "owned_server_fast_shutdown_verified": True,
-            "commit_attempts": int(committed),
+            "commit_attempts": 4 if rehearsal else int(committed),
         }
     except negative.NegativeStopCommitUnknown:
         raise RetainedBootstrapCommitUnknown(
@@ -4397,7 +4519,13 @@ def _supervisor_stopped55_role_main_v1():
     return _supervisor_stopped55_main_v1(role_inventory=True)
 
 
-def _supervisor_stopped55_main_v1(*, negative_stop=False, role_inventory=False):
+def _supervisor_stopped55_rehearsal_main_v1():
+    return _supervisor_stopped55_main_v1(role_rehearsal=True)
+
+
+def _supervisor_stopped55_main_v1(
+    *, negative_stop=False, role_inventory=False, role_rehearsal=False
+):
     try:
         _linux()
         _need(Path(__file__).resolve().parents[1] == Path("/run/resources/source"))
@@ -4405,6 +4533,7 @@ def _supervisor_stopped55_main_v1(*, negative_stop=False, role_inventory=False):
             Path("/run/request.json"),
             apply=negative_stop,
             role_inventory=role_inventory,
+            role_rehearsal=role_rehearsal,
         )
         _need(_current_executable_sha() == PYTHON_ELF_SHA256)
         _require_runtime_provider(files, logical=True)

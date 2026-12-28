@@ -76,6 +76,28 @@ back. A partial commit is a failure requiring review, never a grant retry. The
 effective Compose dependency is `postgres healthy -> migration55 completed ->
 provision55`; it cannot run the provisioner directly after58.
 
+If the retained 0055 ledger has a stopped legacy singleton and no account
+controls or control journal, the negative-only setup below can create the
+first stopped account record. It requires the three restricted roles, all
+42 grants, current signed Demo identity and the exact reviewed owner route.
+Run this only on the separately approved working database with the private
+native-only Demo settings, all order writes disabled and services stopped.
+
+```sh
+python -B -m scripts.initialize_demo_stopped_control_0055 \
+  --create-stopped-control-0055 --instrument "$INSTRUMENT" \
+  --reviewed-pins-file "$PINS56_FILE" --reviewed-pins-sha256 "$PINS56_SHA256" \
+  --owner-dsn-file "$OWNER_DSN_FILE" --ca-file "$CA_FILE" \
+  --source-archive-file "$SOURCE_ARCHIVE_FILE"
+```
+
+The command preserves the legacy singleton and requires ten zero activity
+counts. It commits the Stop and journal together and verifies both with two
+independent readbacks. For uncertain commit or readback, replace the create
+flag with `--reconcile-only`. Never repeat the write. An existing control,
+even for another account, blocks creation. The receipt does not grant
+startup or trading authority.
+
 For a stopped physical55 database with reviewed V2 pins, check the owner
 inventory before selecting the upgrade command. The pins must identify all
 three existing roles and their OIDs. The check uses the owner login only.

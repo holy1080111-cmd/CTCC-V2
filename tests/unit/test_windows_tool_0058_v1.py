@@ -907,14 +907,20 @@ try:
     assert child == root / "demo-evidence" and child.is_dir()
     child.rmdir()
     import builtins
+    # The isolated subprocess uses the Windows runner's native code page.
+    # Capture the Chinese wizard output using the same encoding at both ends.
+    sys.stdout.reconfigure(encoding="utf-8")
     builtins.input = lambda prompt: "3"
     reporting = {}
-    wizard._link_existing_notion(reporting, root)
     outbox = root / "notion-outbox"
-    assert reporting["submission_outbox_root"] == str(outbox) and outbox.is_dir()
-    assert reporting["submission_outbox_enabled"] is True
-    assert reporting["notion_outbox_enabled"] is False
-    outbox.rmdir()
+    try:
+        wizard._link_existing_notion(reporting, root)
+        assert reporting["submission_outbox_root"] == str(outbox) and outbox.is_dir()
+        assert reporting["submission_outbox_enabled"] is True
+        assert reporting["notion_outbox_enabled"] is False
+    finally:
+        if outbox.exists():
+            outbox.rmdir()
 finally:
     root.rmdir()
 assert "app.trade_qualification.account_native_proof_storage" not in sys.modules
@@ -933,11 +939,13 @@ assert "app.exchange.okx.public_rest" not in sys.modules
         [sys.executable, "-I", "-B", "-c", program, str(ROOT), str(tmp_path)],
         input=json.dumps(doc),
         text=True,
+        encoding="utf-8",
         capture_output=True,
         timeout=30,
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
+    assert "報表設定只套用於新設定檔" in completed.stdout
 
 
 @pytest.mark.parametrize(

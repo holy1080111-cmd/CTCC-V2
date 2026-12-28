@@ -181,6 +181,36 @@ def test_revision_one_reader_cannot_enter_the_old_reader_or_stop(tmp_path, monke
     assert observed == [subject._Origin.STOPPED55_ROLE_READER]
 
 
+def test_role_rehearsal_requires_distinct_confirmed_request(tmp_path, monkeypatch):
+    packet = _stopped55_request(tmp_path)
+    packet.update(
+        schema=subject._STOPPED55_REHEARSAL_SCHEMA,
+        confirmation=subject._STOPPED55_REHEARSAL_CONFIRMATION,
+        stop_evidence={
+            "prior_file": (tmp_path / "prior").as_posix(),
+            "prior_sha256": "c" * 64,
+            "acceptance_file": (tmp_path / "acceptance").as_posix(),
+        },
+    )
+    monkeypatch.setattr(
+        subject, "_private_bytes", lambda *_: subject._canonical(packet)
+    )
+    path = tmp_path / "request.json"
+    assert subject._read_stopped55_request(path, role_rehearsal=True)[0] == packet
+    for flags in (
+        {},
+        {"apply": True},
+        {"role_inventory": True},
+        {"role_inventory": True, "role_rehearsal": True},
+        {"apply": True, "role_rehearsal": True},
+    ):
+        with pytest.raises(subject.RetainedBootstrapRefused):
+            subject._read_stopped55_request(path, **flags)
+    packet["confirmation"] = subject._STOPPED55_NEGATIVE_CONFIRMATION
+    with pytest.raises(subject.RetainedBootstrapRefused):
+        subject._read_stopped55_request(path, role_rehearsal=True)
+
+
 @pytest.mark.parametrize(
     "changed_field", (None, "commit", "tree", "archive", "manifest")
 )

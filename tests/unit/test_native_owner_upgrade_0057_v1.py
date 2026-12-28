@@ -89,6 +89,24 @@ def _document():
     }
 
 
+def test_first_stop_requires_empty_controls_and_preserves_migration_gate():
+    document = _document()
+    with pytest.raises(subject.OwnerProfileUpgrade0057Refused):
+        subject._validate_missing_account_stop(document)
+    document["controls"] = []
+    subject._validate_missing_account_stop(document)
+    with pytest.raises(subject.OwnerProfileUpgrade0057Refused):
+        subject._validate_local(document)
+    for counter in subject._COUNTS:
+        document["counts"][counter] = 1
+        with pytest.raises(subject.OwnerProfileUpgrade0057Refused):
+            subject._validate_missing_account_stop(document)
+        document["counts"][counter] = 0
+    document["automation"][0]["armed"] = True
+    with pytest.raises(subject.OwnerProfileUpgrade0057Refused):
+        subject._validate_missing_account_stop(document)
+
+
 def test_flat_local_check_preserves_existing_loss_risk_and_history_values():
     document = _document()
     before = deepcopy(document)

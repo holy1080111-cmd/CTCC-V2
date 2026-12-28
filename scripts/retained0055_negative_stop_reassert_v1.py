@@ -457,6 +457,261 @@ async def observe_stopped_revision_one_v1(
     }
 
 
+async def _rehearsal_snapshot_v1(engine, pins, *, expected_after_sha256):
+    """Verify the local Stop and existing data before and after temporary grants."""
+    from scripts import native_owner_upgrade_0057_v1 as shared
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+
+    custody._guard()
+    inspection = _inspection_pins_v1(pins)
+    async with engine.connect() as connection:
+        transaction = await _begin(connection, pins, _Phase.READ)
+        try:
+            await owner.rows.heap_am.lock_native_owner_marker_v1(connection)
+            await owner._actor(connection, inspection, "0055", read_only=True)
+            layouts = await owner._layouts(
+                connection, inspection, expected_names=owner._target_tables()
+            )
+            await connection.exec_driver_sql(
+                "LOCK TABLE "
+                + ",".join(
+                    'public."' + name + '"' for name in sorted(owner._target_tables())
+                )
+                + " IN ACCESS SHARE MODE NOWAIT"
+            )
+            await owner.rows.heap_am.require_native_owner_storage_v1(connection)
+            await owner._maintenance(connection, inspection, before_settings=False)
+            snapshot = await owner._state(connection, inspection, layouts)
+            snapshot["control"] = await connection.scalar(_CONTROL_SQL)
+            _need(
+                _control(snapshot["control"], revision=1)["lock_reasons"][-1:]
+                == [guard.REASON]
+            )
+            document = await shared._read_local(connection)
+            if document["controls"]:
+                shared._validate_local(document)
+            else:
+                shared._validate_missing_account_stop(document)
+            if expected_after_sha256 is not None:
+                snapshot[
+                    "legacy_control_audit_metadata_sha256"
+                ] = await _checked_control_audit_metadata_v1(
+                    connection, layouts, pins.retained.route.owner_oid
+                )
+                _need(_digest(snapshot) == expected_after_sha256)
+            return layouts, snapshot
+        finally:
+            await transaction.rollback()
+
+
+def _require_rehearsal_inventory_v1(inventory):
+    from scripts import native_owner_upgrade_0057_v1 as shared
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+
+    _need(type(inventory) is dict)
+    _need(
+        inventory["status"] == custody._STOPPED55_ROLE_STATUS
+        and inventory["database_head"] == "0055"
+        and inventory["control_revision"] == 1
+        and inventory["non_owner_login_count"] == 0
+        and inventory["potential_restricted_login_count"] == 0
+        and inventory["owner_only_table_grants_verified"] is True
+        and inventory["mutation_performed"] is False
+        and inventory["execution_authority"] is False
+        and inventory["schema_upgrade_authorized"] is False
+        and inventory["commit_attempts"] == 0
+        and inventory["independent_readbacks"] == 2
+        and owner.original._digest(inventory["after_snapshot_sha256"])
+        and owner.original._digest(inventory["role_inventory_sha256"])
+    )
+    shared._validate_activity_counts({"counts": inventory["unresolved_local_counts"]})
+
+
+async def _rehearse_restricted_grants_v1(
+    engine, pins, archive, context, inventory, namespaces
+):
+    """Private native child only. Never return a credential or a reusable authorization."""
+    import secrets
+    import ssl
+    from contextlib import AsyncExitStack
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from scripts import provision_native_roles_v1 as provision
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+    from scripts.paper58_container_provision_database_v1 import _scram_verifier
+
+    custody._guard()
+    custody._require_rehearsal_tmpfs(Path("/run"))
+    _need(Path(__file__).resolve().parents[1] == Path("/run/resources/source"))
+    _need(custody._namespaces() == namespaces)
+    _need(type(engine) is AsyncEngine and type(engine.pool) is NullPool)
+    route = pins.retained.route
+    _need(
+        engine.url.drivername == "postgresql+asyncpg"
+        and engine.url.username == route.owner
+        and engine.url.password is None
+        and not engine.url.query
+        and (engine.url.host, engine.url.port, engine.url.database)
+        == ("127.0.0.1", custody.PORT, route.database)
+        and type(context) is ssl.SSLContext
+        and context.check_hostname is True
+        and context.verify_mode == ssl.CERT_REQUIRED
+        and context.minimum_version >= ssl.TLSVersion.TLSv1_2
+    )
+    _require_rehearsal_inventory_v1(inventory)
+    _source(pins, archive)
+    layouts, before = await _rehearsal_snapshot_v1(
+        engine, pins, expected_after_sha256=inventory["after_snapshot_sha256"]
+    )
+    names = custody._REHEARSAL_LOGINS
+    arguments = dict(zip(("writer", "custody", "frame_reader"), names, strict=True))
+    passwords = tuple(secrets.token_urlsafe(48) for _ in names)
+    async with AsyncExitStack() as stack:
+        engines = []
+        for url in (
+            engine.url,
+            *(
+                engine.url.set(username=name, password=password)
+                for name, password in zip(names, passwords, strict=True)
+            ),
+        ):
+            channel = create_async_engine(
+                url,
+                poolclass=NullPool,
+                hide_parameters=True,
+                connect_args={
+                    "ssl": context,
+                    "timeout": 10,
+                    "server_settings": {"default_transaction_read_only": "off"},
+                },
+            )
+            stack.push_async_callback(channel.dispose)
+            engines.append(channel)
+        admin, writer, carrier, frame = engines
+        custody._guard()
+        _need(custody._namespaces() == namespaces)
+        async with admin.begin() as connection:
+            for setting in canonical._OWNER_SETTINGS:
+                await connection.exec_driver_sql(setting)
+            await connection.execute(canonical._OWNER_LOCK)
+            await owner._actor(
+                connection, _inspection_pins_v1(pins), "0055", read_only=False
+            )
+            await owner._maintenance(
+                connection, _inspection_pins_v1(pins), before_settings=False
+            )
+            roles = await _role_inventory_v1(connection, route.owner_oid)
+            _need(
+                roles["role_inventory_sha256"] == inventory["role_inventory_sha256"]
+                and roles["non_owner_login_count"] == 0
+            )
+            for statement in (
+                "SET LOCAL log_statement='none'",
+                "SET LOCAL log_min_messages='panic'",
+                "SET LOCAL log_min_error_statement='panic'",
+                "SET LOCAL log_parameter_max_length=0",
+                "SET LOCAL log_parameter_max_length_on_error=0",
+                "CREATE TEMP TABLE rehearsal_roles(name text, verifier text) ON COMMIT DROP",
+            ):
+                await connection.exec_driver_sql(statement)
+            await connection.execute(
+                text("INSERT INTO pg_temp.rehearsal_roles VALUES (:name,:verifier)"),
+                [
+                    {"name": name, "verifier": _scram_verifier(password)}
+                    for name, password in zip(names, passwords, strict=True)
+                ],
+            )
+            await connection.exec_driver_sql("""
+                DO $roles$
+                DECLARE login_row record;
+                BEGIN
+                  FOR login_row IN SELECT name, verifier FROM pg_temp.rehearsal_roles ORDER BY name LOOP
+                    EXECUTE pg_catalog.format(
+                      'CREATE ROLE %I LOGIN NOSUPERUSER NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
+                      login_row.name, login_row.verifier);
+                    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO %I',
+                      pg_catalog.current_database(), login_row.name);
+                  END LOOP;
+                END $roles$
+            """)
+            await provision.core._roles(connection, names, route.owner_oid)
+        async with admin.connect() as connection:
+            core = await provision.core.provision_current55_core_grants(
+                connection, **arguments
+            )
+        async with admin.connect() as connection, writer.connect() as actor:
+            account = await provision.account.provision_current55_native_account_source_acl_v1(
+                connection, actor, **arguments
+            )
+        async with admin.connect() as connection, writer.connect() as actor:
+            lifecycle = (
+                await provision.lifecycle.provision_current55_native_lifecycle_acl_v1(
+                    connection, actor, **arguments
+                )
+            )
+        grants = [core["grants"], account["delta_grants"], lifecycle["delta_grants"]]
+        _need(grants == [28, 11, 3])
+        _need(
+            all(
+                item["database_head"] == "0055" and item["execution_authority"] is False
+                for item in (core, account, lifecycle)
+            )
+        )
+        selected = provision.ConfiguredNativeDemoFactoriesV2(
+            *(
+                async_sessionmaker(item, autoflush=False, expire_on_commit=False)
+                for item in (writer, carrier, frame)
+            ),
+            carrier,
+            frame,
+        )
+        for _ in range(2):
+            custody._guard()
+            _need(custody._namespaces() == namespaces)
+            checked = await provision.verify_selected_native_roles_v1(selected)
+            _need(
+                checked["database_head"] == "0055"
+                and checked["execution_authority"] is False
+            )
+            _need(
+                all(
+                    checked[key] is True
+                    for key in (
+                        "writer_seal_verified",
+                        "custody_deployment_verified",
+                        "frame_pair_verified",
+                        "server_identity_stable",
+                    )
+                )
+            )
+            current_layouts, current = await _rehearsal_snapshot_v1(
+                engine, pins, expected_after_sha256=None
+            )
+            _need(current_layouts == layouts)
+            _need(
+                all(
+                    current[key] == before[key]
+                    for key in current
+                    if key not in ("acl", "roles_sha256")
+                )
+            )
+            _need(current["roles_sha256"] != before["roles_sha256"])
+    _source(pins, archive)
+    return {
+        **inventory,
+        "schema": "ctcc.retained0055.stopped_role_rehearsal.v1",
+        "status": custody._STOPPED55_REHEARSAL_STATUS,
+        "grants": grants,
+        "restricted_logins_verified": 3,
+        "retained_rows_unchanged_verified": True,
+        "post_grant_readbacks": 2,
+        "mutation_performed": True,
+        "commit_attempts": 4,
+        "disposable_copy_only": True,
+    }
+
+
 def _projection_sql(layouts, phase):
     _need(type(phase) is _Projection)
     name = guard.STATE if phase is _Projection.EXPECTED_CONTROL else guard.AUDIT

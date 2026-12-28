@@ -382,6 +382,10 @@ def _validate_stopped_local_state(document):
             and state.created_at == _utc(row["created_at"])
             and state.updated_at == _utc(row["updated_at"]) <= now
         )
+    _validate_stopped_automation(document, now)
+
+
+def _validate_stopped_automation(document, now):
     rows = document["automation"]
     _need(type(rows) is list and len(rows) == 1)
     state = rows[0]
@@ -423,6 +427,10 @@ def _validate_stopped_local_state(document):
 
 def _validate_local(document):
     _validate_stopped_local_state(document)
+    _validate_activity_counts(document)
+
+
+def _validate_activity_counts(document):
     _need(
         type(document["counts"]) is dict
         and set(document["counts"]) == set(_COUNTS)
@@ -430,6 +438,18 @@ def _validate_local(document):
             type(count) is int and count == 0 for count in document["counts"].values()
         )
     )
+
+
+def _validate_missing_account_stop(document):
+    """Only for creating the first Stop on a previously stopped ledger."""
+    _need(
+        type(document) is dict
+        and set(document) == {"now", "controls", "automation", "counts"}
+        and type(document["controls"]) is list
+        and not document["controls"]
+    )
+    _validate_stopped_automation(document, _utc(document["now"]))
+    _validate_activity_counts(document)
 
 
 async def _read_local(connection):
