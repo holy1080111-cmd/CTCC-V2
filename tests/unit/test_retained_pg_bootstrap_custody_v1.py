@@ -152,6 +152,35 @@ def test_stopped55_request_is_a_distinct_read_only_purpose(tmp_path, monkeypatch
     )
 
 
+def test_revision_one_reader_cannot_enter_the_old_reader_or_stop(tmp_path, monkeypatch):
+    packet = _stopped55_request(tmp_path)
+    packet["schema"] = "ctcc.retained_pg.stopped0055_role_inventory_request.v1"
+    packet["stop_evidence"] = {
+        "prior_file": (tmp_path / "prior").as_posix(),
+        "prior_sha256": "c" * 64,
+        "acceptance_file": (tmp_path / "acceptance").as_posix(),
+    }
+    monkeypatch.setattr(
+        subject, "_private_bytes", lambda *_: subject._canonical(packet)
+    )
+    monkeypatch.setattr(subject, "_linux", lambda: None)
+    monkeypatch.setattr(subject, "_private_parent", lambda _: None)
+    observed = []
+    monkeypatch.setattr(
+        subject, "_run_fixed_supervisor_v1", lambda *args: observed.append(args[-1])
+    )
+    path = tmp_path / "request"
+    subject.run_stopped0055_role_inventory_supervisor_v1(path)
+    assert observed == [subject._Origin.STOPPED55_ROLE_READER]
+    for flags in ({}, {"apply": True}, {"apply": True, "role_inventory": True}):
+        with pytest.raises(subject.RetainedBootstrapRefused):
+            subject._read_stopped55_request(path, **flags)
+    packet["stop_evidence"]["prior_file"] = "../outside"
+    with pytest.raises(subject.RetainedBootstrapRefused):
+        subject.run_stopped0055_role_inventory_supervisor_v1(path)
+    assert observed == [subject._Origin.STOPPED55_ROLE_READER]
+
+
 @pytest.mark.parametrize(
     "changed_field", (None, "commit", "tree", "archive", "manifest")
 )

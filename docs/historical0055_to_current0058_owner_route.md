@@ -48,6 +48,18 @@ for that removed input; the effective model must contain only
 environment just to satisfy interpolation. Effective-config inspection is
 read-only and grants no permission to start services.
 
+## Stopped revision 1 inventory
+
+For an owner-only 0055 copy with the recorded negative Stop, use
+`run_stopped0055_role_inventory_supervisor_v1` on Linux. Its private request
+uses `ctcc.retained_pg.stopped0055_role_inventory_request.v1` and binds both
+physical inventories, the accepted Stop receipt and the post-Stop snapshot.
+The supervisor mounts the sealed copy read-only and starts PostgreSQL on a
+new isolated copy. Two independent read-only transactions must agree with
+the recorded revision 1 snapshot. Both transactions roll back. The report
+contains counts and digests. Role counts alone confer no privileges or
+authority to migrate, unlock, or trade.
+
 ## Existing42-grant physical55 route
 
 Run the following only from the exact reviewed source on the Linux owner host.

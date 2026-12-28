@@ -49,6 +49,24 @@ _INSERT_SQL = text("""INSERT INTO public.audit_logs
  RETURNING id::pg_catalog.text""")
 _FRESH_JOURNAL_READBACK_SQL = text("""SELECT id::pg_catalog.text,action,occurred_at
  FROM public.audit_logs WHERE id=CAST(:operation_id AS pg_catalog.uuid) LIMIT 2""")
+_ROLE_INVENTORY_SQL = text("""
+WITH roles AS MATERIALIZED (
+ SELECT oid,rolcanlogin,rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls
+ FROM pg_catalog.pg_roles ORDER BY oid LIMIT 4097
+), memberships AS MATERIALIZED (
+ SELECT roleid,member FROM pg_catalog.pg_auth_members LIMIT 16385
+), edges AS (
+ SELECT roleid AS oid FROM memberships UNION ALL SELECT member FROM memberships
+)
+SELECT r.oid::bigint,r.rolcanlogin,r.rolsuper,
+       (r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls),
+       EXISTS(SELECT 1 FROM edges e WHERE e.oid=r.oid),
+       pg_catalog.has_schema_privilege(r.oid,'public','CREATE'),
+       pg_catalog.has_database_privilege(r.oid,pg_catalog.current_database(),'CREATE'),
+       pg_catalog.has_database_privilege(r.oid,pg_catalog.current_database(),'CONNECT'),
+       (SELECT pg_catalog.count(*) FROM memberships)
+FROM roles r ORDER BY r.oid
+""")
 
 
 class NegativeStopRefused(ValueError):
@@ -302,6 +320,107 @@ async def _plan_stopped_copy_v1(engine, pins, archive_file, *, expected_after_sh
         "mutation_performed": False,
         "exchange_flat": None,
         "account_complete": False,
+        "execution_authority": False,
+    }
+
+
+async def _role_inventory_v1(connection, owner_oid):
+    """Use the same role predicates as the grant planner without guessing identities."""
+    rows = tuple(tuple(row) for row in await connection.execute(_ROLE_INVENTORY_SQL))
+    _need(1 <= len(rows) <= 4096)
+    memberships = rows[0][-1]
+    _need(type(memberships) is int and 0 <= memberships <= 16384)
+    previous = 0
+    owner_seen = False
+    logins = potential = 0
+    for row in rows:
+        _need(
+            len(row) == 9
+            and type(row[0]) is int
+            and previous < row[0] < 2**32
+            and all(type(flag) is bool for flag in row[1:8])
+            and type(row[8]) is int
+            and row[8] == memberships
+        )
+        previous = row[0]
+        if previous == owner_oid:
+            _need(row[1] and row[2])
+            owner_seen = True
+        elif row[1]:
+            logins += 1
+            if row[2:8] == (False, False, False, False, False, True):
+                potential += 1
+    _need(owner_seen)
+    return {
+        "role_inventory_sha256": _digest(rows),
+        "role_count": len(rows),
+        "membership_count": memberships,
+        "non_owner_login_count": logins,
+        "potential_restricted_login_count": potential,
+    }
+
+
+async def observe_stopped_revision_one_v1(
+    engine, pins, archive_file, *, expected_after_sha256
+) -> dict:
+    """Observe an isolated descendant of the sealed post-Stop copy. DATA only."""
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+
+    custody._guard()
+    _inspection_pins_v1(pins)
+    _need(type(engine) is AsyncEngine and type(engine.pool) is NullPool)
+    _need(pins.reviewed_snapshot_sha256 is None)
+    _need(owner.original._digest(expected_after_sha256))
+    _source(pins, archive_file)
+    observations = []
+    async with asyncio.timeout(300):
+        for _ in range(2):
+            custody._guard()
+            async with engine.connect() as connection:
+                transaction = await _begin(connection, pins, _Phase.READ)
+                try:
+                    settings = await connection.exec_driver_sql(
+                        "SELECT pg_catalog.current_setting('default_transaction_read_only'), "
+                        "pg_catalog.current_setting('transaction_read_only'), "
+                        "pg_catalog.current_setting('transaction_isolation'), "
+                        "pg_catalog.host(pg_catalog.inet_server_addr())"
+                    )
+                    _need(
+                        tuple(settings.one())
+                        == ("on", "on", "repeatable read", "127.0.0.1")
+                    )
+                    await custody._read_maintenance_lock_profile_v1(connection)
+                    custody._guard()
+                    # Bound both catalog sets before _observe hashes the full
+                    # cluster role state in this same repeatable-read snapshot.
+                    roles = await _role_inventory_v1(
+                        connection, pins.retained.route.owner_oid
+                    )
+                    # The owner-mode catalog rejects non-owner table grants.
+                    snapshot = await _observe(connection, pins, _Phase.READ)
+                    control = _control(snapshot["control"], revision=1)
+                    _need(control["lock_reasons"][-1:] == [guard.REASON])
+                    _need(_digest(snapshot) == expected_after_sha256)
+                    observations.append((snapshot, roles))
+                finally:
+                    await transaction.rollback()
+    _need(observations[0] == observations[1])
+    custody._guard()
+    _source(pins, archive_file)
+    snapshot, roles = observations[0]
+    return {
+        "schema": "ctcc.retained0055.stopped_role_inventory.v1",
+        "status": "STOPPED0055_ROLE_INVENTORY_VERIFIED",
+        "database_head": "0055",
+        "control_revision": 1,
+        "after_snapshot_sha256": expected_after_sha256,
+        "roles_sha256": snapshot["roles_sha256"],
+        **roles,
+        "owner_only_table_grants_verified": True,
+        "independent_readbacks": 2,
+        "commit_attempts": 0,
+        "mutation_performed": False,
+        "schema_upgrade_authorized": False,
         "execution_authority": False,
     }
 

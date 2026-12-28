@@ -129,6 +129,7 @@ _FRESH_STOP_SUCCESS_STATUS = (
 _PRESERVED_PLAN_STATUS = "PRESERVED_COLD_0017_READ_ONLY_ELIGIBILITY_VERIFIED"
 _PRESERVED_UPGRADE_STATUS = "PRESERVED_COLD_0017_TO_STOPPED0055_VERIFIED"
 _STOPPED55_READONLY_STATUS = "READ_ONLY_STOPPED_COPY_NEGATIVE_ELIGIBILITY_DATA"
+_STOPPED55_ROLE_STATUS = "STOPPED0055_ROLE_INVENTORY_VERIFIED"
 _STOPPED55_NEGATIVE_STATUS = "COMMITTED_NEGATIVE_STOP_READBACK_VERIFIED"
 _STOPPED55_NEGATIVE_CONFIRMATION = "REASSERT STORED STOP AT DB0055 REVISION ZERO"
 _STOPPED55_NEGATIVE_LAUNCHES = "/root/ctcc-stopped0055-negative-stop-launches"
@@ -250,6 +251,7 @@ class _Origin(Enum):
     PRESERVED = "preserved_8ef_cold_cluster"
     FRESH_FIXTURE = "fresh_canonical17_cold_fixture"
     STOPPED55_READER = "preserved_stopped0055_reader"
+    STOPPED55_ROLE_READER = "preserved_stopped0055_revision_one_role_reader"
     STOPPED55_NEGATIVE = "preserved_stopped0055_negative_stop"
     FRESH_STOPPED55_NEGATIVE = "fresh_stopped0055_negative_stop_fixture"
 
@@ -3063,9 +3065,12 @@ def _read_request(path):
     return value, RetainedBootstrapFilesV1(**value["files"]), source
 
 
-def _read_stopped55_request(path, *, apply=False):
-    _need(type(apply) is bool)
-    value = json.loads(_private_bytes(path, 65536))
+def _read_stopped55_request(path, *, apply=False, role_inventory=False):
+    _need(
+        type(apply) is type(role_inventory) is bool and not (apply and role_inventory)
+    )
+    raw = _private_bytes(path, 65536)
+    value = json.loads(raw)
     keys = {
         "schema",
         "files",
@@ -3078,7 +3083,27 @@ def _read_stopped55_request(path, *, apply=False):
     if apply:
         keys |= {"confirmation", "eligibility"}
         schema = "ctcc.retained_pg.stopped0055_negative_stop_request.v1"
+    if role_inventory:
+        keys.add("stop_evidence")
+        schema = "ctcc.retained_pg.stopped0055_role_inventory_request.v1"
     _need(type(value) is dict and set(value) == keys and value["schema"] == schema)
+    if role_inventory:
+        evidence = value["stop_evidence"]
+        _need(
+            raw == _canonical(value)
+            and type(evidence) is dict
+            and set(evidence) == {"prior_file", "prior_sha256", "acceptance_file"}
+            and type(evidence["prior_sha256"]) is str
+            and _HEX.fullmatch(evidence["prior_sha256"]) is not None
+            and all(
+                type(item) is str
+                and 0 < len(item) <= 2048
+                and Path(item).is_absolute()
+                and Path(item).as_posix() == item
+                and ".." not in Path(item).parts
+                for item in (evidence["prior_file"], evidence["acceptance_file"])
+            )
+        )
     if apply:
         eligibility = value["eligibility"]
         _need(
@@ -3171,6 +3196,43 @@ def _read_stopped55_request(path, *, apply=False):
         )
     )
     return value, RetainedBootstrapFilesV1(**files), source
+
+
+def _stopped55_role_evidence(request, raw):
+    from scripts.retained0055_stop_inventory_v1 import verify_stopped0055_pair_v1
+
+    evidence = request["stop_evidence"]
+    previous = request["predecessor"]
+    route = request["route"]
+    prior = _private_bytes(
+        Path(evidence["prior_file"]),
+        16 * 1024 * 1024,
+        expected=evidence["prior_sha256"],
+    )
+    accepted = _private_bytes(
+        Path(evidence["acceptance_file"]),
+        65536,
+        expected=previous["native_acceptance_sha256"],
+    )
+    stopped, parsed = verify_stopped0055_pair_v1(
+        raw,
+        expected_sha256=previous["physical_inventory_sha256"],
+        predecessor=prior,
+        predecessor_sha256=evidence["prior_sha256"],
+        acceptance_receipt=accepted,
+        acceptance_sha256=previous["native_acceptance_sha256"],
+        system_identifier_sha256=route["cluster_system_identifier_sha256"],
+    )
+    binding = stopped["private_parent_operation"]
+    _need(
+        stopped["after_snapshot_sha256"] == previous["after_sha256"]
+        and stopped["source_archive_sha256"] == previous["source_archive_sha256"]
+        and binding["database_oid"] == route["database_oid"]
+        and binding["owner_oid"] == route["owner_oid"]
+        and binding["maintenance_lock_profile_sha256"]
+        == request["maintenance_settings_sha256"]
+    )
+    return stopped, parsed, prior, accepted
 
 
 def _stopped55_eligibility_source_v1(request, raw):
@@ -3438,6 +3500,8 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _Origin.FRESH_STOPPED55_NEGATIVE,
     )
     negative_stop = origin is _Origin.STOPPED55_NEGATIVE
+    role_inventory = origin is _Origin.STOPPED55_ROLE_READER
+    _need(("stop_evidence" in request) is role_inventory)
     _need(
         type(files)
         is (RetainedBootstrapFilesV1 if has_cold_input else FreshCanonical17ResourcesV1)
@@ -3472,7 +3536,14 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
             if origin is _Origin.PRESERVED:
                 cold_manifest = _cold_manifest(manifest_raw, origin=_Origin.PRESERVED)
             else:
-                stopped, cold_manifest = _stopped55_manifest_v1(manifest_raw, request)
+                if role_inventory:
+                    stopped, cold_manifest, prior, accepted = _stopped55_role_evidence(
+                        request, manifest_raw
+                    )
+                else:
+                    stopped, cold_manifest = _stopped55_manifest_v1(
+                        manifest_raw, request
+                    )
                 _need(files.cold_directory == stopped["working_directory"])
                 _need(
                     tuple(stopped["stopped_directory_identity"])
@@ -3517,6 +3588,9 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _write_private(resources / "cold-manifest.json", manifest_raw)
     if negative_stop:
         _write_private(resources / "negative-stop-eligibility.json", eligibility_raw)
+    if role_inventory:
+        _write_private(resources / "prior-inventory.json", prior)
+        _write_private(resources / "stop-acceptance.json", accepted)
     for name, raw in zip(("ca.pem", "server.pem", "server.key"), tls, strict=True):
         _write_private(resources / name, raw)
     common_resources = {
@@ -3546,6 +3620,12 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
             **request["eligibility"],
             "file": "/run/resources/negative-stop-eligibility.json",
         }
+    if role_inventory:
+        inner_request["stop_evidence"] = {
+            **request["stop_evidence"],
+            "prior_file": "/run/resources/prior-inventory.json",
+            "acceptance_file": "/run/resources/stop-acceptance.json",
+        }
     _write_private(runtime / "request.json", _canonical(inner_request))
     if fault_lane is not None:
         _write_private(runtime / "fault-lane.json", _canonical({"lane": fault_lane}))
@@ -3567,6 +3647,7 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
         _Origin.FRESH_FIXTURE: "_supervisor_fresh_main_v1",
         _Origin.FRESH_STOPPED55_NEGATIVE: "_supervisor_fresh_stop_main_v1",
         _Origin.STOPPED55_READER: "_supervisor_stopped55_main_v1",
+        _Origin.STOPPED55_ROLE_READER: "_supervisor_stopped55_role_main_v1",
         _Origin.STOPPED55_NEGATIVE: "_supervisor_stopped55_negative_main_v1",
     }[origin]
     program = (
@@ -3636,10 +3717,32 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
             _Origin.FRESH_FIXTURE: _FRESH_SUCCESS_STATUS,
             _Origin.FRESH_STOPPED55_NEGATIVE: _FRESH_STOP_SUCCESS_STATUS,
             _Origin.STOPPED55_READER: _STOPPED55_READONLY_STATUS,
+            _Origin.STOPPED55_ROLE_READER: _STOPPED55_ROLE_STATUS,
             _Origin.STOPPED55_NEGATIVE: _STOPPED55_NEGATIVE_STATUS,
         }[origin]
     )
     _need(result.get("status") == expected_status)
+    if role_inventory:
+        previous = request["predecessor"]
+        _need(
+            result.get("schema") == "ctcc.retained0055.stopped_role_inventory.v1"
+            and result.get("database_head") == "0055"
+            and result.get("control_revision") == 1
+            and result.get("independent_readbacks") == 2
+            and type(result.get("commit_attempts")) is int
+            and result["commit_attempts"] == 0
+            and result.get("mutation_performed") is False
+            and result.get("schema_upgrade_authorized") is False
+            and result.get("owner_only_table_grants_verified") is True
+            and result.get("stopped_source_unchanged_verified") is True
+            and result.get("distinct_working_copy_verified") is True
+            and result.get("owned_server_fast_shutdown_verified") is True
+            and result.get("after_snapshot_sha256") == previous["after_sha256"]
+            and result.get("stopped_inventory_sha256")
+            == previous["physical_inventory_sha256"]
+            and result.get("native_predecessor_acceptance_sha256")
+            == previous["native_acceptance_sha256"]
+        )
     return result
 
 
@@ -3684,6 +3787,18 @@ def run_stopped0055_negative_stop_supervisor_v1(request_file):
     _need(type(request_file) is type(Path()))
     request, files, source = _read_stopped55_request(request_file, apply=True)
     return _run_fixed_supervisor_v1(request, files, source, _Origin.STOPPED55_NEGATIVE)
+
+
+def run_stopped0055_role_inventory_supervisor_v1(request_file):
+    """Read a new isolated descendant of a sealed revision-1 Stop copy."""
+    _linux()
+    _need(type(request_file) is type(Path()))
+    request, files, source = _read_stopped55_request(request_file, role_inventory=True)
+    for key in ("prior_file", "acceptance_file"):
+        _private_parent(Path(request["stop_evidence"][key]).parent)
+    return _run_fixed_supervisor_v1(
+        request, files, source, _Origin.STOPPED55_ROLE_READER
+    )
 
 
 def _completed_owned_data_v1(owned, origin, *, committed):
@@ -3941,6 +4056,11 @@ async def _execute_stopped55_v1(
         )
     route = negative.canonical.OwnerRoutePinsV1(**request["route"])
     source = request["source"]
+    role_inventory = "stop_evidence" in request
+    _need(
+        not role_inventory
+        or (not negative_stop and fresh_stopped is None and fault_lane is None)
+    )
     if fresh_stopped is not None:
         _need(
             negative_stop is True
@@ -3983,7 +4103,15 @@ async def _execute_stopped55_v1(
         expected=inventory_sha256,
     )
     if fresh_stopped is None:
-        stopped, parsed = _stopped55_manifest_v1(raw, request)
+        if role_inventory:
+            evidence = request["stop_evidence"]
+            _need(
+                evidence["prior_file"] == "/run/resources/prior-inventory.json"
+                and evidence["acceptance_file"] == "/run/resources/stop-acceptance.json"
+            )
+            stopped, parsed, _, _ = _stopped55_role_evidence(request, raw)
+        else:
+            stopped, parsed = _stopped55_manifest_v1(raw, request)
         expected_identity = tuple(stopped["stopped_directory_identity"])
     else:
         sealed = json.loads(raw)
@@ -4175,6 +4303,10 @@ async def _execute_stopped55_v1(
                 committed = record.commit_attempts == 1
             if fresh_stopped is None:
                 result["negative_eligibility_sha256"] = request["eligibility"]["sha256"]
+        elif role_inventory:
+            result = await negative.observe_stopped_revision_one_v1(
+                engine, pins, archive, expected_after_sha256=expected_after_sha256
+            )
         else:
             result = await negative._plan_stopped_copy_v1(
                 engine, pins, archive, expected_after_sha256=expected_after_sha256
@@ -4257,12 +4389,18 @@ def _supervisor_stopped55_negative_main_v1():
     return _supervisor_stopped55_main_v1(negative_stop=True)
 
 
-def _supervisor_stopped55_main_v1(*, negative_stop=False):
+def _supervisor_stopped55_role_main_v1():
+    return _supervisor_stopped55_main_v1(role_inventory=True)
+
+
+def _supervisor_stopped55_main_v1(*, negative_stop=False, role_inventory=False):
     try:
         _linux()
         _need(Path(__file__).resolve().parents[1] == Path("/run/resources/source"))
         request, files, source = _read_stopped55_request(
-            Path("/run/request.json"), apply=negative_stop
+            Path("/run/request.json"),
+            apply=negative_stop,
+            role_inventory=role_inventory,
         )
         _need(_current_executable_sha() == PYTHON_ELF_SHA256)
         _require_runtime_provider(files, logical=True)

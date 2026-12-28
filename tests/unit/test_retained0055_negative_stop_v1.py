@@ -1,6 +1,7 @@
 """Inert negative-stop contracts; no source55/lineage/SQL acceptance."""
 
 import copy
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import UUID
@@ -80,6 +81,163 @@ async def test_stopped_copy_plan_reads_continuity_twice_and_reports_no_mutation(
     assert result["source_upgrade_after_sha256"] == expected
     assert result["control_revision"] == 0
     assert result["mutation_performed"] is result["execution_authority"] is False
+
+
+@pytest.fixture
+def stopped_role_reader(monkeypatch):
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+
+    snapshot = {"control": _control(revision=1), "roles_sha256": "1" * 64}
+    events = []
+    rows = [
+        (10, True, True, True, False, True, True, True, 1),
+        (11, False, False, False, True, False, False, True, 1),
+        (12, True, False, False, True, False, False, True, 1),
+        (13, True, False, False, False, False, False, True, 1),
+    ]
+    settings = ["on", "on", "repeatable read", "127.0.0.1"]
+
+    class Engine:
+        pool = NullPool(creator=lambda: pytest.fail("unexpected database connection"))
+
+        @asynccontextmanager
+        async def connect(self):
+            events.append("connect")
+            yield self
+
+        async def exec_driver_sql(self, statement):
+            assert statement.startswith("SELECT pg_catalog.current_setting")
+            return SimpleNamespace(one=lambda: settings)
+
+        async def execute(self, query):
+            assert query is subject._ROLE_INVENTORY_SQL
+            events.append("roles")
+            return rows
+
+        async def rollback(self):
+            events.append("rollback")
+
+    async def begin(connection, _pins, phase):
+        assert phase is subject._Phase.READ
+        return connection
+
+    async def observe(_connection, _pins, phase):
+        assert phase is subject._Phase.READ
+        events.append("snapshot")
+        return copy.deepcopy(snapshot)
+
+    async def maintenance(_connection):
+        events.append("maintenance")
+
+    monkeypatch.setattr(subject, "AsyncEngine", Engine)
+    monkeypatch.setattr(subject, "_source", lambda *_args: events.append("source"))
+    monkeypatch.setattr(subject, "_begin", begin)
+    monkeypatch.setattr(subject, "_observe", observe)
+    monkeypatch.setattr(custody, "_guard", lambda: events.append("guard"))
+    monkeypatch.setattr(custody, "_read_maintenance_lock_profile_v1", maintenance)
+    engine = Engine()
+    expected = subject._digest(snapshot)
+
+    async def read():
+        return await subject.observe_stopped_revision_one_v1(
+            engine, _pins(), object(), expected_after_sha256=expected
+        )
+
+    return SimpleNamespace(
+        read=read, snapshot=snapshot, rows=rows, settings=settings, events=events
+    )
+
+
+@pytest.mark.asyncio
+async def test_revision_one_role_inventory_is_bounded_redacted_and_repeated(
+    stopped_role_reader,
+):
+    reader = stopped_role_reader
+    result = await reader.read()
+    assert result == {
+        "schema": "ctcc.retained0055.stopped_role_inventory.v1",
+        "status": "STOPPED0055_ROLE_INVENTORY_VERIFIED",
+        "database_head": "0055",
+        "control_revision": 1,
+        "after_snapshot_sha256": subject._digest(reader.snapshot),
+        "roles_sha256": reader.snapshot["roles_sha256"],
+        "role_inventory_sha256": subject._digest(reader.rows),
+        "role_count": 4,
+        "membership_count": 1,
+        "non_owner_login_count": 2,
+        "potential_restricted_login_count": 1,
+        "owner_only_table_grants_verified": True,
+        "independent_readbacks": 2,
+        "commit_attempts": 0,
+        "mutation_performed": False,
+        "schema_upgrade_authorized": False,
+        "execution_authority": False,
+    }
+    assert [event for event in reader.events if event != "guard"] == [
+        "source",
+        *["connect", "maintenance", "roles", "snapshot", "rollback"] * 2,
+        "source",
+    ]
+    query = str(subject._ROLE_INVENTORY_SQL)
+    assert "pg_catalog.pg_roles" in query and "pg_catalog.pg_auth_members" in query
+    assert "rolpassword" not in query and "rolname" not in query
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "revision",
+        "snapshot",
+        "read_write",
+        "isolation",
+        "host",
+        "role_count",
+        "owner",
+        "membership",
+    ],
+)
+async def test_revision_one_rejects_untrusted_inputs_and_rolls_back(
+    stopped_role_reader, invalid
+):
+    reader = stopped_role_reader
+    if invalid == "revision":
+        reader.snapshot["control"] = _control(revision=0)
+    elif invalid == "snapshot":
+        reader.snapshot["roles_sha256"] = "2" * 64
+    elif invalid == "read_write":
+        reader.settings[1] = "off"
+    elif invalid == "isolation":
+        reader.settings[2] = "read committed"
+    elif invalid == "host":
+        reader.settings[3] = "192.0.2.1"
+    elif invalid == "role_count":
+        reader.rows[:] = [reader.rows[0]] * 4097
+    elif invalid == "owner":
+        reader.rows.pop(0)
+    else:
+        reader.rows[0] = (*reader.rows[0][:-1], 16385)
+    with pytest.raises(subject.NegativeStopRefused):
+        await reader.read()
+    assert reader.events.count("connect") == reader.events.count("rollback") == 1
+
+
+@pytest.mark.asyncio
+async def test_revision_one_rejects_role_drift_on_second_read(
+    stopped_role_reader, monkeypatch
+):
+    reader = stopped_role_reader
+    observe = subject._role_inventory_v1
+
+    async def change_after_first(*args):
+        result = await observe(*args)
+        reader.rows[-1] = (14, *reader.rows[-1][1:])
+        return result
+
+    monkeypatch.setattr(subject, "_role_inventory_v1", change_after_first)
+    with pytest.raises(subject.NegativeStopRefused):
+        await reader.read()
+    assert reader.events.count("rollback") == 2
 
 
 @pytest.mark.asyncio
