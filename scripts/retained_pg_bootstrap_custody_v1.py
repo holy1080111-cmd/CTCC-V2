@@ -3784,6 +3784,9 @@ def _run_fixed_supervisor_v1(request, files, source, origin, *, fault_lane=None)
                 and result.get("disposable_copy_only") is True
                 and result.get("retained_rows_unchanged_verified") is True
                 and result.get("post_grant_readbacks") == 2
+                and result.get("authenticated_owner_readbacks") == 2
+                and result.get("wrong_owner_password_refused") is True
+                and result.get("owner_trust_removed") is True
             )
     return result
 
@@ -4431,7 +4434,7 @@ async def _execute_stopped55_v1(
                 _need(_namespaces() == namespaces and server.poll() is None)
                 _need(_directory_identity(os.fstat(working_fd)) == working_identity)
                 result = await negative._rehearse_restricted_grants_v1(
-                    engine, pins, archive, context, result, namespaces
+                    engine, pins, archive, context, result, namespaces, runtime=runtime
                 )
         else:
             result = await negative._plan_stopped_copy_v1(

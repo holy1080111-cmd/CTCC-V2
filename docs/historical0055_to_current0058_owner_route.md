@@ -62,6 +62,17 @@ and unresolved activity counts required by the 0055-to-0056 upgrade. An
 empty account control table is reported as a failed prerequisite. The
 report grants no authority to migrate, unlock, or trade.
 
+For the separate disposable grants rehearsal, the supervisor
+`run_stopped0055_role_rehearsal_supervisor_v1` requires a new private tmpfs
+mount and the same sealed inventory chain. Its dedicated request schema is
+`ctcc.retained_pg.stopped0055_role_rehearsal_request.v1`, with confirmation
+`REHEARSE 0055 RESTRICTED GRANTS ON DISPOSABLE COPY ONLY`. It verifies
+the original owner-only state, creates the restricted accounts, and applies
+the existing 28, 11 and 3 grants. The private copy switches its owner to
+SCRAM over TLS. The verifier requires rejection of an incorrect password,
+two successful owner observations and two post-grant readbacks. Destroy
+the temporary mount on exit. Credentials stay inside the private copy.
+
 ## Existing42-grant physical55 route
 
 Run the following only from the exact reviewed source on the Linux owner host.

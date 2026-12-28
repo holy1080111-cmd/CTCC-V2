@@ -527,8 +527,107 @@ def _require_rehearsal_inventory_v1(inventory):
     shared._validate_activity_counts({"counts": inventory["unresolved_local_counts"]})
 
 
+async def _verify_rehearsal_owner_v1(
+    admin, pins, runtime, archive, context, owner_password, namespaces
+):
+    """Switch the private copy to SCRAM and exercise the real owner preflight."""
+    import os
+    import re
+    import secrets
+
+    import asyncpg
+
+    from scripts import retained_pg_bootstrap_custody_v1 as custody
+
+    custody._guard()
+    custody._require_rehearsal_tmpfs(Path("/run"))
+    _need(custody._namespaces() == namespaces)
+    _need(
+        type(runtime) is type(Path())
+        and re.fullmatch(
+            r"/run/operations/ctcc-stopped0055-readonly-[a-f0-9]{32}/runtime",
+            str(runtime),
+        )
+        is not None
+        and runtime.resolve(strict=True) == runtime
+        and runtime.stat().st_dev == Path("/run").stat().st_dev
+    )
+    route = pins.retained.route
+    hba = runtime / "hba.conf"
+    original = custody._private_bytes(hba, 4096, owner=70)
+    owner_rule = f"hostssl {route.database} {route.owner} 127.0.0.1/32 trust\n".encode(
+        "ascii"
+    )
+    _need(original.startswith(owner_rule) and original.count(b"trust") == 1)
+    locked = original.replace(
+        owner_rule, owner_rule.replace(b"trust", b"scram-sha-256")
+    )
+    replacement = runtime / "hba-rehearsal.conf"
+    custody._write_private(replacement, locked, uid=70, gid=70)
+    async with admin.connect() as connection:
+        _need(
+            await connection.scalar(
+                text("SELECT pg_catalog.current_setting('hba_file')")
+            )
+            == "/run/hba.conf"
+        )
+        loaded = text("SELECT pg_catalog.pg_conf_load_time()")
+        previous = await connection.scalar(loaded)
+        _need(type(previous) is datetime)
+        os.replace(replacement, hba)
+        _need(custody._private_bytes(hba, 4096, owner=70) == locked)
+        _need(
+            await connection.scalar(text("SELECT pg_catalog.pg_reload_conf()")) is True
+        )
+        async with asyncio.timeout(5):
+            while await connection.scalar(loaded) <= previous:
+                await asyncio.sleep(0.025)
+        # A fresh login must reject a wrong password even if the reload was partial.
+        try:
+            invalid = await asyncpg.connect(
+                host=route.host,
+                port=route.port,
+                user=route.owner,
+                database=route.database,
+                password=secrets.token_urlsafe(48),
+                ssl=context,
+                timeout=5,
+            )
+        except asyncpg.InvalidPasswordError:
+            pass
+        else:
+            await invalid.close()
+            _need(False)
+    _need(custody._namespaces() == namespaces)
+    owner_dsn = Path("/run/operations/rehearsal-owner.private")
+    ca = Path("/run/resources/ca.pem")
+    url = admin.url.set(password=owner_password)
+    custody._write_private(
+        owner_dsn, url.render_as_string(hide_password=False).encode("ascii")
+    )
+    canonical._require_positive_private_file_v2(owner_dsn)
+    prepared = canonical._prepared(pins.retained, owner_dsn, ca, archive)[0]
+    _need(prepared.url == url)
+    prior = await canonical.preflight_owner_route_0056_v1(
+        route, owner_dsn_file=owner_dsn, ca_file=ca
+    )
+    canonical._checked_preflight(prior, prepared, route)
+    _need(custody._private_bytes(hba, 4096, owner=70) == locked)
+    custody._guard()
+    return create_async_engine(
+        prepared.url,
+        poolclass=NullPool,
+        hide_parameters=True,
+        connect_args={
+            "ssl": prepared.tls,
+            "timeout": 10,
+            "server_settings": dict(owner._STARTUP_SETTINGS),
+        },
+    )
+
+
 async def _rehearse_restricted_grants_v1(
-    engine, pins, archive, context, inventory, namespaces
+    engine, pins, archive, context, inventory, namespaces, *, runtime
 ):
     """Private native child only. Never return a credential or a reusable authorization."""
     import secrets
@@ -567,6 +666,7 @@ async def _rehearse_restricted_grants_v1(
     names = custody._REHEARSAL_LOGINS
     arguments = dict(zip(("writer", "custody", "frame_reader"), names, strict=True))
     passwords = tuple(secrets.token_urlsafe(48) for _ in names)
+    owner_password = secrets.token_urlsafe(48)
     async with AsyncExitStack() as stack:
         engines = []
         for url in (
@@ -619,7 +719,9 @@ async def _rehearse_restricted_grants_v1(
                 text("INSERT INTO pg_temp.rehearsal_roles VALUES (:name,:verifier)"),
                 [
                     {"name": name, "verifier": _scram_verifier(password)}
-                    for name, password in zip(names, passwords, strict=True)
+                    for name, password in zip(
+                        (route.owner, *names), (owner_password, *passwords), strict=True
+                    )
                 ],
             )
             await connection.exec_driver_sql("""
@@ -627,6 +729,11 @@ async def _rehearse_restricted_grants_v1(
                 DECLARE login_row record;
                 BEGIN
                   FOR login_row IN SELECT name, verifier FROM pg_temp.rehearsal_roles ORDER BY name LOOP
+                    IF login_row.name = current_user THEN
+                      EXECUTE pg_catalog.format('ALTER ROLE %I PASSWORD %L',
+                        login_row.name, login_row.verifier);
+                      CONTINUE;
+                    END IF;
                     EXECUTE pg_catalog.format(
                       'CREATE ROLE %I LOGIN NOSUPERUSER NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
                       login_row.name, login_row.verifier);
@@ -666,6 +773,10 @@ async def _rehearse_restricted_grants_v1(
             carrier,
             frame,
         )
+        authenticated = await _verify_rehearsal_owner_v1(
+            admin, pins, runtime, archive, context, owner_password, namespaces
+        )
+        stack.push_async_callback(authenticated.dispose)
         for _ in range(2):
             custody._guard()
             _need(custody._namespaces() == namespaces)
@@ -686,7 +797,7 @@ async def _rehearse_restricted_grants_v1(
                 )
             )
             current_layouts, current = await _rehearsal_snapshot_v1(
-                engine, pins, expected_after_sha256=None
+                authenticated, pins, expected_after_sha256=None
             )
             _need(current_layouts == layouts)
             _need(
@@ -706,6 +817,9 @@ async def _rehearse_restricted_grants_v1(
         "restricted_logins_verified": 3,
         "retained_rows_unchanged_verified": True,
         "post_grant_readbacks": 2,
+        "authenticated_owner_readbacks": 2,
+        "wrong_owner_password_refused": True,
+        "owner_trust_removed": True,
         "mutation_performed": True,
         "commit_attempts": 4,
         "disposable_copy_only": True,
