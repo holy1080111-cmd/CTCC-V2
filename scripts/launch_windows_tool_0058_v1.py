@@ -323,14 +323,18 @@ def _require_installed_runtime(document):
 
 
 def _installed_demo_profile(profile):
-    from app.config.windows_tool_profile_0058_v1 import _private, read_profile
+    from app.config.windows_tool_profile_0058_v1 import (
+        _private,
+        decode_private_profile,
+        read_profile,
+    )
 
     selected = _private(profile)
+    original = decode_private_profile(selected)
     document = read_profile(profile)
     package.need(
         document["mode"] == "demo"
-        and package.canonical(document)
-        == package.canonical(package.json.loads(selected))
+        and package.canonical(document) == package.canonical(original)
     )
     root = _require_installed_runtime(document)
     return selected, document, root

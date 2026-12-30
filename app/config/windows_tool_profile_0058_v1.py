@@ -144,10 +144,18 @@ def verify_live_profile_binding(settings, runtime_raw):
     )
 
 
+def decode_private_profile(raw: bytes):
+    """Reject ambiguous JSON without exposing private input in parser errors."""
+    try:
+        return decode(raw, maximum=65536)
+    except (ValueError, RecursionError):
+        raise package.WindowsToolRefused("windows_tool_0058_profile_refused") from None
+
+
 def read_profile(path):
     """Read back the private file and all public source identity before settings."""
     raw = _private(path)
-    document = package.json.loads(raw)
+    document = decode_private_profile(raw)
     package.need(
         type(document) is dict
         and set(document)

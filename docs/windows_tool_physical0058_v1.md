@@ -173,8 +173,10 @@ become a saved profile. The console is required for hidden input. With
 `-DryRun` the command verifies the installed package without prompting.
 
 Read the diagnostic JSON's `status`. `SIGNED_CONFIG_OBSERVED` confirms that
-the single read succeeded. `IP_NOT_WHITELISTED` (OKX `50110`) means the
-request was rejected by the key's IP restriction. The result contains no
+the single read succeeded. `IP_NOT_WHITELISTED` (OKX `50110`) reports an IP
+rejection. Check the key's binding against the current egress address in the
+registered account. The code alone cannot establish the site, key identity or
+saved whitelist. The result contains no
 account ID, IP, credentials or raw exchange response. Account identity,
 complete reconciliation and execution eligibility still require their
 separate checks.

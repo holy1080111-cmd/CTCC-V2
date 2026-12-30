@@ -1519,6 +1519,43 @@ def installed_demo_diagnostic(tmp_path, monkeypatch):
     ambient_settings.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("field", "duplicate"),
+    [
+        (b'"mode":', b'"mode":"live",'),
+        (b'"port":', b'"port":NaN,'),
+        (b'"port":', b'"port":Infinity,'),
+        (b'"okx_demo_api_key":', b'"okx_demo_api_key":"other",'),
+    ],
+)
+def test_ambiguous_profile_refuses_before_demo_read(
+    installed_demo_diagnostic, capsys, field, duplicate
+):
+    diagnostic = installed_demo_diagnostic
+    raw = diagnostic.path.read_bytes()
+    diagnostic.path.write_bytes(raw.replace(field, duplicate + field, 1))
+    with pytest.raises(tool.WindowsToolRefused):
+        profile.read_profile(diagnostic.path)
+    assert launcher.main(diagnostic.arguments) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "REFUSED"
+    diagnostic.verify_source.assert_not_called()
+    diagnostic.client.assert_not_called()
+    diagnostic.signed_read.assert_not_awaited()
+
+
+def test_demo_diagnostic_accepts_formatted_private_profile(installed_demo_diagnostic):
+    diagnostic = installed_demo_diagnostic
+    raw = json.dumps(diagnostic.doc, indent=2).encode("utf-8")
+    diagnostic.path.write_bytes(raw)
+    selected, document, root = launcher._installed_demo_profile(diagnostic.path)
+    assert (
+        selected == raw
+        and document == diagnostic.doc
+        and root == diagnostic.path.parent
+    )
+    diagnostic.client.assert_not_called()
+
+
 @pytest.mark.parametrize("okx_code", [None, "50110"])
 def test_installed_demo_diagnostic_is_bound_to_verified_profile_and_never_starts_app(
     installed_demo_diagnostic, tmp_path, capsys, okx_code
