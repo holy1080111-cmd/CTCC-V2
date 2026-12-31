@@ -266,6 +266,9 @@ WebSocket origins. The collector refuses a nonempty `SSL_CERT_FILE`,
 no account or database. The success result gives
 the snapshot, receipt and raw journal locations. Select the snapshot and
 receipt together in Analysis or Paper. Keep the raw journal for verification.
+Both pages show the contract, UTC snapshot time, price and four timeframe
+readings. Selecting another file clears the prior result and receipt status.
+Paper orders and simulated quotes still require separate manual input.
 Failed captures preserve any journal or files already written and withhold
 the success result. [Snapshot and receipt validation](local_analysis_installation.md#export-an-okx-public-snapshot-for-local-analysis)
 

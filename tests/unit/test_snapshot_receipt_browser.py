@@ -15,7 +15,7 @@ const assert = require("node:assert/strict");
 const {createHash, webcrypto} = require("node:crypto");
 const vm = require("node:vm");
 const script = __SCRIPT__;
-const resultContainer = __RESULT_CONTAINER__;
+const resultContainer = "analysisSection";
 const bytes = '{"instrument_id":"BTC-USDT-SWAP","received_at":"2026-11-13T16:05:15.678893Z"}';
 const sha = createHash("sha256").update(bytes).digest("hex");
 const values = {
@@ -105,7 +105,16 @@ async function refused(files, config) {
     assert.equal(calls[0][1].headers["X-CTCC-Token"], "test-only-token");
     assert.equal(Buffer.from(calls[0][1].body).toString(), bytes);
     assert.equal(get(resultContainer).hidden, false);
+    assert.equal(get("contract").textContent, "BTC-USDT-SWAP");
+    assert.equal(get("capturePrice").textContent, "102000.00");
     assert.match(get("status").textContent, /核對單與快照相符.*匯入來源仍未驗證/);
+    get("snapshot").files = [file("other.json", bytes.replace("BTC", "ETH"))];
+    get("snapshot").events.change();
+    assert.equal(get(resultContainer).hidden, true);
+    assert.equal(get("result").textContent, "");
+    assert.doesNotMatch(get("status").textContent, /分析完成|核對單與快照相符/);
+    assert.equal(calls.length, 1);
+    assert.equal(get("contract").textContent, "");
   }
   const bare = await run([snapshot], {crypto: {}});
   assert.equal(bare.calls[0][1].body, snapshot);
@@ -113,13 +122,11 @@ async function refused(files, config) {
   const changedResponse = await run([receipt, snapshot], {resultSha: "e".repeat(64)});
   assert.equal(changedResponse.calls.length, 1);
   assert.equal(changedResponse.get(resultContainer).hidden, true);
-  if (resultContainer === "analysisSection") {
-    assert.equal(bare.get("analysisSection").hidden, false);
-    assert.equal(bare.get("contract").textContent, "BTC-USDT-SWAP");
-    const incomplete = await run([receipt, snapshot], {incompleteAnalysis: true});
-    assert.equal(incomplete.calls.length, 1);
-    assert.equal(incomplete.get(resultContainer).hidden, true);
-  }
+  assert.equal(bare.get("analysisSection").hidden, false);
+  assert.equal(bare.get("contract").textContent, "BTC-USDT-SWAP");
+  const incomplete = await run([receipt, snapshot], {incompleteAnalysis: true});
+  assert.equal(incomplete.calls.length, 1);
+  assert.equal(incomplete.get(resultContainer).hidden, true);
   await refused([receipt, file("changed.json", bytes + " ")]);
   await refused([receipt, snapshot], {crypto: {}});
   await refused([receipt, snapshot, file("other.json", bytes)]);
@@ -137,13 +144,11 @@ async function refused(files, config) {
 
 
 @pytest.mark.parametrize(
-    ("page", "result_container"),
-    ((LOCAL_ANALYSIS_HTML, "result"), (OFFLINE_SNAPSHOT_ONLY_HTML, "analysisSection")),
+    "page",
+    (LOCAL_ANALYSIS_HTML, OFFLINE_SNAPSHOT_ONLY_HTML),
     ids=("paper", "offline"),
 )
-def test_optional_receipt_checks_before_analysis(
-    page: str, result_container: str
-) -> None:
+def test_optional_receipt_checks_before_analysis(page: str) -> None:
     assert 'id="snapshot" type="file"' in page
     assert 'multiple aria-describedby="snapshotHint"' in page
     assert "/api/analysis/snapshot" in page
@@ -154,9 +159,7 @@ def test_optional_receipt_checks_before_analysis(
     assert match is not None
     result = subprocess.run(
         [node, "-"],
-        input=_PROBE.replace("__SCRIPT__", json.dumps(match[1])).replace(
-            "__RESULT_CONTAINER__", json.dumps(result_container)
-        ),
+        input=_PROBE.replace("__SCRIPT__", json.dumps(match[1])),
         text=True,
         encoding="utf-8",
         timeout=10,

@@ -1,6 +1,11 @@
 """Self-contained browser page for the offline, untrusted snapshot analysis API."""
 
-from app.dashboard.snapshot_receipt import SNAPSHOT_RECEIPT_SCRIPT
+from app.dashboard.snapshot_receipt import (
+    SNAPSHOT_ANALYSIS_SCRIPT,
+    SNAPSHOT_RECEIPT_SCRIPT,
+    SNAPSHOT_SUMMARY_HTML,
+    SNAPSHOT_SUMMARY_STYLE,
+)
 
 LOCAL_ANALYSIS_HTML = (
     r"""<!doctype html>
@@ -31,6 +36,9 @@ LOCAL_ANALYSIS_HTML = (
              border-radius: 8px; background: #224978; color: white; cursor: pointer; }
     button:disabled { cursor: wait; opacity: 0.6; }
     #status { min-height: 1.6em; }
+"""
+    + SNAPSHOT_SUMMARY_STYLE
+    + r"""
     pre { overflow: auto; max-height: 65vh; white-space: pre-wrap; word-break: break-word;
           padding: 16px; border: 1px solid #30445b; border-radius: 8px;
           background: #08131e; color: #e6f0ff; }
@@ -59,10 +67,9 @@ LOCAL_ANALYSIS_HTML = (
     <button id="analyze" type="button">開始本機分析</button>
     <p id="status" role="status" aria-live="polite">尚未分析。</p>
   </div>
-  <section class="panel" aria-label="分析結果">
-    <h2>分析結果</h2>
-    <pre id="result" hidden></pre>
-  </section>
+"""
+    + SNAPSHOT_SUMMARY_HTML
+    + r"""
   <section id="paper-section" class="panel" aria-label="本機 Paper 帳本">
     <h2>本機 Paper 帳本</h2>
     <p>只讀取本機模擬帳本與狀態，不代表 OKX 帳戶、持倉或交易資格。
@@ -129,13 +136,10 @@ LOCAL_ANALYSIS_HTML = (
 """
     + SNAPSHOT_RECEIPT_SCRIPT
     + r"""
-const MAX_SNAPSHOT_BYTES = 1024 * 1024;
+"""
+    + SNAPSHOT_ANALYSIS_SCRIPT
+    + r"""
 const PAPER_RESTART_MESSAGE = "本機 Paper 寫入結果未明，已暫停所有模擬操作。請重啟同一個本機服務，再重新讀取帳本核對。";
-const tokenInput = document.getElementById("token");
-const fileInput = document.getElementById("snapshot");
-const button = document.getElementById("analyze");
-const status = document.getElementById("status");
-const result = document.getElementById("result");
 const paperButton = document.getElementById("paperRead");
 const paperStatus = document.getElementById("paperStatus");
 const paperResult = document.getElementById("paperResult");
@@ -164,97 +168,6 @@ let paperBusy = false;
 paperMode.addEventListener("change", () => {
   paperLimitWrap.hidden = paperMode.value !== "limit";
 });
-
-function showFailure(message) {
-  result.textContent = "";
-  result.hidden = true;
-  status.textContent = message;
-}
-
-function acceptedOfflineResult(value) {
-  return value !== null && typeof value === "object" &&
-    value.schema_version === "ctcc.offline_snapshot_analysis.v1" &&
-    /^[a-f0-9]{64}$/.test(value.input_sha256) &&
-    value.source_authenticity_verified === false &&
-    value.execution_authority === false &&
-    value.analysis !== null && typeof value.analysis === "object" &&
-    value.analysis.trade_ready === false &&
-    Array.isArray(value.analysis.blockers) &&
-    value.analysis.blockers.includes("imported_snapshot_unverified");
-}
-
-button.addEventListener("click", async () => {
-  result.textContent = "";
-  result.hidden = true;
-  const token = tokenInput.value.trim();
-  tokenInput.value = "";
-  const chosen = selectSnapshotFiles(fileInput.files);
-  if (!token) {
-    showFailure("請輸入本機 API Token。");
-    return;
-  }
-  if (!chosen || chosen.snapshot.size === 0 || chosen.snapshot.size > MAX_SNAPSHOT_BYTES) {
-    showFailure("請選取一個 1 MiB 以下的非空快照。核對單最多一份。");
-    return;
-  }
-  button.disabled = true;
-  fileInput.disabled = true;
-  status.textContent = "本機分析中…";
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
-  try {
-    const checked = await checkSnapshotReceipt(chosen.snapshot, chosen.receipt).catch(() => null);
-    if (!checked) {
-      showFailure("快照與核對單檢查未通過，未送出分析。");
-      return;
-    }
-    const {file, digest} = checked;
-    const response = await fetch("/api/analysis/snapshot", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-CTCC-Token": token
-      },
-      body: file,
-      credentials: "omit",
-      cache: "no-store",
-      redirect: "error",
-      referrerPolicy: "no-referrer",
-      signal: controller.signal
-    });
-    if (response.status === 401 || response.status === 403) {
-      showFailure("本機 API Token 驗證失敗，請重新輸入。");
-      return;
-    }
-    if (response.status === 413) {
-      showFailure("檔案超過本機分析容量上限。");
-      return;
-    }
-    if (response.status === 422) {
-      showFailure("快照格式或資料檢查未通過。");
-      return;
-    }
-    if (!response.ok) {
-      showFailure("本機分析暫時無法完成。");
-      return;
-    }
-    const value = await response.json();
-    if (!acceptedOfflineResult(value) || (digest && digest !== value.input_sha256)) {
-      showFailure("分析結果格式或檔案雜湊不符，未顯示資料。");
-      return;
-    }
-    result.textContent = JSON.stringify(value, null, 2);
-    result.hidden = false;
-    status.textContent = snapshotAnalysisFinished(digest);
-  } catch {
-    showFailure("本機分析連線中斷或逾時。");
-  } finally {
-    clearTimeout(timer);
-    button.disabled = false;
-    fileInput.disabled = false;
-  }
-});
-
 
 function paperMarker() {
   try {
