@@ -18,10 +18,10 @@ from pathlib import Path
 from secrets import token_hex
 from unittest.mock import patch
 
-SOURCE_COMMIT = "f55d0a633d91b818a17e1109dfa5f0290f500762"
-SOURCE_TREE = "7087709bb8f52625666a4d2f59d7b4b51e83958f"
-SOURCE_MANIFEST = "e74352f064fc06a55ebb3b3c01486099d03ac878ee7afd81a37d34d7afafcc1b"
-SOURCE_ARCHIVE = "062f141a0a44b13cc1feac7f3165a00568147b5be0d7588b6b82c9f03c71d0b9"
+SOURCE_COMMIT = "5c3bd33107c62961d77a1ae9a1a08ecb00bcd93a"
+SOURCE_TREE = "f199794e378fbc60de343024b1d7cd4cb5d0b778"
+SOURCE_MANIFEST = "dcaf9ce1c8e310202e2db5f1bff8e74c48ef583195ad2186bca7ac40be625e6b"
+SOURCE_ARCHIVE = "fd24e278437a8e9de85bd1bd4671b8fa345e8cac12683fe3409f3a8a42d0dd2b"
 BRANCH = "refs/heads/work/ctcc-isolated-paper-compose-20261219"
 SERVICES = ("api", "ingress", "postgres", "redis")
 VERIFIED_OFF = (
